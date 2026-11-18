@@ -1,0 +1,272 @@
+# mqtt2dbus
+
+A lightweight **MQTT → D-Bus notification bridge** for Linux desktops.
+Subscribes to MQTT topics and turns incoming JSON messages into rich desktop
+notifications (via `org.freedesktop.Notifications`) with optional thumbnails and
+actionable buttons.
+
+Works with any MQTT publisher that sends JSON payloads — examples below use
+[Frigate](https://github.com/blakeblackshear/frigate) and Home Assistant, but
+the bridge is source-agnostic.
+
+## How it works
+
+1. Connects to an MQTT broker and subscribes to configured topic patterns.
+2. For each incoming message, matches it against your topic rules.
+3. Renders the notification **title**, **body**, **image URL**, and **action
+   labels/args** using [Jinja2-style templates](https://minijinja.org/) with the
+   JSON payload as context.
+4. Sends a desktop notification over the D-Bus session bus, optionally with a
+   thumbnail and action buttons.
+
+## Features
+
+- **Template rendering** — Use `{{ variables }}` from the MQTT JSON payload in
+  titles, bodies, image URLs, and actions.
+- **Global settings** — Define key-value pairs in your config available as
+  `{{ settings.key }}` in any template.
+- **Topic wildcards** — Exact match or trailing `/#` (e.g. `frigate/events/#`).
+- **Thumbnails** — Fetch an image URL and include it in the notification.
+- **Actions** — Attach buttons that open a URL (`xdg-open`) or spawn a shell
+  command.
+- **Nix flake** — Reproducible builds, dev shell, and Home Manager module for a
+  systemd user service.
+
+## Configuration
+
+The config is a TOML file. Default path: `~/.config/mqtt2dbus/config.toml`
+(Override with `--config <path>` or the `MQTT2DBUS_CONFIG` environment
+variable.)
+
+### Frigate example
+
+A common use case is relaying
+[Frigate](https://github.com/blakeblackshear/frigate) detection events to your
+desktop. Frigate publishes structured JSON to topics like `frigate/events`:
+
+```json
+{
+    "after": {
+        "id": 42,
+        "camera": "front_door",
+        "severity": "record",
+        "data": { "objects": ["person", "car"] }
+    }
+}
+```
+
+Config:
+
+```toml
+[settings]
+frigate_base_url = "https://frigate.example.com"
+
+[[topics]]
+match = "frigate/events"
+title = "{{ after.severity | capitalize }} alert"
+body  = "{{ after.data.objects | join(', ') }} detected on {{ after.camera }}"
+image = "{{ settings.frigate_base_url }}/api/events/{{ after.camera }}/thumbnail.jpg"
+
+[[topics.actions]]
+label = "View event"
+url   = "{{ settings.frigate_base_url }}/events/{{ after.id }}"
+
+[[topics.actions]]
+label = "Watch live"
+command = "mpv"
+args    = ["{{ settings.frigate_base_url }}/api/mastcam/stream.m3u8"]
+```
+
+### Home Assistant example
+
+Home Assistant can publish arbitrary JSON to any MQTT topic via automations or
+the `mqtt.publish` service. For instance, an automation that fires when a door
+sensor triggers:
+
+**Topic:** `ha/notify/front_door` **Payload:**
+
+```json
+{
+    "message": "Front door opened",
+    "entity_id": "binary_sensor.front_door",
+    "state": "on"
+}
+```
+
+Config:
+
+```toml
+[settings]
+# nothing needed here for this simple case, but you could put e.g. a base URL
+
+[[topics]]
+match = "ha/notify/#"
+title = "Home Assistant"
+body  = "{{ message }} ({{ entity_id }})"
+
+[[topics.actions]]
+label = "Open dashboard"
+url   = "http://homeassistant.local:8123"
+```
+
+### Reference
+
+#### `[settings]`
+
+Key-value pairs made available as `{{ settings.<key> }}` in all templates.
+Useful for base URLs, paths, or other shared values.
+
+Setting values are rendered as minijinja templates at config load time, so
+they can use the `env()` function to pull from environment variables:
+
+```toml
+[settings]
+base_url = "https://{{ env('DOMAIN') }}"   # rendered at startup
+```
+
+#### `[[topics]]`
+
+| Field     | Required | Description                                                                                  |
+| --------- | -------- | -------------------------------------------------------------------------------------------- |
+| `match`   | yes      | MQTT topic pattern (exact or trailing `/#`)                                                  |
+| `title`   | yes      | Notification title (Jinja2 template)                                                         |
+| `body`    | yes      | Notification body (Jinja2 template)                                                          |
+| `image`   | no       | Image URL to fetch as thumbnail (Jinja2 template). Omitted if it renders to an empty string. |
+| `actions` | no       | List of action buttons (see below)                                                           |
+
+#### `[[topics.actions]]`
+
+Each action is either a **URL** or a **command**:
+
+```toml
+# Open a URL via xdg-open
+[[topics.actions]]
+label = "Open"
+url   = "https://example.com/{{ some_field }}"
+
+# Spawn a shell command
+[[topics.actions]]
+label = "Watch"
+command = "mpv"
+args    = ["{{ stream_url }}", "--no-video"]
+```
+
+- `label` — rendered as a template.
+- `url` — rendered as a template.
+- `command` — **static string, never rendered.** Must be the literal binary name
+  (e.g. `mpv`, `ffplay`).
+- `args` — each entry rendered as a template.
+
+> **TODO:** Enforce in code that `command` is not passed through the template
+> renderer.
+
+#### `[mqtt]`
+
+| Field      | Required | Default | Description                     |
+| ---------- | -------- | ------- | ------------------------------- |
+| `broker`   | yes      | —       | Broker host (must be non-empty) |
+| `port`     | no       | `1883`  | Broker port                     |
+| `username` | no       | —       | Optional auth username          |
+| `password` | no       | —       | Optional auth password          |
+
+`username` and `password` are rendered as minijinja templates at config load
+time, so you can use `{{ env('MQTT_PASSWORD') }}` to pull secrets from the
+environment.
+
+### Template context
+
+The JSON payload from the MQTT message is available as the top-level template
+context. For example, given the Frigate payload above, you can reference
+`{{ after.camera }}`, `{{ after.severity | capitalize }}`, etc. The special
+`settings` global is also always available.
+
+An `env()` function is available in all templates (and in setting values at
+config load time) to read environment variables:
+
+```jinja
+{{ env('MY_VAR') }}
+{{ env('OPTIONAL_VAR') | default('fallback') }}
+```
+
+If the variable is not set, `env()` returns undefined (renders as an empty
+string), so the `default` filter works naturally.
+
+A `read()` function is available to read file contents from disk (trailing
+newline trimmed). Useful for referencing secrets exposed as files by sops,
+agenix, or Docker secrets:
+
+```jinja
+{{ read('/run/secrets/mqtt_pass') }}
+```
+
+If the file is not readable, `read()` returns an empty string.
+
+### Topic matching
+
+| Pattern          | Matches                                                                       |
+| ---------------- | ----------------------------------------------------------------------------- |
+| `frigate/events` | exactly `frigate/events`                                                      |
+| `frigate/#`      | `frigate/` and everything under it (e.g. `frigate/events`, `frigate/reviews`) |
+
+## Building
+
+### Nix
+
+```sh
+nix build                # → result/bin/mqtt2dbus
+nix run                  # run directly
+nix shell                # enter dev shell
+```
+
+For non-Nix Linux distributions (where the dynamic linker path differs):
+
+```sh
+nix build .#genericLinux
+```
+
+### Cargo
+
+Prerequisites: Rust (see `rust-toolchain.toml`), OpenSSL.
+
+```sh
+cargo build --release
+```
+
+## Running
+
+```sh
+mqtt2dbus                     # uses default config path
+mqtt2dbus --config /path/to/config.toml
+MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
+```
+
+## Home Manager module
+
+Enable the systemd user service via the bundled Home Manager module:
+
+```nix
+{ pkgs, ... }:
+{
+  imports = [ ./path/to/mqtt2dbus/modules/home.nix ];
+
+  programs.mqtt2dbus = {
+    enable = true;
+    config = ./mqtt2dbus.toml;   # optional; defaults to ~/.config/mqtt2dbus/config.toml
+  };
+}
+```
+
+This installs a `systemd` user service (`mqtt2dbus.service`) that starts at
+login.
+
+## Development
+
+```sh
+nix shell                # dev shell with toolchain + dependencies
+cargo test               # run unit tests
+RUST_LOG=debug mqtt2dbus  # verbose logging
+```
+
+## License
+
+MIT

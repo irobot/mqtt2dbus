@@ -1,0 +1,57 @@
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}: let
+  cfg = config.programs.mqtt2dbus;
+in {
+  options.programs.mqtt2dbus = {
+    enable = lib.mkEnableOption "mqtt2dbus";
+
+    config = lib.mkOption {
+      type = lib.types.path;
+      default = null;
+      description = "Path to mqtt2dbus config file.";
+    };
+
+    mqttHost = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "MQTT broker host (overrides config file).";
+    };
+
+    mqttPort = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.u16;
+      default = null;
+      description = "MQTT broker port (overrides config file).";
+    };
+
+    mqttUsername = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "MQTT username (overrides config file).";
+    };
+
+    mqttPassword = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "MQTT password (overrides config file).";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    systemd.user.services.mqtt2dbus = {
+      description = "Relay notification messages from MQTT to D-Bus";
+      wantedBy = ["default.target"];
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = lib.getExe pkgs.mqtt2dbus + lib.optionalString (cfg.config != null) " --config ${cfg.config}"
+          + lib.optionalString (cfg.mqttHost != null) " --mqtt-host ${cfg.mqttHost}"
+          + lib.optionalString (cfg.mqttPort != null) " --mqtt-port ${toString cfg.mqttPort}"
+          + lib.optionalString (cfg.mqttUsername != null) " --mqtt-username ${cfg.mqttUsername}"
+          + lib.optionalString (cfg.mqttPassword != null) " --mqtt-password ${cfg.mqttPassword}";
+      };
+    };
+  };
+}
