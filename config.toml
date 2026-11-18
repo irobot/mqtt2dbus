@@ -1,0 +1,50 @@
+# Settings are made available in templates as {{ settings.key }}.
+# Setting values are themselves rendered as minijinja templates at config
+# load time, so you can use {{ env('VAR_NAME') }} to pull from the
+# environment, or {{ read('/path/to/file') }} to read a file from disk
+# (e.g. secrets exposed by sops/agenix/Docker).
+[settings]
+frigate_base_url = "{{ env(FRIGATE_BASE_URL) }}"
+# direct address for go2rtc RTSP
+go2rtc_rtsp_url = "{{ env(GO2RTC_RTSP_URL) }}"
+
+# Frigate events
+[[topics]]
+match = "frigate/reviews"
+title = "{{ after.severity | capitalize }}"
+body  = "A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"
+image = "{{ settings.frigate_base_url }}/api/events/{{ after.data.detections[0] }}/thumbnail.jpg"
+
+[[topics.actions]]
+label = "Event"
+command = "mpv"
+args = [
+  "{{ settings.frigate_base_url }}/vod/event/{{ after.data.detections[0] }}/index.m3u8",
+  "--gpu-api=opengl",
+]
+
+[[topics.actions]]
+label   = "Live"
+command = "mpv"
+args    = ["{{ settings.go2rtc_rtsp_url }}/{{ after.camera }}", "--gpu-api=opengl"]
+
+[[topics.actions]]
+label = "Frigate"
+url   = "{{ settings.frigate_base_url }}/review?id={{ after.id }}"
+
+# Generic Home Assistant notifications
+[[topics]]
+match = "homeassistant/notifications/#"
+title = "{{ title }}"
+body  = "{{ message }}"
+image = "{{ data.image_url | default('') }}"
+
+[[topics.actions]]
+label = "View"
+url   = "{{ url | default('') }}"
+
+[mqtt]
+broker   = "{{ env(MQTT_BROKER_HOST) }}"
+port     = "{{ env(MQTT_BROKER_PORT) | 1833 }}"
+username = "{{ env(MQTT_USER) | mqtt_user }}"
+password = "{{ env(MQTT_PASSWORD) }}"
