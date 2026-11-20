@@ -217,6 +217,10 @@ async fn main() -> Result<()> {
         mqtt.password = Some(content.trim_end_matches('\n').to_string());
     }
 
+    if mqtt.broker.trim().is_empty() {
+        anyhow::bail!("mqtt broker must not be empty");
+    }
+
     env.add_global("settings", Value::from_pairs(settings.iter()));
 
     // Connect to the D-Bus session bus
@@ -229,7 +233,15 @@ async fn main() -> Result<()> {
     let mut mqtt_opts = MqttOptions::new("mqtt2dbus", mqtt.broker.clone(), mqtt.port);
     mqtt_opts.set_keep_alive(std::time::Duration::from_secs(60));
 
-    info!("mqtt config: {:?}", mqtt);
+    let pass_display = mqtt
+        .password
+        .as_ref()
+        .map(|_| "**********")
+        .unwrap_or("(none)");
+    info!(
+        "mqtt config: broker={}, port={}, username={:?}, password={}",
+        mqtt.broker, mqtt.port, mqtt.username, pass_display
+    );
     if let (Some(user), Some(pass)) = (mqtt.username, mqtt.password) {
         mqtt_opts.set_credentials(user, pass);
     }
