@@ -249,6 +249,7 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 | `--mqtt-port <port>` | MQTT broker port (overrides config file)         |
 | `--mqtt-username <u>`| MQTT username (overrides config file)            |
 | `--mqtt-password <p>`| MQTT password (overrides config file)            |
+| `--mqtt-password-file <path>`| Path to file containing MQTT password (mutually exclusive with `--mqtt-password`) |
 
 The MQTT flags are useful when the broker details differ from what's in the
 config file (e.g. overriding a remote broker for local testing).
@@ -258,17 +259,18 @@ config file (e.g. overriding a remote broker for local testing).
 Enable the systemd user service via the bundled Home Manager module:
 
 ```nix
-{ pkgs, ... }:
+{ ... }:
 {
-  imports = [ ./path/to/mqtt2dbus/modules/home.nix ];
+  imports = [ inputs.mqtt2dbus.lib.homeManagerModules.mqtt2dbus ];
 
-  programs.mqtt2dbus = {
+  services.mqtt2dbus = {
     enable = true;
     config = ./mqtt2dbus.toml;      # optional; defaults to ~/.config/mqtt2dbus/config.toml
     mqttHost = "localhost";         # optional; overrides [mqtt].broker in config
     mqttPort = 1883;                # optional; overrides [mqtt].port in config
     mqttUsername = null;            # optional; overrides [mqtt].username in config
     mqttPassword = null;            # optional; overrides [mqtt].password in config
+    mqttPasswordFile = null;        # optional; path to file containing MQTT password (mutually exclusive with mqttPassword)
   };
 }
 ```

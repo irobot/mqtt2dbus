@@ -24,6 +24,7 @@
       pkgs.rustPlatform.buildRustPackage {
         inherit pname version;
         src = pkgs.lib.cleanSource ./.;
+        meta.mainProgram = "mqtt2dbus";
 
         cargoLock = {
           lockFile = ./Cargo.lock;
@@ -60,13 +61,23 @@
           # homepage = ...;
         };
       };
+  in let
+    defaultPackage = makeRustPackage {};
+    genericLinuxPackage = makeRustPackage {enablePatchelf = true;};
   in {
     packages.${system} = {
-      default = makeRustPackage {};
+      default = defaultPackage;
       # For non-Nix Linux we need to patch the binary to use a standard interpreter
-      genericLinux = makeRustPackage {enablePatchelf = true;};
+      genericLinux = genericLinuxPackage;
     };
-    lib.homeManagerModules.mqtt2dbus = ./modules/home.nix;
+    homeManagerModules.mqtt2dbus = {
+      config,
+      lib,
+      ...
+    }: {
+      imports = [./modules/home.nix];
+      config.services.mqtt2dbus.package = lib.mkDefault defaultPackage;
+    };
     devShells.${system}.default = pkgs.mkShell {
       packages = with pkgs; [
         toolchain
