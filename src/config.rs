@@ -185,10 +185,6 @@ impl Config {
 
         let mut config: Config = toml::from_str(&raw).context("Failed to parse config TOML")?;
 
-        if config.mqtt.broker.trim().is_empty() {
-            anyhow::bail!("mqtt broker must not be empty");
-        }
-
         // Render settings values through minijinja (resolves {{ env('VAR') }}).
         for (key, value) in config.settings.iter_mut() {
             *value = env
@@ -197,7 +193,10 @@ impl Config {
             debug!("resolved setting '{}'", key);
         }
 
-        // Render mqtt credentials through minijinja.
+        // Render mqtt settings through minijinja.
+        config.mqtt.broker = env
+            .render_str(&config.mqtt.broker, &Value::UNDEFINED)
+            .with_context(|| "failed to render mqtt broker")?;
         if let Some(ref mut user) = config.mqtt.username {
             *user = env
                 .render_str(user, &Value::UNDEFINED)
@@ -549,38 +548,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_load_empty_broker_rejected() -> Result<()> {
-        let path = write_temp_config(
-            r#"
-                [settings]
-
-                [[topics]]
-                match = "frigate/events"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                broker = "   "
-                port = 1883
-            "#,
-        );
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
-            .expect_err("whitespace-only broker should be rejected");
-        // Must fail at the explicit validation, not a TOML parse quirk:
-        // the config parses fine, so no "Failed to parse config TOML" context.
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("mqtt broker must not be empty"),
-            "expected the empty-broker validation error, got: {chain}"
-        );
-        assert!(
-            !chain.contains("Failed to parse config TOML"),
-            "error should come from validation, not TOML parsing, got: {chain}"
-        );
-        Ok(())
-    }
-
     // Action parsing
 
     #[test]
@@ -853,6 +820,28 @@ mod tests {
             config.settings.get("plain").map(String::as_str),
             Some("no_ref_here")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_resolves_mqtt_broker_env_ref() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+                [settings]
+
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                broker = "{{ env('MQTT_HOST') }}"
+            "#,
+        );
+        let env = test_env(&[("MQTT_HOST", "broker.example.com")]);
+        let config = Config::load(&path.path().to_path_buf(), &env)?;
+
+        assert_eq!(config.mqtt.broker, "broker.example.com");
         Ok(())
     }
 
