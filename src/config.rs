@@ -25,8 +25,12 @@ pub struct Cli {
     pub username: Option<String>,
 
     /// MQTT password (overrides config)
-    #[arg(long = "mqtt-password")]
+    #[arg(long = "mqtt-password", conflicts_with = "password_file")]
     pub password: Option<String>,
+
+    /// Path to a file containing the MQTT password (overrides config; mutually exclusive with --mqtt-password)
+    #[arg(long = "mqtt-password-file", conflicts_with = "password")]
+    pub password_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -289,6 +293,7 @@ mod tests {
             port: None,
             username: None,
             password: None,
+            password_file: None,
         };
         assert_eq!(
             resolve_config_path(&cli, Some("/should/not/be/used.toml".into())),
@@ -304,6 +309,7 @@ mod tests {
             port: None,
             username: None,
             password: None,
+            password_file: None,
         };
         assert_eq!(
             resolve_config_path(&cli, Some("/from/env.toml".into())),
@@ -324,6 +330,7 @@ mod tests {
             port: None,
             username: None,
             password: None,
+            password_file: None,
         };
         let path = resolve_config_path(&cli, None);
         assert!(

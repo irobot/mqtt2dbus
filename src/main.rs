@@ -211,6 +211,11 @@ async fn main() -> Result<()> {
     if let Some(password) = cli.password {
         mqtt.password = Some(password);
     }
+    if let Some(path) = &cli.password_file {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read password file: {}", path.display()))?;
+        mqtt.password = Some(content.trim_end_matches('\n').to_string());
+    }
 
     env.add_global("settings", Value::from_pairs(settings.iter()));
 
