@@ -36,22 +36,33 @@ in {
     mqttPassword = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "MQTT password (overrides config file).";
+      description = "MQTT password (overrides config file; mutually exclusive with mqttPasswordFile).";
+    };
+
+    mqttPasswordFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "Path to a file containing the MQTT password (overrides config file; mutually exclusive with mqttPassword).";
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    systemd.user.services.mqtt2dbus = {
-      description = "Relay notification messages from MQTT to D-Bus";
-      wantedBy = ["default.target"];
-      serviceConfig = {
-        Type = "simple";
-        ExecStart = lib.getExe pkgs.mqtt2dbus + lib.optionalString (cfg.config != null) " --config ${cfg.config}"
-          + lib.optionalString (cfg.mqttHost != null) " --mqtt-host ${cfg.mqttHost}"
-          + lib.optionalString (cfg.mqttPort != null) " --mqtt-port ${toString cfg.mqttPort}"
-          + lib.optionalString (cfg.mqttUsername != null) " --mqtt-username ${cfg.mqttUsername}"
-          + lib.optionalString (cfg.mqttPassword != null) " --mqtt-password ${cfg.mqttPassword}";
-      };
-    };
-  };
+  config = lib.mkIf cfg.enable (
+    lib.mkAssert (!(cfg.mqttPassword != null && cfg.mqttPasswordFile != null))
+      "mqtt2dbus: mqttPassword and mqttPasswordFile are mutually exclusive"
+      {
+        systemd.user.services.mqtt2dbus = {
+          description = "Relay notification messages from MQTT to D-Bus";
+          wantedBy = ["default.target"];
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = lib.getExe pkgs.mqtt2dbus + lib.optionalString (cfg.config != null) " --config ${cfg.config}"
+              + lib.optionalString (cfg.mqttHost != null) " --mqtt-host ${cfg.mqttHost}"
+              + lib.optionalString (cfg.mqttPort != null) " --mqtt-port ${toString cfg.mqttPort}"
+              + lib.optionalString (cfg.mqttUsername != null) " --mqtt-username ${cfg.mqttUsername}"
+              + lib.optionalString (cfg.mqttPassword != null) " --mqtt-password ${cfg.mqttPassword}"
+              + lib.optionalString (cfg.mqttPasswordFile != null) " --mqtt-password-file ${toString cfg.mqttPasswordFile}";
+          };
+        };
+      }
+  );
 }
