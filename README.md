@@ -240,6 +240,19 @@ mqtt2dbus --config /path/to/config.toml
 MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 ```
 
+### CLI arguments
+
+| Flag                 | Description                                      |
+| -------------------- | ------------------------------------------------ |
+| `--config <path>`    | Path to config file (overrides default)          |
+| `--mqtt-host <host>` | MQTT broker host (overrides config file)         |
+| `--mqtt-port <port>` | MQTT broker port (overrides config file)         |
+| `--mqtt-username <u>`| MQTT username (overrides config file)            |
+| `--mqtt-password <p>`| MQTT password (overrides config file)            |
+
+The MQTT flags are useful when the broker details differ from what's in the
+config file (e.g. overriding a remote broker for local testing).
+
 ## Home Manager module
 
 Enable the systemd user service via the bundled Home Manager module:
@@ -251,7 +264,11 @@ Enable the systemd user service via the bundled Home Manager module:
 
   programs.mqtt2dbus = {
     enable = true;
-    config = ./mqtt2dbus.toml;   # optional; defaults to ~/.config/mqtt2dbus/config.toml
+    config = ./mqtt2dbus.toml;      # optional; defaults to ~/.config/mqtt2dbus/config.toml
+    mqttHost = "localhost";         # optional; overrides [mqtt].broker in config
+    mqttPort = 1883;                # optional; overrides [mqtt].port in config
+    mqttUsername = null;            # optional; overrides [mqtt].username in config
+    mqttPassword = null;            # optional; overrides [mqtt].password in config
   };
 }
 ```
