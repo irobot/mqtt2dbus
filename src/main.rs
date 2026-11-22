@@ -12,8 +12,10 @@ use std::{
 use anyhow::{Context, Result};
 use minijinja::{Environment, Value};
 use reqwest::Client;
+use reqwest::redirect::Policy;
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use tracing::{error, info, warn};
+use url::Url;
 use zbus::Connection;
 
 use crate::{
@@ -24,47 +26,92 @@ use crate::{
     },
 };
 
+/// Maximum response body size in bytes (20 MB).
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// Maximum total pixel count (width × height) to prevent decompression bombs.
+const MAX_PIXELS: u64 = 50_000_000; // ~50 MP
+
 /// Fetches an image from a URL, converts to RGBA, and returns the data
 /// in the format expected by the `image-data` D-Bus hint:
 /// (width, height, rowstride, has_alpha, bits_per_sample, channels, raw_bytes)
-async fn fetch_image_as_dbus_hint(http: &Client, url: &str) -> Option<ImageData> {
-    info!("Fetching notification image from network: {url}");
+async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Option<ImageData> {
+    // Validate URL scheme — only allow http/https
+    let parsed_url = match Url::parse(url_str) {
+        Ok(u) => u,
+        Err(e) => {
+            warn!("Invalid image URL '{url_str}': {e}");
+            return None;
+        }
+    };
 
-    let response = match http
-        .get(url)
-        .timeout(std::time::Duration::from_secs(5))
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        warn!("Refusing non-http(s) image URL: {url_str}");
+        return None;
+    }
+
+    info!("Fetching notification image from network: {url_str}");
+
+    let mut response = match http
+        .get(parsed_url.as_str())
+        .timeout(Duration::from_secs(5))
         .send()
         .await
     {
         Ok(r) => r,
         Err(e) => {
-            warn!("Failed to fetch image from {url}: {e}");
+            warn!("Failed to fetch image from {url_str}: {e}");
             return None;
         }
     };
 
     let status = response.status();
     if !status.is_success() {
-        warn!("HTTP {status} fetching image from {url}");
+        warn!("HTTP {status} fetching image from {url_str}");
         return None;
     }
 
-    let image_bytes = match response.bytes().await {
-        Ok(b) => b,
+    // Check Content-Length header as an early rejection (best-effort)
+    if let Some(len) = response.content_length()
+        && len > MAX_IMAGE_BYTES
+    {
+        warn!("Image response too large ({len} bytes, max {MAX_IMAGE_BYTES}): {url_str}");
+        return None;
+    }
+
+    // Stream body with a hard cap (handles missing/lying Content-Length)
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() as u64 + chunk.len() as u64 > MAX_IMAGE_BYTES {
+                    warn!("Image response exceeded size cap ({MAX_IMAGE_BYTES} bytes): {url_str}");
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                warn!("Failed to read image body from {url_str}: {e}");
+                return None;
+            }
+        }
+    }
+
+    // Decode and convert to RGBA
+    let img = match image::load_from_memory(&body) {
+        Ok(i) => i,
         Err(e) => {
-            warn!("Failed to read image body from {url}: {e}");
+            warn!("Failed to decode image from {url_str}: {e}");
             return None;
         }
     };
 
-    // Decode and convert to RGBA
-    let img = match image::load_from_memory(&image_bytes) {
-        Ok(i) => i,
-        Err(e) => {
-            warn!("Failed to decode image from {url}: {e}");
-            return None;
-        }
-    };
+    // Guard against decompression bomb before allocating RGBA buffer
+    let (w, h) = (img.width(), img.height());
+    if (w as u64) * (h as u64) > MAX_PIXELS {
+        warn!("Image dimensions too large ({w}x{h}, max {MAX_PIXELS} pixels): {url_str}");
+        return None;
+    }
 
     let rgba: image::RgbaImage = img.to_rgba8();
     let (width, height) = rgba.dimensions();
@@ -273,7 +320,8 @@ async fn main() -> Result<()> {
     // Create an HTTP client for fetching images
     let http = Arc::new(
         Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(Duration::from_secs(10))
+            .redirect(Policy::none())
             .build()?,
     );
 
