@@ -5,24 +5,22 @@ use clap::Parser;
 use config::Cli;
 use std::{
     collections::HashMap,
-    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
 use minijinja::{Environment, Value};
 use reqwest::Client;
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 use zbus::Connection;
 
 use crate::{
-    config::{Action, CommandAction, Config, Topic, UrlAction, resolve_config_path, topic_matches},
+    config::{Config, Topic, resolve_config_path, topic_matches},
     dbus::{
-        ActionInvokedArgs, ImageData, NotificationClosedArgs, NotificationsProxy,
-        dispatch_notification,
+        ActionData, ImageData, NotificationsProxy, dispatch_notification,
+        spawn_action_invoked_listener, spawn_notification_closed_listener,
     },
 };
 
@@ -101,12 +99,6 @@ async fn send_notification(
     };
 
     dispatch_notification(dbus, title, body, image_data, actions).await
-}
-
-#[derive(Clone, Debug)]
-struct ActionData {
-    pub id: u32,
-    pub actions: HashMap<String, Action>,
 }
 
 /// MQTT Message Handling
@@ -229,9 +221,11 @@ async fn main() -> Result<()> {
 
     // Connect to the D-Bus session bus
     info!("Connecting to D-Bus session bus...");
-    let bus = Connection::session()
-        .await
-        .context("Failed to connect to D-Bus session bus")?;
+    let bus = Arc::new(
+        Connection::session()
+            .await
+            .context("Failed to connect to D-Bus session bus")?,
+    );
 
     // Set up MQTT
     let mut mqtt_opts = MqttOptions::new("mqtt2dbus", mqtt.broker.clone(), mqtt.port);
@@ -282,8 +276,6 @@ async fn main() -> Result<()> {
             .timeout(std::time::Duration::from_secs(10))
             .build()?,
     );
-
-    // Spawn a long-lived task that listens for ActionInvoked signals
 
     let proxy = NotificationsProxy::new(&bus).await?;
     let proxy = Arc::new(proxy);
@@ -372,92 +364,9 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Clone for the NotificationClosed handler (must be before ActionInvoked moves them)
-    let proxy_closed = proxy.clone();
-    let action_data_map_closed = action_data_map.clone();
-
-    tokio::spawn(async move {
-        let Ok(mut stream) = proxy.receive_action_invoked().await.inspect_err(|e| {
-            error!("dbus proxy close error: {:?}", e);
-        }) else {
-            return;
-        };
-        while let Some(signal) = stream.next().await {
-            let Ok(ActionInvokedArgs { id, action_key, .. }) = signal.args() else {
-                continue;
-            };
-            info!("Action invoked {id}: key = {action_key}");
-            let action_data = match action_data_map.lock().map(|guard| guard.get(&id).cloned()) {
-                Ok(Some(action_data)) => action_data,
-                Err(_) => {
-                    break;
-                }
-                // Trying to get the data for an event that occured before the app was started
-                _ => {
-                    warn!("event id={id} occured before the service was started. ignoring.");
-                    continue;
-                }
-            };
-            info!("got action data: {action_data:?}");
-            let Some(action) = action_data.actions.get(&action_key) else {
-                continue;
-            };
-
-            match action {
-                Action::Url(UrlAction { url }) => {
-                    open::that(url)
-                        .inspect_err(|err| {
-                            warn!("failed to open event url {}: {err:?}", url);
-                        })
-                        .ok();
-                }
-                Action::Command(CommandAction { command, args }) => {
-                    debug!("spawning command: {command} {args:#?}");
-                    Command::new(command)
-                        .args(args)
-                        .spawn()
-                        .inspect_err(|err| {
-                            warn!(
-                                "failed to execute command {} with args: {:#?}: {err:?}",
-                                command, args
-                            );
-                        })
-                        .ok();
-                }
-            }
-        }
-    });
-
-    // Spawn a task that listens for NotificationClosed signals and removes
-    // stale entries from action_data_map to prevent unbounded growth.
-    tokio::spawn(async move {
-        let Ok(mut stream) = proxy_closed
-            .receive_notification_closed()
-            .await
-            .inspect_err(|e| {
-                error!("dbus notification_closed stream error: {e:?}");
-            })
-        else {
-            return;
-        };
-        while let Some(signal) = stream.next().await {
-            let Ok(NotificationClosedArgs { id, reason, .. }) = signal.args() else {
-                continue;
-            };
-            debug!("Notification closed: id={id}, reason={reason}");
-            match action_data_map_closed.lock() {
-                Ok(mut guard) => {
-                    if guard.remove(&id).is_some() {
-                        debug!("Removed action data for notification {id}");
-                    }
-                }
-                Err(e) => {
-                    error!("action data map poisoned during cleanup: {e}");
-                    break;
-                }
-            }
-        }
-    });
+    // Spawn D-Bus signal listener tasks
+    spawn_action_invoked_listener(bus.clone(), action_data_map.clone()).await;
+    spawn_notification_closed_listener(bus, action_data_map).await;
 
     // Keep the process alive
     info!("Bridge is running. Press Ctrl+C to stop.");

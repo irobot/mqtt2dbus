@@ -4,11 +4,21 @@
 ///
 /// D-Bus Notification Dispatch
 ///
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
 use anyhow::Result;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
-use zbus::zvariant::{DeserializeDict, SerializeDict, Type};
+use tracing::{debug, error, info, warn};
+use zbus::{
+    Connection,
+    zvariant::{DeserializeDict, SerializeDict, Type},
+};
 use zvariant::OwnedValue;
+
+use crate::config::{Action, CommandAction, UrlAction};
 
 #[derive(Clone, OwnedValue, Type, Serialize, Deserialize)]
 pub struct ImageData {
@@ -68,6 +78,103 @@ pub struct NotifyHints {
     // For example, to pass an image as a notification icon:
     #[zvariant(rename = "image-data")]
     image_data: Option<ImageData>, // not quite right for raw bytes
+}
+
+#[derive(Clone, Debug)]
+pub struct ActionData {
+    pub id: u32,
+    pub actions: HashMap<String, Action>,
+}
+
+pub async fn spawn_action_invoked_listener(
+    bus: Arc<Connection>,
+    action_data_map: Arc<Mutex<HashMap<u32, ActionData>>>,
+) {
+    tokio::spawn(async move {
+        let Ok(proxy) = NotificationsProxy::new(&bus).await else {
+            return;
+        };
+        let Ok(mut stream) = proxy.receive_action_invoked().await.inspect_err(|e| {
+            error!("dbus proxy close error: {:?}", e);
+        }) else {
+            return;
+        };
+        while let Some(signal) = stream.next().await {
+            let Ok(ActionInvokedArgs { id, action_key, .. }) = signal.args() else {
+                continue;
+            };
+            info!("Action invoked {id}: key = {action_key}");
+            let action_data = match action_data_map.lock().map(|guard| guard.get(&id).cloned()) {
+                Ok(Some(action_data)) => action_data,
+                Err(_) => break,
+                // Trying to get the data for an event that occured before the app was started
+                _ => {
+                    warn!("event id={id} occured before the service was started. ignoring.");
+                    continue;
+                }
+            };
+            info!("got action data: {action_data:?}");
+            let Some(action) = action_data.actions.get(&action_key) else {
+                continue;
+            };
+
+            match action {
+                Action::Url(UrlAction { url }) => {
+                    open::that(url)
+                        .inspect_err(|err| {
+                            warn!("failed to open event url {}: {err:?}", url);
+                        })
+                        .ok();
+                }
+                Action::Command(CommandAction { command, args }) => {
+                    debug!("spawning command: {command} {args:#?}");
+                    Command::new(command)
+                        .args(args)
+                        .spawn()
+                        .inspect_err(|err| {
+                            warn!(
+                                "failed to execute command {} with args: {:#?}: {err:?}",
+                                command, args
+                            );
+                        })
+                        .ok();
+                }
+            }
+        }
+    });
+}
+
+pub async fn spawn_notification_closed_listener(
+    bus: Arc<Connection>,
+    action_data_map: Arc<Mutex<HashMap<u32, ActionData>>>,
+) {
+    tokio::spawn(async move {
+        let Ok(proxy) = NotificationsProxy::new(&bus).await else {
+            return;
+        };
+        let Ok(mut stream) = proxy.receive_notification_closed().await.inspect_err(|e| {
+            error!("dbus notification_closed stream error: {e:?}");
+        }) else {
+            return;
+        };
+        while let Some(signal) = stream.next().await {
+            let Ok(NotificationClosedArgs { id, reason, .. }) = signal.args() else {
+                continue;
+            };
+            debug!("Notification closed: id={id}, reason={reason}");
+            match action_data_map.lock() {
+                Ok(mut guard) => {
+                    if guard.remove(&id).is_some() {
+                        debug!("Removed action data for notification {id}");
+                    }
+                }
+                Err(e) => {
+                    error!("action data map poisoned during cleanup: {e}");
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[zbus::proxy(
