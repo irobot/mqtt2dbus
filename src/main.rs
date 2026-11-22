@@ -19,8 +19,8 @@ use zbus::Connection;
 use crate::{
     config::{Config, Topic, resolve_config_path, topic_matches},
     dbus::{
-        ActionData, ImageData, NotificationsProxy, dispatch_notification,
-        spawn_action_invoked_listener, spawn_notification_closed_listener,
+        ActionData, ImageData, NotificationsProxy, action_invoked_listener, dispatch_notification,
+        notification_closed_listener,
     },
 };
 
@@ -365,8 +365,11 @@ async fn main() -> Result<()> {
     });
 
     // Spawn D-Bus signal listener tasks
-    spawn_action_invoked_listener(bus.clone(), action_data_map.clone()).await;
-    spawn_notification_closed_listener(bus, action_data_map).await;
+    tokio::spawn(action_invoked_listener(
+        bus.clone(),
+        action_data_map.clone(),
+    ));
+    tokio::spawn(notification_closed_listener(bus, action_data_map));
 
     // Keep the process alive
     info!("Bridge is running. Press Ctrl+C to stop.");
