@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use zbus::{
     Connection,
     zvariant::{DeserializeDict, SerializeDict, Type},
@@ -89,31 +89,31 @@ pub struct ActionData {
 pub async fn action_invoked_listener(
     bus: Arc<Connection>,
     action_data_map: Arc<Mutex<HashMap<u32, ActionData>>>,
-) {
-    let Ok(proxy) = NotificationsProxy::new(&bus).await else {
-        return;
-    };
-    let Ok(mut stream) = proxy.receive_action_invoked().await.inspect_err(|e| {
-        error!("dbus proxy close error: {:?}", e);
-    }) else {
-        return;
-    };
+) -> Result<()> {
+    let proxy = NotificationsProxy::new(&bus)
+        .await
+        .context("failed to create D-Bus Notifications proxy")?;
+    let mut stream = proxy
+        .receive_action_invoked()
+        .await
+        .context("failed to subscribe to ActionInvoked signal stream")?;
     while let Some(signal) = stream.next().await {
         let Ok(ActionInvokedArgs { id, action_key, .. }) = signal.args() else {
+            warn!("failed to parse ActionInvoked signal args");
             continue;
         };
         info!("Action invoked {id}: key = {action_key}");
-        let action_data = match action_data_map.lock().map(|guard| guard.get(&id).cloned()) {
-            Ok(Some(action_data)) => action_data,
-            Err(_) => break,
-            // Trying to get the data for an event that occured before the app was started
-            _ => {
-                warn!("event id={id} occured before the service was started. ignoring.");
-                continue;
-            }
+        let guard = action_data_map
+            .lock()
+            .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?;
+        // Trying to get the data for an event that occured before the app was started
+        let Some(action_data) = guard.get(&id).cloned() else {
+            warn!("event id={id} occured before the service was started. ignoring.");
+            continue;
         };
         info!("got action data: {action_data:?}");
         let Some(action) = action_data.actions.get(&action_key) else {
+            warn!("no action '{action_key}' found for notification {id}, ignoring");
             continue;
         };
 
@@ -140,37 +140,36 @@ pub async fn action_invoked_listener(
             }
         }
     }
+
+    Ok(())
 }
 
 pub async fn notification_closed_listener(
     bus: Arc<Connection>,
     action_data_map: Arc<Mutex<HashMap<u32, ActionData>>>,
-) {
-    let Ok(proxy) = NotificationsProxy::new(&bus).await else {
-        return;
-    };
-    let Ok(mut stream) = proxy.receive_notification_closed().await.inspect_err(|e| {
-        error!("dbus notification_closed stream error: {e:?}");
-    }) else {
-        return;
-    };
+) -> Result<()> {
+    let proxy = NotificationsProxy::new(&bus)
+        .await
+        .context("failed to create D-Bus Notifications proxy")?;
+    let mut stream = proxy
+        .receive_notification_closed()
+        .await
+        .context("failed to subscribe to NotificationClosed signal stream")?;
     while let Some(signal) = stream.next().await {
         let Ok(NotificationClosedArgs { id, reason, .. }) = signal.args() else {
+            warn!("failed to parse NotificationClosed signal args");
             continue;
         };
         debug!("Notification closed: id={id}, reason={reason}");
-        match action_data_map.lock() {
-            Ok(mut guard) => {
-                if guard.remove(&id).is_some() {
-                    debug!("Removed action data for notification {id}");
-                }
-            }
-            Err(e) => {
-                error!("action data map poisoned during cleanup: {e}");
-                break;
-            }
+        let mut guard = action_data_map
+            .lock()
+            .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?;
+        if guard.remove(&id).is_some() {
+            debug!("Removed action data for notification {id}");
         }
     }
+
+    Ok(())
 }
 
 #[zbus::proxy(

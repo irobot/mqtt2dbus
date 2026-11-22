@@ -364,11 +364,20 @@ async fn main() -> Result<()> {
     });
 
     // Spawn D-Bus signal listener tasks
-    tokio::spawn(action_invoked_listener(
-        bus.clone(),
-        action_data_map.clone(),
-    ));
-    tokio::spawn(notification_closed_listener(bus, action_data_map));
+    {
+        let bus = bus.clone();
+        let action_data_map = action_data_map.clone();
+        tokio::spawn(async move {
+            if let Err(e) = action_invoked_listener(bus, action_data_map).await {
+                error!("action_invoked_listener exited: {e:#}");
+            }
+        });
+    }
+    tokio::spawn(async move {
+        if let Err(e) = notification_closed_listener(bus, action_data_map).await {
+            error!("notification_closed_listener exited: {e:#}");
+        }
+    });
 
     // Keep the process alive
     info!("Bridge is running. Press Ctrl+C to stop.");
