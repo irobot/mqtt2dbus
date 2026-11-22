@@ -20,7 +20,10 @@ use zbus::Connection;
 
 use crate::{
     config::{Action, CommandAction, Config, Topic, UrlAction, resolve_config_path, topic_matches},
-    dbus::{ActionInvokedArgs, ImageData, NotificationsProxy, dispatch_notification},
+    dbus::{
+        ActionInvokedArgs, ImageData, NotificationClosedArgs, NotificationsProxy,
+        dispatch_notification,
+    },
 };
 
 /// Fetches an image from a URL, converts to RGBA, and returns the data
@@ -369,6 +372,10 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Clone for the NotificationClosed handler (must be before ActionInvoked moves them)
+    let proxy_closed = proxy.clone();
+    let action_data_map_closed = action_data_map.clone();
+
     tokio::spawn(async move {
         let Ok(mut stream) = proxy.receive_action_invoked().await.inspect_err(|e| {
             error!("dbus proxy close error: {:?}", e);
@@ -416,6 +423,37 @@ async fn main() -> Result<()> {
                             );
                         })
                         .ok();
+                }
+            }
+        }
+    });
+
+    // Spawn a task that listens for NotificationClosed signals and removes
+    // stale entries from action_data_map to prevent unbounded growth.
+    tokio::spawn(async move {
+        let Ok(mut stream) = proxy_closed
+            .receive_notification_closed()
+            .await
+            .inspect_err(|e| {
+                error!("dbus notification_closed stream error: {e:?}");
+            })
+        else {
+            return;
+        };
+        while let Some(signal) = stream.next().await {
+            let Ok(NotificationClosedArgs { id, reason, .. }) = signal.args() else {
+                continue;
+            };
+            debug!("Notification closed: id={id}, reason={reason}");
+            match action_data_map_closed.lock() {
+                Ok(mut guard) => {
+                    if guard.remove(&id).is_some() {
+                        debug!("Removed action data for notification {id}");
+                    }
+                }
+                Err(e) => {
+                    error!("action data map poisoned during cleanup: {e}");
+                    break;
                 }
             }
         }
