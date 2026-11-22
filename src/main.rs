@@ -313,7 +313,6 @@ async fn main() -> Result<()> {
                                     info!("Re-subscribed to {}", topic.pattern)
                                 }
                             }
-                            info!("Subscribed to: {}", topic.pattern);
                         }
                         needs_resubscribe = !all_ok;
                     }
