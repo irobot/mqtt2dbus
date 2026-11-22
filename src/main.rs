@@ -34,48 +34,32 @@ const MAX_PIXELS: u64 = 50_000_000; // ~50 MP
 /// Fetches an image from a URL, converts to RGBA, and returns the data
 /// in the format expected by the `image-data` D-Bus hint:
 /// (width, height, rowstride, has_alpha, bits_per_sample, channels, raw_bytes)
-async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Option<ImageData> {
+async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<ImageData> {
     // Validate URL scheme — only allow http/https
-    let parsed_url = match Url::parse(url_str) {
-        Ok(u) => u,
-        Err(e) => {
-            warn!("Invalid image URL '{url_str}': {e}");
-            return None;
-        }
-    };
+    let parsed_url =
+        Url::parse(url_str).with_context(|| format!("invalid image URL '{url_str}'"))?;
 
     if !matches!(parsed_url.scheme(), "http" | "https") {
-        warn!("Refusing non-http(s) image URL: {url_str}");
-        return None;
+        anyhow::bail!("refusing non-http(s) image URL: {url_str}");
     }
 
-    info!("Fetching notification image from network: {url_str}");
-
-    let mut response = match http
+    let mut response = http
         .get(parsed_url.as_str())
         .timeout(Duration::from_secs(5))
         .send()
         .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Failed to fetch image from {url_str}: {e}");
-            return None;
-        }
-    };
+        .with_context(|| format!("failed to fetch image from {url_str}"))?;
 
     let status = response.status();
     if !status.is_success() {
-        warn!("HTTP {status} fetching image from {url_str}");
-        return None;
+        anyhow::bail!("HTTP {status} fetching image from {url_str}");
     }
 
     // Check Content-Length header as an early rejection (best-effort)
     if let Some(len) = response.content_length()
         && len > MAX_IMAGE_BYTES
     {
-        warn!("Image response too large ({len} bytes, max {MAX_IMAGE_BYTES}): {url_str}");
-        return None;
+        anyhow::bail!("image response too large ({len} bytes, max {MAX_IMAGE_BYTES}): {url_str}");
     }
 
     // Stream body with a hard cap (handles missing/lying Content-Length)
@@ -84,33 +68,27 @@ async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Option<ImageD
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 if body.len() as u64 + chunk.len() as u64 > MAX_IMAGE_BYTES {
-                    warn!("Image response exceeded size cap ({MAX_IMAGE_BYTES} bytes): {url_str}");
-                    return None;
+                    anyhow::bail!(
+                        "image response exceeded size cap ({MAX_IMAGE_BYTES} bytes): {url_str}"
+                    );
                 }
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
             Err(e) => {
-                warn!("Failed to read image body from {url_str}: {e}");
-                return None;
+                anyhow::bail!("failed to read image body from {url_str}: {e}");
             }
         }
     }
 
     // Decode and convert to RGBA
-    let img = match image::load_from_memory(&body) {
-        Ok(i) => i,
-        Err(e) => {
-            warn!("Failed to decode image from {url_str}: {e}");
-            return None;
-        }
-    };
+    let img = image::load_from_memory(&body)
+        .with_context(|| format!("failed to decode image from {url_str}"))?;
 
     // Guard against decompression bomb before allocating RGBA buffer
     let (w, h) = (img.width(), img.height());
     if (w as u64) * (h as u64) > MAX_PIXELS {
-        warn!("Image dimensions too large ({w}x{h}, max {MAX_PIXELS} pixels): {url_str}");
-        return None;
+        anyhow::bail!("image dimensions too large ({w}x{h}, max {MAX_PIXELS} pixels): {url_str}");
     }
 
     let rgba: image::RgbaImage = img.to_rgba8();
@@ -119,7 +97,7 @@ async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Option<ImageD
     let channels: i32 = 4;
     let rowstride = (width as i32) * channels;
 
-    Some(ImageData {
+    Ok(ImageData {
         width: width as i32,
         height: height as i32,
         rowstride,
@@ -140,7 +118,12 @@ async fn send_notification(
 ) -> Result<u32> {
     // Fetch and attach image if a URL was provided
     let image_data = if let Some(url) = image_url {
-        fetch_image_as_dbus_hint(http, url).await
+        fetch_image_as_dbus_hint(http, url)
+            .await
+            .inspect_err(|e| {
+                warn!("image fetch failed: {e:#}");
+            })
+            .ok()
     } else {
         None
     };
