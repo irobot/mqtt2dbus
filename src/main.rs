@@ -7,6 +7,7 @@ use std::{
     collections::HashMap,
     process::Command,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -361,6 +362,8 @@ async fn main() -> Result<()> {
                     // poll() will automatically attempt to reconnect on next iteration
                     // but we need to re-subscribe to the topics.
                     needs_resubscribe = true;
+                    // Wait a few seconds before retrying to avoid flooding the logs with errors
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
         }
