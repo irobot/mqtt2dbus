@@ -288,13 +288,44 @@ async fn main() -> Result<()> {
     let action_data_map = Arc::new(Mutex::new(HashMap::<u32, ActionData>::new()));
     let action_data_map_clone = action_data_map.clone();
 
+    // Clone client to be able to resubscribe on reconnect.
+    let mqtt_client = client.clone();
+
     // Spawn the MQTT event loop in a background task
     tokio::spawn(async move {
         let action_data_map = action_data_map_clone;
 
+        let mut needs_resubscribe = false;
         loop {
             match event_loop.poll().await {
-                Ok(Event::Incoming(Packet::Publish(publish))) => {
+                Ok(event) => {
+                    // Resubscribe after reconnect.
+                    // Default MqttOptions::clean_session = true
+                    // which drops subscriptions on reconnect
+                    if needs_resubscribe {
+                        let mut all_ok = true;
+                        for topic in &topics {
+                            match mqtt_client.subscribe(&topic.pattern, QoS::AtMostOnce).await {
+                                Err(e) => {
+                                    error!(
+                                        "Failed to re-subscribe to topic {}: {e}",
+                                        topic.pattern
+                                    );
+                                    all_ok = false;
+                                }
+                                Ok(_) => {
+                                    info!("Re-subscribed to {}", topic.pattern)
+                                }
+                            }
+                            info!("Subscribed to: {}", topic.pattern);
+                        }
+                        needs_resubscribe = !all_ok;
+                    }
+
+                    let Event::Incoming(Packet::Publish(publish)) = event else {
+                        continue;
+                    };
+
                     match handle_mqtt_payload(
                         &proxy_clone.clone(),
                         &publish.topic,
@@ -308,7 +339,7 @@ async fn main() -> Result<()> {
                         error!("mqtt payload error: {:?}", e);
                     }) {
                         Err(_) => {
-                            break;
+                            continue;
                         }
                         Ok(Some(action_data)) => {
                             if action_data_map
@@ -328,8 +359,9 @@ async fn main() -> Result<()> {
                 Err(e) => {
                     error!("MQTT error: {e}");
                     // poll() will automatically attempt to reconnect on next iteration
+                    // but we need to re-subscribe to the topics.
+                    needs_resubscribe = true;
                 }
-                _ => {}
             }
         }
     });
@@ -347,7 +379,9 @@ async fn main() -> Result<()> {
             info!("Action invoked {id}: key = {action_key}");
             let action_data = match action_data_map.lock().map(|guard| guard.get(&id).cloned()) {
                 Ok(Some(action_data)) => action_data,
-                Err(_) => break,
+                Err(_) => {
+                    break;
+                }
                 // Trying to get the data for an event that occured before the app was started
                 _ => {
                     warn!("event id={id} occured before the service was started. ignoring.");
