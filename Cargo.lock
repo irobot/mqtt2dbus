@@ -1378,6 +1378,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zbus",
  "zvariant",
 ]
