@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use minijinja::{Environment, Value};
 use serde::Deserialize;
@@ -230,14 +230,38 @@ impl LabeledAction {
     }
 }
 
+/// Schemes permitted for action-button URLs.
+/// If other schemes are needed (e.g. `mailto:` or a custom app URI),
+/// use a `command` action with `xdg-open` instead.
+const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https"];
+
+/// Validate that a rendered URL uses an allowed scheme.
+/// Returns the URL string on success, or an error describing the rejection.
+fn validate_url_scheme(url_str: &str) -> Result<String> {
+    let parsed = url::Url::parse(url_str)
+        .with_context(|| format!("rendered action URL is not a valid URL: '{url_str}'"))?;
+    if !ALLOWED_URL_SCHEMES.contains(&parsed.scheme()) {
+        bail!(
+            "action URL scheme '{}' is not allowed (only {} permitted): '{}'",
+            parsed.scheme(),
+            ALLOWED_URL_SCHEMES.join("/"),
+            url_str
+        );
+    }
+    Ok(url_str.to_string())
+}
+
 impl Action {
     /// Render templates in this action and convert to its executable form.
     /// The `command` field is intentionally NOT rendered (W3 security fix).
     pub fn to_executable(&self, env: &Environment<'_>, ctx: &Value) -> Result<ExecutableAction> {
         match self {
             Action::Url(UrlAction { url }) => {
-                let rendered_url = env.render_str(url, ctx)?;
-                Ok(ExecutableAction::Url(rendered_url))
+                let rendered_url = env
+                    .render_str(url, ctx)
+                    .with_context(|| format!("failed to render action URL template '{url}'"))?;
+                let validated = validate_url_scheme(&rendered_url)?;
+                Ok(ExecutableAction::Url(validated))
             }
             Action::Command(CommandAction { command, args }) => {
                 let rendered_args = args
@@ -1262,6 +1286,77 @@ mod tests {
             }
             _ => panic!("expected Command"),
         }
+    }
+
+    // Action URL scheme validation (W4 security fix)
+
+    #[test]
+    fn test_url_scheme_http_allowed() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "http://example.com".to_string(),
+        });
+        let rendered = action.to_executable(&env, &ctx).unwrap();
+        match rendered {
+            ExecutableAction::Url(url) => assert_eq!(url, "http://example.com"),
+            _ => panic!("expected Url variant"),
+        }
+    }
+
+    #[test]
+    fn test_url_scheme_https_allowed() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "https://example.com".to_string(),
+        });
+        let rendered = action.to_executable(&env, &ctx).unwrap();
+        match rendered {
+            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com"),
+            _ => panic!("expected Url variant"),
+        }
+    }
+
+    #[test]
+    fn test_url_scheme_file_rejected() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "file:///etc/passwd".to_string(),
+        });
+        assert!(action.to_executable(&env, &ctx).is_err());
+    }
+
+    #[test]
+    fn test_url_scheme_custom_app_rejected() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "myapp://open/something".to_string(),
+        });
+        assert!(action.to_executable(&env, &ctx).is_err());
+    }
+
+    #[test]
+    fn test_url_scheme_payload_controlled_rejected() {
+        // Simulates a compromised publisher injecting a file:// URL via template
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
+        let action = Action::Url(UrlAction {
+            url: "{{ url }}".to_string(),
+        });
+        assert!(action.to_executable(&env, &ctx).is_err());
+    }
+
+    #[test]
+    fn test_url_scheme_invalid_url_rejected() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "not a url".to_string(),
+        });
+        assert!(action.to_executable(&env, &ctx).is_err());
     }
 
     #[test]
