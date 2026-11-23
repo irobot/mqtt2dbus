@@ -82,9 +82,82 @@ pub struct UrlAction {
 pub struct CommandAction {
     /// if present, spawn this
     pub command: String,
-    /// args for the command
+    /// Args for the command. These are rendered through minijinja with the
+    /// MQTT payload as context, so their values are attacker-influenced.
+    /// The invoked program should treat them as untrusted input.
     #[serde(default)]
     pub args: Vec<String>,
+}
+
+/// Maximum allowed length (in bytes) for a command or any single argument.
+pub const MAX_COMMAND_LEN: usize = 4096;
+
+/// A fully-rendered, validated command ready for spawning.
+/// Construction validates; an invalid value cannot exist in this type.
+#[derive(Clone, Debug)]
+pub struct ExecutableCommandAction {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+impl ExecutableCommandAction {
+    /// Validate and construct. Rejects empty commands, null bytes, and strings exceeding MAX_COMMAND_LEN.
+    pub fn new(command: String, args: Vec<String>) -> Result<Self, String> {
+        if command.is_empty() {
+            return Err("command must not be empty".into());
+        }
+        if let Some(pos) = command.find('\0') {
+            return Err(format!(
+                "command '{}' contains a null byte",
+                &command[..pos]
+            ));
+        }
+        if command.len() > MAX_COMMAND_LEN {
+            return Err(format!(
+                "command is {} bytes (max {})",
+                command.len(),
+                MAX_COMMAND_LEN
+            ));
+        }
+        for arg in &args {
+            if let Some(pos) = arg.find('\0') {
+                return Err(format!("argument '{}' contains a null byte", &arg[..pos]));
+            }
+            if arg.len() > MAX_COMMAND_LEN {
+                return Err(format!(
+                    "an argument is {} bytes (max {})",
+                    arg.len(),
+                    MAX_COMMAND_LEN
+                ));
+            }
+        }
+        Ok(Self { command, args })
+    }
+}
+
+/// Runtime counterpart to the config-level `Action` enum.
+/// Carries final values, validated at construction.
+#[derive(Clone, Debug)]
+pub enum ExecutableAction {
+    Url(String),
+    Command(ExecutableCommandAction),
+}
+
+/// A rendered action: label + validated executable payload.
+#[derive(Clone, Debug)]
+pub struct RenderedAction {
+    pub label: String,
+    pub executable: ExecutableAction,
+}
+
+/// The output of `Topic::render()`. All fields are final, concrete values.
+/// No templates remain. Image is a URL (fetching happens elsewhere).
+#[derive(Debug)]
+pub struct RenderedTopic {
+    pub title: String,
+    pub body: String,
+    pub image: Option<String>,
+    pub actions: Vec<RenderedAction>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,8 +175,10 @@ pub struct Topic {
 }
 
 impl Topic {
-    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<Topic> {
-        // Render templates
+    /// Render all templates and convert actions to their executable forms.
+    /// Returns the final actionable data for this notification.
+    /// Any rendering or validation error is fatal (returns Err).
+    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedTopic> {
         let title = env
             .render_str(&self.title, ctx)
             .with_context(|| format!("failed to render title for topic {}", self.pattern))?;
@@ -126,53 +201,54 @@ impl Topic {
             .transpose()?
             .filter(|s| !s.is_empty());
 
-        Ok(Topic {
-            pattern: self.pattern.clone(),
+        let actions = self
+            .actions
+            .iter()
+            .map(|la| {
+                la.render_executable(env, ctx)
+                    .with_context(|| format!("failed to render action '{}'", la.label))
+            })
+            .collect::<Result<Vec<RenderedAction>>>()?;
+
+        Ok(RenderedTopic {
             title,
             body,
             image,
-            actions: self
-                .actions
-                .iter()
-                .map(|la| {
-                    la.render(env, ctx)
-                        .with_context(|| format!("failed to render action {}", la.label))
-                })
-                .collect::<Result<Vec<LabeledAction>>>()?,
+            actions,
         })
     }
 }
 
 impl LabeledAction {
-    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<LabeledAction> {
+    /// Render the label template and convert the action to its executable form.
+    pub fn render_executable(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedAction> {
         let label = env
             .render_str(&self.label, ctx)
-            .with_context(|| format!("failed to render label {}", self.label))?;
-
-        Ok(LabeledAction {
-            label,
-            config: self.config.render(env, ctx)?,
-        })
+            .with_context(|| format!("failed to render action label '{}'", self.label))?;
+        let executable = self.config.to_executable(env, ctx)?;
+        Ok(RenderedAction { label, executable })
     }
 }
 
 impl Action {
-    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<Action> {
-        Ok(match self {
-            Action::Url(UrlAction { url }) => Action::Url(UrlAction {
-                url: env.render_str(url, ctx)?,
-            }),
-            Action::Command(CommandAction { command, args }) => {
-                let args = args
-                    .iter()
-                    .map(|arg| env.render_str(arg, ctx).map_err(anyhow::Error::from))
-                    .collect::<Result<Vec<_>>>()?;
-                Action::Command(CommandAction {
-                    command: env.render_str(command, ctx)?,
-                    args,
-                })
+    /// Render templates in this action and convert to its executable form.
+    /// The `command` field is intentionally NOT rendered (W3 security fix).
+    pub fn to_executable(&self, env: &Environment<'_>, ctx: &Value) -> Result<ExecutableAction> {
+        match self {
+            Action::Url(UrlAction { url }) => {
+                let rendered_url = env.render_str(url, ctx)?;
+                Ok(ExecutableAction::Url(rendered_url))
             }
-        })
+            Action::Command(CommandAction { command, args }) => {
+                let rendered_args = args
+                    .iter()
+                    .map(|arg| env.render_str(arg, ctx))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let exec = ExecutableCommandAction::new(command.clone(), rendered_args)
+                    .map_err(|e| anyhow::anyhow!("command action validation failed: {e}"))?;
+                Ok(ExecutableAction::Command(exec))
+            }
+        }
     }
 }
 
@@ -728,15 +804,32 @@ mod tests {
             ],
         });
 
-        let rendered = action.render(&env, &ctx).unwrap();
+        let rendered = action.to_executable(&env, &ctx).unwrap();
         match rendered {
-            Action::Command(CommandAction { command, args }) => {
+            ExecutableAction::Command(ExecutableCommandAction { command, args }) => {
                 assert_eq!(command, "mpv");
                 assert_eq!(args.len(), 2);
                 assert_eq!(args[0], "front_door/index.m3u8");
                 assert_eq!(args[1], "--gpu-api=opengl");
             }
-            _ => panic!("expected an Action::Command"),
+            _ => panic!("expected an ExecutableAction::Command"),
+        }
+    }
+
+    #[test]
+    fn test_render_action_command_does_not_render_command_field() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera_name": "evil"}"#);
+        let action = Action::Command(CommandAction {
+            command: "{{ camera_name }}".to_string(), // would be dangerous if rendered
+            args: vec![],
+        });
+        let rendered = action.to_executable(&env, &ctx).unwrap();
+        match rendered {
+            ExecutableAction::Command(ExecutableCommandAction { command, .. }) => {
+                assert_eq!(command, "{{ camera_name }}"); // must remain unrendered
+            }
+            _ => panic!("expected an ExecutableAction::Command"),
         }
     }
 
@@ -749,10 +842,10 @@ mod tests {
             url: "https://example.com/{{ camera_name }}".to_string(),
         });
 
-        let rendered = action.render(&env, &ctx).unwrap();
+        let rendered = action.to_executable(&env, &ctx).unwrap();
         match rendered {
-            Action::Url(UrlAction { url }) => assert_eq!(url, "https://example.com/front_door"),
-            _ => panic!("expected an Action::Url"),
+            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com/front_door"),
+            _ => panic!("expected an ExecutableAction::Url"),
         }
     }
 
@@ -768,11 +861,11 @@ mod tests {
             }),
         };
 
-        let rendered = labeled.render(&env, &ctx).unwrap();
+        let rendered = labeled.render_executable(&env, &ctx).unwrap();
         assert_eq!(rendered.label, "Open front_door");
-        match rendered.config {
-            Action::Url(UrlAction { url }) => assert_eq!(url, "https://example.com"),
-            _ => panic!("expected an Action::Url"),
+        match rendered.executable {
+            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com"),
+            _ => panic!("expected an ExecutableAction::Url"),
         }
     }
 
@@ -1082,5 +1175,115 @@ mod tests {
         let rendered = topic.render(&env, &ctx).unwrap();
         // Only the final trailing newline is trimmed; internal newlines preserved.
         assert_eq!(rendered.title, "[line1\nline2]");
+    }
+
+    // ExecutableCommandAction validation
+
+    #[test]
+    fn test_executable_command_new_rejects_empty() {
+        let err = ExecutableCommandAction::new(String::new(), vec![]).unwrap_err();
+        assert!(err.contains("must not be empty"));
+    }
+
+    #[test]
+    fn test_executable_command_new_rejects_null_byte_in_command() {
+        let err = ExecutableCommandAction::new("bad\0cmd".into(), vec![]).unwrap_err();
+        assert!(err.contains("null byte"));
+    }
+
+    #[test]
+    fn test_executable_command_new_rejects_null_byte_in_arg() {
+        let err = ExecutableCommandAction::new("ok".into(), vec!["a\0b".into()]).unwrap_err();
+        assert!(err.contains("null byte"));
+    }
+
+    #[test]
+    fn test_executable_command_new_rejects_long_command() {
+        let long = "x".repeat(MAX_COMMAND_LEN + 1);
+        let err = ExecutableCommandAction::new(long, vec![]).unwrap_err();
+        assert!(err.contains("max"));
+    }
+
+    #[test]
+    fn test_executable_command_new_rejects_long_arg() {
+        let long = "x".repeat(MAX_COMMAND_LEN + 1);
+        let err = ExecutableCommandAction::new("ok".into(), vec![long]).unwrap_err();
+        assert!(err.contains("max"));
+    }
+
+    #[test]
+    fn test_executable_command_new_accepts_valid() {
+        let exec = ExecutableCommandAction::new("mpv".into(), vec!["-q".into()]).unwrap();
+        assert_eq!(exec.command, "mpv");
+        assert_eq!(exec.args, vec!["-q"]);
+    }
+
+    // Topic::render() with actions → RenderedTopic
+
+    #[test]
+    fn test_render_topic_with_valid_actions() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera": "front"}"#);
+
+        let topic = Topic {
+            pattern: "test".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: vec![
+                LabeledAction {
+                    label: "Open {{ camera }}".to_string(),
+                    config: Action::Url(UrlAction {
+                        url: "https://ex.com/{{ camera }}".into(),
+                    }),
+                },
+                LabeledAction {
+                    label: "Play".to_string(),
+                    config: Action::Command(CommandAction {
+                        command: "mpv".into(),
+                        args: vec!["{{ camera }}.m3u8".into()],
+                    }),
+                },
+            ],
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.actions.len(), 2);
+        assert_eq!(rendered.actions[0].label, "Open front");
+        match &rendered.actions[0].executable {
+            ExecutableAction::Url(url) => assert_eq!(url, "https://ex.com/front"),
+            _ => panic!("expected Url"),
+        }
+        assert_eq!(rendered.actions[1].label, "Play");
+        match &rendered.actions[1].executable {
+            ExecutableAction::Command(cmd) => {
+                assert_eq!(cmd.command, "mpv");
+                assert_eq!(cmd.args, vec!["front.m3u8"]);
+            }
+            _ => panic!("expected Command"),
+        }
+    }
+
+    #[test]
+    fn test_render_topic_with_invalid_command_returns_err() {
+        let env = Environment::new();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "test".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: vec![LabeledAction {
+                label: "Bad".to_string(),
+                config: Action::Command(CommandAction {
+                    command: String::new(), // empty → invalid
+                    args: vec![],
+                }),
+            }],
+        };
+
+        let result = topic.render(&env, &ctx);
+        assert!(result.is_err());
     }
 }

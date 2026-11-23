@@ -141,7 +141,7 @@ async fn handle_mqtt_payload(
     env: &Environment<'_>,
 ) -> Result<Option<ActionData>> {
     // Find matching topic rule
-    let Some(topic) = topics.iter().find(|t| topic_matches(&t.pattern, topic)) else {
+    let Some(topic_rule) = topics.iter().find(|t| topic_matches(&t.pattern, topic)) else {
         warn!("No rule matched topic: {}", topic);
         return Ok(None);
     };
@@ -150,28 +150,30 @@ async fn handle_mqtt_payload(
     let ctx: minijinja::Value = serde_json::from_slice(payload).with_context(|| {
         format!(
             "failed to parse JSON on topic {}. json: {}",
-            topic.pattern,
+            topic_rule.pattern,
             String::from_utf8_lossy(payload)
         )
     })?;
 
-    // Render templates
-    let topic = topic.render(env, &ctx)?;
+    // Render templates and validate actions — single config→runtime boundary
+    let rendered = topic_rule.render(env, &ctx)?;
 
-    tracing::debug!("rendered topic: {:#?}", topic);
+    tracing::debug!("rendered topic: {:#?}", rendered);
 
-    // Send notification with rendered values
+    // Build D-Bus flat action array: [key, label, key, label, ...]
+    let dbus_actions: Vec<String> = rendered
+        .actions
+        .iter()
+        .flat_map(|ra| [ra.label.clone(), ra.label.clone()])
+        .collect();
 
+    // Send notification (image fetch happens inside send_notification)
     let id = send_notification(
         dbus,
-        &topic.title,
-        &topic.body,
-        topic.image.as_deref(),
-        topic
-            .actions
-            .iter()
-            .flat_map(|la| [la.label.clone(), la.label.clone()])
-            .collect(),
+        &rendered.title,
+        &rendered.body,
+        rendered.image.as_deref(),
+        dbus_actions,
         http,
     )
     .await
@@ -181,10 +183,10 @@ async fn handle_mqtt_payload(
 
     Ok(Some(ActionData {
         id,
-        actions: topic
+        actions: rendered
             .actions
-            .iter()
-            .map(|la| (la.label.clone(), la.config.clone()))
+            .into_iter()
+            .map(|ra| (ra.label, ra.executable))
             .collect(),
     }))
 }
