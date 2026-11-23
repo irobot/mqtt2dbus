@@ -30,6 +30,9 @@ use crate::{
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 /// Maximum total pixel count (width × height) to prevent decompression bombs.
 const MAX_PIXELS: u64 = 50_000_000; // ~50 MP
+/// Maximum longest-side dimension (in pixels) for notification images.
+/// Images larger than this are downscaled to fit, preserving aspect ratio.
+const MAX_IMAGE_DIMENSION: u32 = 256;
 
 /// Fetches an image from a URL, converts to RGBA, and returns the data
 /// in the format expected by the `image-data` D-Bus hint:
@@ -91,7 +94,25 @@ async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<ImageD
         anyhow::bail!("image dimensions too large ({w}x{h}, max {MAX_PIXELS} pixels): {url_str}");
     }
 
-    let rgba: image::RgbaImage = img.to_rgba8();
+    // Downscale if the longest side exceeds MAX_IMAGE_DIMENSION
+    let rgba: image::RgbaImage =
+        if img.width() > MAX_IMAGE_DIMENSION || img.height() > MAX_IMAGE_DIMENSION {
+            let scale = MAX_IMAGE_DIMENSION as f64 / img.width().max(img.height()) as f64;
+            let [new_w, new_h] =
+                [img.width(), img.height()].map(|d| (d as f64 * scale).round().max(1.0) as u32);
+            info!(
+                "Downscaling image from {}x{} to {}x{}",
+                img.width(),
+                img.height(),
+                new_w,
+                new_h
+            );
+            // resize() on a DynamicImage returns its default container (RgbaImage)
+            image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3)
+        } else {
+            img.to_rgba8()
+        };
+
     let (width, height) = rgba.dimensions();
 
     let channels: i32 = 4;
