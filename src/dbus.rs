@@ -18,7 +18,7 @@ use zbus::{
 };
 use zvariant::OwnedValue;
 
-use crate::config::{Action, CommandAction, UrlAction};
+use crate::config::ExecutableAction;
 
 #[derive(Clone, OwnedValue, Type, Serialize, Deserialize)]
 pub struct ImageData {
@@ -83,7 +83,7 @@ pub struct NotifyHints {
 #[derive(Clone, Debug)]
 pub struct ActionData {
     pub id: u32,
-    pub actions: HashMap<String, Action>,
+    pub actions: HashMap<String, ExecutableAction>,
 }
 
 pub async fn action_invoked_listener(
@@ -118,22 +118,22 @@ pub async fn action_invoked_listener(
         };
 
         match action {
-            Action::Url(UrlAction { url }) => {
+            ExecutableAction::Url(url) => {
                 open::that(url)
                     .inspect_err(|err| {
                         warn!("failed to open event url {}: {err:?}", url);
                     })
                     .ok();
             }
-            Action::Command(CommandAction { command, args }) => {
-                debug!("spawning command: {command} {args:#?}");
-                Command::new(command)
-                    .args(args)
+            ExecutableAction::Command(cmd) => {
+                debug!("spawning command: {} {:#?}", cmd.command, cmd.args);
+                Command::new(&cmd.command)
+                    .args(&cmd.args)
                     .spawn()
                     .inspect_err(|err| {
                         warn!(
                             "failed to execute command {} with args: {:#?}: {err:?}",
-                            command, args
+                            cmd.command, cmd.args
                         );
                     })
                     .ok();
