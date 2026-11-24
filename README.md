@@ -201,6 +201,13 @@ agenix, or Docker secrets:
 
 If the file is not readable, `read()` returns an empty string.
 
+> **Security note:** The path argument is evaluated at render time. In
+> per-message templates (title, body, image, actions), payload data is
+> available as template variables — if you interpolate a payload field into a
+> `read()` path, a compromised publisher controls which file is read. This is
+> the same trust model as all other template rendering: the MQTT broker and its
+> publishers are trusted.
+
 ### Topic matching
 
 | Pattern          | Matches                                                                       |

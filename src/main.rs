@@ -235,6 +235,14 @@ async fn main() -> Result<()> {
     // Register `read()` as a render-time function. Templates can call
     // {{ read('/path/to/file') }} to read a file's contents (e.g. secrets files).
     // Returns undefined (renders as empty string) if the file cannot be read.
+    //
+    // Note: this function is available in ALL rendering contexts — both
+    // config-load-time (settings, credentials) and per-message (title, body,
+    // image, actions). In per-message templates the MQTT payload is spread into
+    // the context, so a user could write e.g. `read('/base/' + after.camera)`
+    // which makes the path payload-influenced. This is accepted by design:
+    // the project's trust model is "trust your broker" (same as W3/W4 in the
+    // code review). The intended pattern is static literal paths.
     env.add_function("read", |path: String| -> Value {
         std::fs::read_to_string(&path)
             .map(|s| Value::from(s.trim_end_matches('\n')))
