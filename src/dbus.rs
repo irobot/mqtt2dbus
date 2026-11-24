@@ -33,8 +33,10 @@ pub struct ImageData {
 
 pub async fn dispatch_notification(
     dbus: &NotificationsProxy<'_>,
+    app_name: &str,
     title: &str,
     body: &str,
+    app_icon: &str,
     image_data: Option<ImageData>,
     actions: Vec<String>,
 ) -> Result<u32> {
@@ -47,9 +49,7 @@ pub async fn dispatch_notification(
     }
 
     // Build the body tuple matching signature: susssasa{sv}i
-    let app_name = "Home-Assistant-Bridge";
     let replaces_id: u32 = 0;
-    let app_icon = "home-assistant";
     let timeout: i32 = -1;
 
     let result = dbus

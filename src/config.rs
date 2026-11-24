@@ -158,6 +158,8 @@ pub struct RenderedTopic {
     pub body: String,
     pub image: Option<String>,
     pub actions: Vec<RenderedAction>,
+    pub app_name: String,
+    pub icon: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +174,14 @@ pub struct Topic {
     pub image: Option<String>,
     #[serde(default)]
     pub actions: Vec<LabeledAction>,
+    /// App name shown in the notification center (rendered through minijinja).
+    /// Defaults to "mqtt2dbus" when omitted.
+    #[serde(default)]
+    pub app_name: Option<String>,
+    /// Icon name for the notification (rendered through minijinja).
+    /// Defaults to "" (theme/default icon) when omitted.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 impl Topic {
@@ -210,11 +220,34 @@ impl Topic {
             })
             .collect::<Result<Vec<RenderedAction>>>()?;
 
+        let app_name = self
+            .app_name
+            .as_ref()
+            .map(|template| {
+                env.render_str(template, ctx).with_context(|| {
+                    format!("failed to render app_name for topic {}", self.pattern)
+                })
+            })
+            .transpose()?
+            .unwrap_or_else(|| "mqtt2dbus".to_string());
+
+        let icon = self
+            .icon
+            .as_ref()
+            .map(|template| {
+                env.render_str(template, ctx)
+                    .with_context(|| format!("failed to render icon for topic {}", self.pattern))
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         Ok(RenderedTopic {
             title,
             body,
             image,
             actions,
+            app_name,
+            icon,
         })
     }
 }
@@ -809,6 +842,8 @@ mod tests {
             body: "Body".to_string(),
             image: Some(String::new()),
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -904,6 +939,8 @@ mod tests {
             body: "Body".to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         assert!(topic.render(&env, &ctx).is_err());
@@ -1001,6 +1038,8 @@ mod tests {
             body: "Motion detected on {{ camera_name }}".to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1029,6 +1068,8 @@ mod tests {
                 .to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1054,6 +1095,8 @@ mod tests {
                     .to_string(),
             ),
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1076,6 +1119,8 @@ mod tests {
             body: "b".to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1093,6 +1138,8 @@ mod tests {
             body: "b".to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1111,6 +1158,8 @@ mod tests {
             body: "b".to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1148,6 +1197,8 @@ mod tests {
             body: "b".to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1171,6 +1222,8 @@ mod tests {
             body: "b".to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1194,6 +1247,8 @@ mod tests {
             body: "b".to_string(),
             image: None,
             actions: Vec::new(),
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1269,6 +1324,8 @@ mod tests {
                     }),
                 },
             ],
+            app_name: None,
+            icon: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -1376,9 +1433,81 @@ mod tests {
                     args: vec![],
                 }),
             }],
+            app_name: None,
+            icon: None,
         };
 
         let result = topic.render(&env, &ctx);
         assert!(result.is_err());
+    }
+
+    // N3: app_name and icon fields
+
+    #[test]
+    fn test_topic_app_name_and_icon_default() {
+        let raw = r#"
+            match = "frigate/events"
+            title = "Front door"
+            body = "Someone is home"
+        "#;
+        let topic: Topic = toml::from_str(raw).unwrap();
+
+        assert!(topic.app_name.is_none());
+        assert!(topic.icon.is_none());
+    }
+
+    #[test]
+    fn test_topic_app_name_and_icon_parsed() {
+        let raw = r#"
+            match = "frigate/events"
+            title = "Front door"
+            body = "Someone is home"
+            app_name = "Frigate"
+            icon = "video-camera"
+        "#;
+        let topic: Topic = toml::from_str(raw).unwrap();
+
+        assert_eq!(topic.app_name.as_deref(), Some("Frigate"));
+        assert_eq!(topic.icon.as_deref(), Some("video-camera"));
+    }
+
+    #[test]
+    fn test_render_app_name_and_icon_defaults() {
+        let env = Environment::new();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "frigate/events".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.app_name, "mqtt2dbus");
+        assert_eq!(rendered.icon, "");
+    }
+
+    #[test]
+    fn test_render_app_name_and_icon_custom() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera": "front_door"}"#);
+
+        let topic = Topic {
+            pattern: "frigate/events".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: Some("Frigate {{ camera }}".to_string()),
+            icon: Some("video-camera".to_string()),
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.app_name, "Frigate front_door");
+        assert_eq!(rendered.icon, "video-camera");
     }
 }
