@@ -43,7 +43,7 @@ pub async fn dispatch_notification(
     if image_data.is_some() {
         info!("Image attached to notification");
     } else {
-        warn!("No image data available for notification");
+        debug!("No image for notification");
     }
 
     // Build the body tuple matching signature: susssasa{sv}i
