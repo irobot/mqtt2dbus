@@ -129,10 +129,13 @@ async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<ImageD
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_notification(
     dbus: &NotificationsProxy<'_>,
+    app_name: &str,
     title: &str,
     body: &str,
+    icon: &str,
     image_url: Option<&str>,
     actions: Vec<String>,
     http: &Client,
@@ -149,7 +152,7 @@ async fn send_notification(
         None
     };
 
-    dispatch_notification(dbus, title, body, image_data, actions).await
+    dispatch_notification(dbus, app_name, title, body, icon, image_data, actions).await
 }
 
 /// MQTT Message Handling
@@ -206,8 +209,10 @@ async fn handle_mqtt_payload(
     // Send notification (image fetch happens inside send_notification)
     let id = send_notification(
         dbus,
+        &rendered.app_name,
         &rendered.title,
         &rendered.body,
+        &rendered.icon,
         rendered.image.as_deref(),
         dbus_actions,
         http,
