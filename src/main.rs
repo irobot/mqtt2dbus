@@ -19,7 +19,7 @@ use url::Url;
 use zbus::Connection;
 
 use crate::{
-    config::{Config, Topic, resolve_config_path, topic_matches},
+    config::{Config, ExecutableAction, Topic, resolve_config_path, topic_matches},
     dbus::{
         ActionData, ImageData, NotificationsProxy, action_invoked_listener, dispatch_notification,
         notification_closed_listener,
@@ -182,10 +182,21 @@ async fn handle_mqtt_payload(
     tracing::debug!("rendered topic: {:#?}", rendered);
 
     // Build D-Bus flat action array: [key, label, key, label, ...]
+    // Keys are index-based (action_0, action_1, ...) to avoid collisions
+    // when two actions share the same display label.
     let dbus_actions: Vec<String> = rendered
         .actions
         .iter()
-        .flat_map(|ra| [ra.label.clone(), ra.label.clone()])
+        .enumerate()
+        .flat_map(|(i, ra)| [format!("action_{i}"), ra.label.clone()])
+        .collect();
+
+    // Build the action data map using keys from dbus_actions (single source of truth)
+    let actions_map: HashMap<String, ExecutableAction> = rendered
+        .actions
+        .into_iter()
+        .zip(dbus_actions.iter().step_by(2))
+        .map(|(ra, key)| (key.clone(), ra.executable))
         .collect();
 
     // Send notification (image fetch happens inside send_notification)
@@ -204,11 +215,7 @@ async fn handle_mqtt_payload(
 
     Ok(Some(ActionData {
         id,
-        actions: rendered
-            .actions
-            .into_iter()
-            .map(|ra| (ra.label, ra.executable))
-            .collect(),
+        actions: actions_map,
     }))
 }
 
