@@ -3,7 +3,7 @@ use clap::Parser;
 use minijinja::{Environment, Value};
 use serde::Deserialize;
 use std::{collections::HashMap, path::PathBuf};
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[derive(Parser)]
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
@@ -320,9 +320,18 @@ impl Config {
 
         // Render settings values through minijinja (resolves {{ env('VAR') }}).
         for (key, value) in config.settings.iter_mut() {
-            *value = env
+            let had_template_syntax = value.contains("{{");
+            let rendered = env
                 .render_str(value, &Value::UNDEFINED)
                 .with_context(|| format!("failed to render setting '{}'", key))?;
+            if had_template_syntax && rendered.is_empty() {
+                warn!(
+                    "setting '{}' contained template syntax but rendered to empty string — \
+                     did you mean to use env('...') or read('...')?",
+                    key
+                );
+            }
+            *value = rendered;
             debug!("resolved setting '{}'", key);
         }
 

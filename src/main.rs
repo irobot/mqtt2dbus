@@ -218,9 +218,9 @@ async fn handle_mqtt_payload(
         http,
     )
     .await
-    .inspect_err(|e| error!("D-Bus signature: {e}"))?;
+    .inspect_err(|e| error!("notification dispatch failed: {e}"))?;
 
-    info!("dbus notifies: {}", id.to_string());
+    info!("dbus notification sent, id={id}");
 
     Ok(Some(ActionData {
         id,
@@ -305,7 +305,8 @@ async fn main() -> Result<()> {
     );
 
     // Set up MQTT
-    let mut mqtt_opts = MqttOptions::new("mqtt2dbus", mqtt.broker.clone(), mqtt.port);
+    let client_id = format!("mqtt2dbus-{}", std::process::id());
+    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.broker.clone(), mqtt.port);
     mqtt_opts.set_keep_alive(std::time::Duration::from_secs(60));
 
     let pass_display = mqtt
@@ -348,16 +349,12 @@ async fn main() -> Result<()> {
     info!("MQTT connection handshake initialized successfully.");
 
     // Create an HTTP client for fetching images
-    let http = Arc::new(
-        Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(Policy::none())
-            .build()?,
-    );
+    let http = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(Policy::none())
+        .build()?;
 
     let proxy = NotificationsProxy::new(&bus).await?;
-    let proxy = Arc::new(proxy);
-    let proxy_clone = proxy.clone();
 
     let action_data_map = Arc::new(Mutex::new(HashMap::<u32, ActionData>::new()));
     let action_data_map_clone = action_data_map.clone();
@@ -400,7 +397,7 @@ async fn main() -> Result<()> {
                     };
 
                     match handle_mqtt_payload(
-                        &proxy_clone.clone(),
+                        &proxy,
                         &publish.topic,
                         &publish.payload,
                         &http,
