@@ -309,6 +309,35 @@ impl Action {
     }
 }
 
+/// Validate that a topic pattern uses only supported wildcards.
+/// Supported: exact match or trailing `/#`.
+/// Rejected: `+` anywhere, bare `#`, mid-pattern `#`, multiple `#`.
+fn validate_topic_pattern(pattern: &str) -> Result<()> {
+    if pattern.contains('+') {
+        bail!(
+            "topic pattern '{}' uses unsupported wildcard '+'; only exact match or trailing '/#' is supported",
+            pattern
+        );
+    }
+    let hash_count = pattern.matches('#').count();
+    if hash_count > 1 {
+        bail!(
+            "topic pattern '{}' contains multiple '#' wildcards; at most one trailing '/#' is supported",
+            pattern
+        );
+    }
+    if hash_count == 1 {
+        let ends_with_slash_hash = pattern.ends_with("/#");
+        if !ends_with_slash_hash {
+            bail!(
+                "topic pattern '{}' uses '#' in an unsupported position; only a trailing '/#' wildcard is supported",
+                pattern
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     /// Load config from file, rendering settings and mqtt credentials through
     /// the provided minijinja environment (resolves `{{ env('VAR') }}` references).
@@ -317,6 +346,11 @@ impl Config {
             .with_context(|| format!("Failed to read config: {}", path.display()))?;
 
         let mut config: Config = toml::from_str(&raw).context("Failed to parse config TOML")?;
+
+        // Validate topic patterns at load time (N9: reject unsupported wildcards).
+        for topic in &config.topics {
+            validate_topic_pattern(&topic.pattern)?;
+        }
 
         // Render settings values through minijinja (resolves {{ env('VAR') }}).
         for (key, value) in config.settings.iter_mut() {
@@ -1518,5 +1552,139 @@ mod tests {
         let rendered = topic.render(&env, &ctx).unwrap();
         assert_eq!(rendered.app_name, "Frigate front_door");
         assert_eq!(rendered.icon, "video-camera");
+    }
+
+    // N9: load-time validation of topic patterns
+
+    #[test]
+    fn test_validate_pattern_exact_ok() {
+        assert!(validate_topic_pattern("frigate/events").is_ok());
+        assert!(validate_topic_pattern("a/b/c").is_ok());
+        assert!(validate_topic_pattern("single").is_ok());
+    }
+
+    #[test]
+    fn test_validate_pattern_trailing_hash_ok() {
+        assert!(validate_topic_pattern("frigate/#").is_ok());
+        assert!(validate_topic_pattern("a/b/c/#").is_ok());
+    }
+
+    #[test]
+    fn test_validate_pattern_plus_rejected() {
+        assert!(validate_topic_pattern("frigate/+").is_err());
+        assert!(validate_topic_pattern("+/events").is_err());
+        assert!(validate_topic_pattern("a/+/c").is_err());
+    }
+
+    #[test]
+    fn test_validate_pattern_bare_hash_rejected() {
+        assert!(validate_topic_pattern("#").is_err());
+    }
+
+    #[test]
+    fn test_validate_pattern_mid_hash_rejected() {
+        assert!(validate_topic_pattern("frigate/#/events").is_err());
+        assert!(validate_topic_pattern("#/frigate/events").is_err());
+    }
+
+    #[test]
+    fn test_validate_pattern_multiple_hash_rejected() {
+        assert!(validate_topic_pattern("a/#/b/#").is_err());
+        assert!(validate_topic_pattern("#/#").is_err());
+    }
+
+    #[test]
+    fn test_load_rejects_plus_wildcard() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+                [settings]
+
+                [[topics]]
+                match = "frigate/+"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                broker = "localhost"
+            "#,
+        );
+        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+            .expect_err("pattern with '+' should be rejected at load time");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("unsupported wildcard '+"),
+            "error should mention the unsupported '+', got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_rejects_bare_hash() -> Result<()> {
+        let path = write_temp_config(
+            r##"
+                [settings]
+
+                [[topics]]
+                match = "#"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                broker = "localhost"
+            "##,
+        );
+        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+            .expect_err("bare '#' pattern should be rejected at load time");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("'#' in an unsupported position"),
+            "error should mention unsupported '#', got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_rejects_mid_pattern_hash() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+                [settings]
+
+                [[topics]]
+                match = "frigate/#/events"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                broker = "localhost"
+            "#,
+        );
+        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+            .expect_err("mid-pattern '#' should be rejected at load time");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("'#' in an unsupported position"),
+            "error should mention unsupported '#', got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_accepts_trailing_hash() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+                [settings]
+
+                [[topics]]
+                match = "frigate/events/#"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                broker = "localhost"
+            "#,
+        );
+        let config = Config::load(&path.path().to_path_buf(), &Environment::new())?;
+        assert_eq!(config.topics[0].pattern, "frigate/events/#");
+        Ok(())
     }
 }
