@@ -169,10 +169,14 @@ async fn handle_mqtt_payload(
 
     // Build template context: spread payload fields at top level + settings
     let ctx: minijinja::Value = serde_json::from_slice(payload).with_context(|| {
+        let preview: String = std::str::from_utf8(payload)
+            .unwrap_or("<invalid utf-8>")
+            .chars()
+            .take(256)
+            .collect();
         format!(
-            "failed to parse JSON on topic {}. json: {}",
-            topic_rule.pattern,
-            String::from_utf8_lossy(payload)
+            "failed to parse JSON on topic {}. json (truncated): {}",
+            topic_rule.pattern, preview
         )
     })?;
 
