@@ -103,23 +103,21 @@ pub async fn action_invoked_listener(
             continue;
         };
         info!("Action invoked {id}: key = {action_key}");
-        let guard = action_data_map
+        let action = action_data_map
             .lock()
-            .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?;
-        // Trying to get the data for an event that occured before the app was started
-        let Some(action_data) = guard.get(&id).cloned() else {
-            warn!("event id={id} occured before the service was started. ignoring.");
-            continue;
-        };
-        info!("got action data: {action_data:?}");
-        let Some(action) = action_data.actions.get(&action_key) else {
+            .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?
+            .get(&id)
+            .and_then(|data| data.actions.get(&action_key))
+            .cloned();
+
+        let Some(action) = action else {
             warn!("no action '{action_key}' found for notification {id}, ignoring");
             continue;
         };
 
         match action {
             ExecutableAction::Url(url) => {
-                open::that(url)
+                open::that(&url)
                     .inspect_err(|err| {
                         warn!("failed to open event url {}: {err:?}", url);
                     })
