@@ -145,24 +145,14 @@ fn prepare_notification(
 
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
-    let NotificationContext {
-        bus,
-        topic,
-        payload,
-        http,
-        topics,
-        env,
-        action_data_map,
-    } = ctx;
-
-    let Some(prepared) = prepare_notification(topics, env, topic, payload)? else {
+    let Some(prepared) = prepare_notification(ctx.topics, ctx.env, ctx.topic, ctx.payload)? else {
         return Ok(());
     };
 
     // fetch image + dispatch D-Bus notification
-    let bus = Arc::clone(bus);
-    let http = (*http).clone();
-    let action_data_map = Arc::clone(action_data_map);
+    let bus = Arc::clone(ctx.bus);
+    let http = (*ctx.http).clone();
+    let action_data_map = Arc::clone(ctx.action_data_map);
     tokio::spawn(async move {
         let Ok(proxy) = NotificationsProxy::new(&bus).await else {
             error!("failed to create D-Bus proxy");
