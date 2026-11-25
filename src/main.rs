@@ -188,9 +188,15 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             return;
         };
         info!("dbus notification sent, id={id}");
-        if let Ok(mut guard) = action_data_map.lock() {
-            guard.insert(id, prepared.actions_map);
-        }
+        action_data_map
+            .lock()
+            .map(|mut guard| guard.insert(id, prepared.actions_map))
+            .inspect_err(|e| {
+                warn!(
+                    "action data map is poisoned; dropping action registration for notification id={id}: {e}"
+                );
+            })
+            .ok();
     });
 
     Ok(())
