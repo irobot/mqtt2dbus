@@ -170,8 +170,10 @@ async fn handle_mqtt_payload(
         return Ok(None);
     };
 
-    // Build template context: spread payload fields at top level + settings
-    let ctx: minijinja::Value = serde_json::from_slice(payload).with_context(|| {
+    // Build template context: spread payload fields at top level + settings.
+    // First validate the payload is a JSON object — non-object payloads (arrays,
+    // strings, numbers) would render to empty/garbage templates.
+    let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
         let preview: String = std::str::from_utf8(payload)
             .unwrap_or("<invalid utf-8>")
             .chars()
@@ -182,6 +184,25 @@ async fn handle_mqtt_payload(
             topic_rule.pattern, preview
         )
     })?;
+    if !json_value.is_object() {
+        let kind = match &json_value {
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Null => "null",
+            // Unreachable: we only reach here when !json_value.is_object()
+            serde_json::Value::Object(_) => "object",
+        };
+        warn!(
+            "Skipping non-object JSON payload on topic '{topic}' (got {kind}); expected a JSON object for template context"
+        );
+        return Ok(None);
+    }
+
+    // Safe: payload was already validated as a valid JSON object above.
+    let ctx: minijinja::Value =
+        serde_json::from_slice(payload).expect("payload already validated as valid JSON object");
 
     // Render templates and validate actions — single config→runtime boundary
     let rendered = topic_rule.render(env, &ctx)?;
