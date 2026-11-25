@@ -1,4 +1,4 @@
-// Needed for the Notifications proxy macro
+// Needed for the zbus-generated proxy trait (macro expansion triggers it)
 #![allow(clippy::too_many_arguments)]
 
 ///
@@ -20,7 +20,7 @@ use zvariant::OwnedValue;
 
 use crate::config::ExecutableAction;
 
-#[derive(Clone, OwnedValue, Type, Serialize, Deserialize)]
+#[derive(Debug, Clone, OwnedValue, Type, Serialize, Deserialize)]
 pub struct ImageData {
     pub width: i32,
     pub height: i32,
@@ -31,18 +31,23 @@ pub struct ImageData {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub struct NotificationSpec {
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub icon: String,
+    pub image_data: Option<ImageData>,
+    pub actions: Vec<String>,
+}
+
 pub async fn dispatch_notification(
     dbus: &NotificationsProxy<'_>,
-    app_name: &str,
-    title: &str,
-    body: &str,
-    app_icon: &str,
-    image_data: Option<ImageData>,
-    actions: Vec<String>,
+    spec: NotificationSpec,
 ) -> Result<u32> {
     info!("Dispatching over D-Bus...");
 
-    if image_data.is_some() {
+    if spec.image_data.is_some() {
         info!("Image attached to notification");
     } else {
         debug!("No image for notification");
@@ -52,18 +57,20 @@ pub async fn dispatch_notification(
     let replaces_id: u32 = 0;
     let timeout: i32 = -1;
 
-    info!("dbus message actions: {:?}", actions);
+    info!("dbus message actions: {:?}", spec.actions);
 
     let result = dbus
         .notify(
-            app_name,
+            &spec.app_name,
             replaces_id,
-            app_icon,
-            title,
-            body,
-            actions,
+            &spec.icon,
+            &spec.title,
+            &spec.body,
+            spec.actions,
             // Build the (iiibiiay) tuple as an OwnedValue
-            NotifyHints { image_data },
+            NotifyHints {
+                image_data: spec.image_data,
+            },
             timeout,
         )
         .await?;
