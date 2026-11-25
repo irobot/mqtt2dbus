@@ -10,26 +10,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use zbus::{
     Connection,
     zvariant::{DeserializeDict, SerializeDict, Type},
 };
-use zvariant::OwnedValue;
 
 use crate::config::ExecutableAction;
-
-#[derive(Debug, Clone, OwnedValue, Type, Serialize, Deserialize)]
-pub struct ImageData {
-    pub width: i32,
-    pub height: i32,
-    pub rowstride: i32,
-    pub has_alpha: bool,
-    pub bits_per_sample: i32,
-    pub channels: i32,
-    pub data: Vec<u8>,
-}
+use crate::image::ImageData;
 
 #[derive(Debug)]
 pub struct NotificationSpec {
