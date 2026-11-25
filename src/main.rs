@@ -366,6 +366,9 @@ async fn main() -> Result<()> {
     let (client, mut event_loop) = AsyncClient::new(mqtt_opts, 1024);
 
     for topic in &topics {
+        // QoS 0 (AtMostOnce): messages published during a disconnect are lost.
+        // This is deliberate — for a notification bridge, stale notifications
+        // are worse than no notification at all.
         client.subscribe(&topic.pattern, QoS::AtMostOnce).await?;
         info!("Subscribed to: {}", topic.pattern);
     }
@@ -417,6 +420,8 @@ async fn main() -> Result<()> {
                     if needs_resubscribe {
                         let mut all_ok = true;
                         for topic in &topics {
+                            // QoS 0 (AtMostOnce): deliberate — stale notifications
+                            // are worse than no notification after a reconnect.
                             match mqtt_client.subscribe(&topic.pattern, QoS::AtMostOnce).await {
                                 Err(e) => {
                                     error!(
