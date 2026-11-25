@@ -294,6 +294,12 @@ async fn main() -> Result<()> {
         anyhow::bail!("mqtt broker must not be empty");
     }
 
+    if topics.is_empty() {
+        anyhow::bail!(
+            "config contains no topic rules; add at least one [topic] to the config file"
+        );
+    }
+
     env.add_global("settings", Value::from_pairs(settings.iter()));
 
     // Connect to the D-Bus session bus
