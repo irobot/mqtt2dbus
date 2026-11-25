@@ -60,12 +60,12 @@ struct PreparedNotification {
     pub actions_map: HashMap<String, ExecutableAction>,
 }
 
-/// Pure decision phase: match topic → validate JSON → render templates → build
-/// action structures. No I/O, no tokio runtime required.
+/// Match topic → validate JSON → render templates → build
+/// action structures.
 ///
-/// Returns `Ok(None)` when the message should be silently skipped (no matching
-/// rule, or non-object payload). Returns `Err` for hard failures (malformed
-/// JSON, template rendering errors).
+/// Returns:
+/// - `Ok(None)` when the message should be silently skipped.
+/// - `Err` for hard failures (malformed JSON, template rendering errors).
 fn prepare_notification(
     topics: &[Topic],
     env: &Environment<'_>,
@@ -153,12 +153,11 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         action_data_map,
     } = ctx;
 
-    // Pure decision phase (testable without runtime)
     let Some(prepared) = prepare_notification(topics, env, topic, payload)? else {
         return Ok(());
     };
 
-    // I/O phase: fetch image + dispatch D-Bus notification
+    // fetch image + dispatch D-Bus notification
     let bus = Arc::clone(bus);
     let http = (*http).clone();
     let action_data_map = Arc::clone(action_data_map);
