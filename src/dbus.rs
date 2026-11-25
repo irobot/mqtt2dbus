@@ -87,15 +87,9 @@ pub struct NotifyHints {
     image_data: Option<ImageData>,
 }
 
-#[derive(Clone, Debug)]
-pub struct ActionData {
-    pub id: u32,
-    pub actions: HashMap<String, ExecutableAction>,
-}
-
 pub async fn action_invoked_listener(
     bus: Arc<Connection>,
-    action_data_map: Arc<Mutex<HashMap<u32, ActionData>>>,
+    action_data_map: Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)
         .await
@@ -114,7 +108,7 @@ pub async fn action_invoked_listener(
             .lock()
             .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?
             .get(&id)
-            .and_then(|data| data.actions.get(&action_key))
+            .and_then(|actions| actions.get(&action_key))
             .cloned();
 
         let Some(action) = action else {
@@ -151,7 +145,7 @@ pub async fn action_invoked_listener(
 
 pub async fn notification_closed_listener(
     bus: Arc<Connection>,
-    action_data_map: Arc<Mutex<HashMap<u32, ActionData>>>,
+    action_data_map: Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)
         .await

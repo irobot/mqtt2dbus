@@ -21,7 +21,7 @@ use zbus::Connection;
 use crate::{
     config::{Config, ExecutableAction, Topic, resolve_config_path, topic_matches},
     dbus::{
-        ActionData, ImageData, NotificationSpec, NotificationsProxy, action_invoked_listener,
+        ImageData, NotificationSpec, NotificationsProxy, action_invoked_listener,
         dispatch_notification, notification_closed_listener,
     },
 };
@@ -146,7 +146,7 @@ struct NotificationContext<'a> {
     http: &'a Client,
     topics: &'a [Topic],
     env: &'a Environment<'a>,
-    action_data_map: &'a Arc<Mutex<HashMap<u32, ActionData>>>,
+    action_data_map: &'a Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
 }
 
 /// MQTT Message Handling
@@ -266,13 +266,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         };
         info!("dbus notification sent, id={id}");
         if let Ok(mut guard) = action_data_map.lock() {
-            guard.insert(
-                id,
-                ActionData {
-                    id,
-                    actions: actions_map,
-                },
-            );
+            guard.insert(id, actions_map);
         }
     });
 
@@ -418,7 +412,9 @@ async fn main() -> Result<()> {
         .redirect(Policy::none())
         .build()?;
 
-    let action_data_map = Arc::new(Mutex::new(HashMap::<u32, ActionData>::new()));
+    let action_data_map = Arc::new(Mutex::new(
+        HashMap::<u32, HashMap<String, ExecutableAction>>::new(),
+    ));
     let action_data_map_clone = action_data_map.clone();
 
     // Clone client to be able to resubscribe on reconnect.
