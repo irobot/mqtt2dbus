@@ -9,15 +9,11 @@ use minijinja::{Environment, Value};
 
 use crate::config::{Action, CommandAction, LabeledAction, Topic, UrlAction};
 
-// ─── Constants ───────────────────────────────────────────────────────────────
-
 /// Maximum allowed length (in bytes) for a command or any single argument.
 pub const MAX_COMMAND_LEN: usize = 4096;
 
 /// Schemes permitted for action-button URLs.
 const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https"];
-
-// ─── Output types ────────────────────────────────────────────────────────────
 
 /// A fully-rendered, validated command ready for spawning.
 /// Construction validates; an invalid value cannot exist in this type.
@@ -28,7 +24,7 @@ pub struct ExecutableCommandAction {
 }
 
 impl ExecutableCommandAction {
-    /// Validate and construct. Rejects empty commands, null bytes, and strings exceeding MAX_COMMAND_LEN.
+    /// Fails on empty command, null bytes, and strings exceeding MAX_COMMAND_LEN.
     pub fn new(command: String, args: Vec<String>) -> Result<Self, String> {
         if command.is_empty() {
             return Err("command must not be empty".into());
@@ -89,8 +85,6 @@ pub struct RenderedTopic {
     pub icon: String,
 }
 
-// ─── Internal helpers ────────────────────────────────────────────────────────
-
 /// Validate that a rendered URL uses an allowed scheme.
 fn validate_url_scheme(url_str: &str) -> Result<String> {
     let parsed = url::Url::parse(url_str)
@@ -105,8 +99,6 @@ fn validate_url_scheme(url_str: &str) -> Result<String> {
     }
     Ok(url_str.to_string())
 }
-
-// ─── Impl blocks (methods on config types, defined here) ─────────────────────
 
 impl Topic {
     /// Render all templates and convert actions to their executable forms.
@@ -215,8 +207,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    // ─── Test helpers ────────────────────────────────────────────────────────
-
     fn render_ctx(json: &str) -> Value {
         serde_json::from_str(json).expect("failed to parse render context as JSON")
     }
@@ -248,8 +238,6 @@ mod tests {
         });
         env
     }
-
-    // ─── Topic::render() basics ──────────────────────────────────────────────
 
     #[test]
     fn test_render_drops_empty_image() {
@@ -287,8 +275,6 @@ mod tests {
 
         assert!(topic.render(&env, &ctx).is_err());
     }
-
-    // ─── Action rendering ────────────────────────────────────────────────────
 
     #[test]
     fn test_render_action_command_renders_args() {
@@ -367,8 +353,6 @@ mod tests {
             _ => panic!("expected an ExecutableAction::Url"),
         }
     }
-
-    // ─── Template interpolation (integration) ────────────────────────────────
 
     #[test]
     fn test_render_replaces_template_variables() {
@@ -449,8 +433,6 @@ mod tests {
         );
     }
 
-    // ─── env() function (render-time) ────────────────────────────────────────
-
     #[test]
     fn test_render_env_function_resolves_var() {
         let env = test_env(&[("MY_VAR", "render_value")]);
@@ -509,8 +491,6 @@ mod tests {
         // The function returns the raw string; it is NOT re-parsed as a template.
         assert_eq!(rendered.title, "{{ env('OTHER') }}");
     }
-
-    // ─── read() function (render-time) ───────────────────────────────────────
 
     #[test]
     fn test_render_read_function_reads_file() {
@@ -587,8 +567,6 @@ mod tests {
         assert_eq!(rendered.title, "[line1\nline2]");
     }
 
-    // ─── ExecutableCommandAction validation ──────────────────────────────────
-
     #[test]
     fn test_executable_command_new_rejects_empty() {
         let err = ExecutableCommandAction::new(String::new(), vec![]).unwrap_err();
@@ -627,8 +605,6 @@ mod tests {
         assert_eq!(exec.command, "mpv");
         assert_eq!(exec.args, vec!["-q"]);
     }
-
-    // ─── Topic::render() with actions → RenderedTopic ────────────────────────
 
     #[test]
     fn test_render_topic_with_valid_actions() {
@@ -675,8 +651,6 @@ mod tests {
             _ => panic!("expected Command"),
         }
     }
-
-    // ─── Action URL scheme validation (W4 security fix) ──────────────────────
 
     #[test]
     fn test_url_scheme_http_allowed() {
@@ -747,8 +721,6 @@ mod tests {
         assert!(action.to_executable(&env, &ctx).is_err());
     }
 
-    // ─── Invalid command in Topic::render() ──────────────────────────────────
-
     #[test]
     fn test_render_topic_with_invalid_command_returns_err() {
         let env = Environment::new();
@@ -773,8 +745,6 @@ mod tests {
         let result = topic.render(&env, &ctx);
         assert!(result.is_err());
     }
-
-    // ─── app_name and icon fields ────────────────────────────────────────────
 
     #[test]
     fn test_render_app_name_and_icon_defaults() {
