@@ -34,6 +34,7 @@ pub struct Cli {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MqttSettings {
     pub broker: String,
     #[serde(default = "default_mqtt_port")]
@@ -47,6 +48,7 @@ fn default_mqtt_port() -> u16 {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub settings: HashMap<String, String>,
     pub topics: Vec<Topic>,
@@ -1664,6 +1666,115 @@ mod tests {
         assert!(
             chain.contains("'#' in an unsupported position"),
             "error should mention unsupported '#', got: {chain}"
+        );
+        Ok(())
+    }
+
+    // W1: deny_unknown_fields on Config and MqttSettings
+
+    #[test]
+    fn test_config_rejects_unknown_top_level_field() {
+        let raw = r#"
+            [settings]
+            camera = "front_door"
+
+            [[topics]]
+            match = "frigate/events"
+            title = "t"
+            body = "b"
+
+            [mqtt]
+            broker = "localhost"
+
+            topcis = []
+        "#;
+        let err =
+            toml::from_str::<Config>(raw).expect_err("unknown top-level field should be rejected");
+        assert!(
+            err.to_string().contains("topcis"),
+            "error should mention the unknown field name, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_mqtt_settings_rejects_unknown_field() {
+        let raw = r#"
+            [settings]
+
+            [[topics]]
+            match = "t"
+            title = "t"
+            body = "b"
+
+            [mqtt]
+            broker = "localhost"
+            keep_alive = 60
+        "#;
+        let err = toml::from_str::<Config>(raw).expect_err("unknown mqtt field should be rejected");
+        assert!(
+            err.to_string().contains("keep_alive"),
+            "error should mention the unknown field name, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_load_rejects_unknown_top_level_field() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+                [settings]
+                camera = "front_door"
+
+                [[topics]]
+                match = "frigate/events"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                broker = "localhost"
+
+                brocker = "localhost"
+            "#,
+        );
+        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+            .expect_err("unknown top-level field should be rejected at load time");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("Failed to parse config TOML"),
+            "expected a TOML parse error, got: {chain}"
+        );
+        assert!(
+            chain.contains("brocker"),
+            "error should mention the unknown field name, got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_rejects_unknown_mqtt_field() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+                [settings]
+
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                broker = "localhost"
+                keep_alive = 60
+            "#,
+        );
+        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+            .expect_err("unknown mqtt field should be rejected at load time");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("Failed to parse config TOML"),
+            "expected a TOML parse error, got: {chain}"
+        );
+        assert!(
+            chain.contains("keep_alive"),
+            "error should mention the unknown field name, got: {chain}"
         );
         Ok(())
     }
