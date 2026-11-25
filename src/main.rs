@@ -1,6 +1,7 @@
 mod config;
 mod dbus;
 mod image;
+mod render;
 
 use clap::Parser;
 use config::Cli;
@@ -19,12 +20,13 @@ use tracing::{debug, error, info, warn};
 use zbus::Connection;
 
 use crate::{
-    config::{Config, ExecutableAction, Topic, resolve_config_path, topic_matches},
+    config::{Config, Topic, resolve_config_path, topic_matches},
     dbus::{
         NotificationSpec, NotificationsProxy, action_invoked_listener, dispatch_notification,
         notification_closed_listener,
     },
     image::fetch_image_as_dbus_hint,
+    render::ExecutableAction,
 };
 
 /// Maximum MQTT packet size in bytes (1 MB), applied to both incoming and
