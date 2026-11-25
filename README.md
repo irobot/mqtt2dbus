@@ -126,13 +126,15 @@ base_url = "https://{{ env('DOMAIN') }}"   # rendered at startup
 
 #### `[[topics]]`
 
-| Field     | Required | Description                                                                                  |
-| --------- | -------- | -------------------------------------------------------------------------------------------- |
-| `match`   | yes      | MQTT topic pattern (exact or trailing `/#`)                                                  |
-| `title`   | yes      | Notification title (Jinja2 template)                                                         |
-| `body`    | yes      | Notification body (Jinja2 template)                                                          |
-| `image`   | no       | Image URL to fetch as thumbnail (Jinja2 template). Omitted if it renders to an empty string. |
-| `actions` | no       | List of action buttons (see below)                                                           |
+| Field      | Required | Description                                                                                  |
+| ---------- | -------- | -------------------------------------------------------------------------------------------- |
+| `match`    | yes      | MQTT topic pattern (exact or trailing `/#`)                                                  |
+| `title`    | yes      | Notification title (Jinja2 template)                                                         |
+| `body`     | yes      | Notification body (Jinja2 template)                                                          |
+| `image`    | no       | Image URL to fetch as thumbnail (Jinja2 template). Omitted if it renders to an empty string. |
+| `app_name` | no       | App name shown in notification center (Jinja2 template). Defaults to `mqtt2dbus`.            |
+| `icon`     | no       | Icon name (Jinja2 template). Defaults to theme/default icon.                                 |
+| `actions`  | no       | List of action buttons (see below)                                                           |
 
 #### `[[topics.actions]]`
 
@@ -156,9 +158,6 @@ args    = ["{{ stream_url }}", "--no-video"]
 - `command` — **static string, never rendered.** Must be the literal binary name
   (e.g. `mpv`, `ffplay`).
 - `args` — each entry rendered as a template.
-
-> **TODO:** Enforce in code that `command` is not passed through the template
-> renderer.
 
 #### `[mqtt]`
 
@@ -213,7 +212,7 @@ If the file is not readable, `read()` returns an empty string.
 | Pattern          | Matches                                                                       |
 | ---------------- | ----------------------------------------------------------------------------- |
 | `frigate/events` | exactly `frigate/events`                                                      |
-| `frigate/#`      | `frigate/` and everything under it (e.g. `frigate/events`, `frigate/reviews`) |
+| `frigate/#`      | `frigate` and everything under it (e.g. `frigate/events`, `frigate/reviews`)   |
 
 ## Building
 
