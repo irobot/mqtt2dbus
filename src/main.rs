@@ -21,8 +21,8 @@ use zbus::Connection;
 use crate::{
     config::{Config, ExecutableAction, Topic, resolve_config_path, topic_matches},
     dbus::{
-        ActionData, ImageData, NotificationsProxy, action_invoked_listener, dispatch_notification,
-        notification_closed_listener,
+        ActionData, ImageData, NotificationSpec, NotificationsProxy, action_invoked_listener,
+        dispatch_notification, notification_closed_listener,
     },
 };
 
@@ -134,55 +134,31 @@ async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<ImageD
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_notification(
-    dbus: &NotificationsProxy<'_>,
-    app_name: &str,
-    title: &str,
-    body: &str,
-    icon: &str,
-    image_url: Option<&str>,
-    actions: Vec<String>,
-    http: &Client,
-) -> Result<u32> {
-    // Fetch and attach image if a URL was provided
-    let image_data = if let Some(url) = image_url {
-        fetch_image_as_dbus_hint(http, url)
-            .await
-            .inspect_err(|e| {
-                warn!("image fetch failed: {e:#}");
-            })
-            .ok()
-    } else {
-        None
-    };
-
-    dispatch_notification(dbus, app_name, title, body, icon, image_data, actions).await
-}
-
 /// Helper struct for [`handle_mqtt_payload`].
 ///
-/// Bundles the shared dependencies (D-Bus proxy, HTTP client, template
+/// Bundles the shared dependencies (D-Bus connection, HTTP client, template
 /// environment, topic rules) with the per-message data (topic, payload)
 /// needed to handle a single MQTT publish.
 struct NotificationContext<'a> {
-    dbus: &'a NotificationsProxy<'a>,
+    bus: &'a Arc<Connection>,
     topic: &'a str,
     payload: &'a [u8],
     http: &'a Client,
     topics: &'a [Topic],
     env: &'a Environment<'a>,
+    action_data_map: &'a Arc<Mutex<HashMap<u32, ActionData>>>,
 }
 
 /// MQTT Message Handling
-async fn handle_mqtt_payload(ctx: &NotificationContext<'_>) -> Result<Option<ActionData>> {
+async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let NotificationContext {
-        dbus,
+        bus,
         topic,
         payload,
         http,
         topics,
         env,
+        action_data_map,
     } = ctx;
 
     // Find matching topic rule
@@ -193,7 +169,7 @@ async fn handle_mqtt_payload(ctx: &NotificationContext<'_>) -> Result<Option<Act
         // every one of them spammed the logs; the info remains available
         // under RUST_LOG=debug.
         debug!("No rule matched topic: {}", topic);
-        return Ok(None);
+        return Ok(());
     };
 
     // Build template context: spread payload fields at top level + settings.
@@ -223,7 +199,7 @@ async fn handle_mqtt_payload(ctx: &NotificationContext<'_>) -> Result<Option<Act
         warn!(
             "Skipping non-object JSON payload on topic '{topic}' (got {kind}); expected a JSON object for template context"
         );
-        return Ok(None);
+        return Ok(());
     }
 
     // Safe: payload was already validated as a valid JSON object above.
@@ -253,26 +229,54 @@ async fn handle_mqtt_payload(ctx: &NotificationContext<'_>) -> Result<Option<Act
         .map(|(ra, key)| (key.clone(), ra.executable))
         .collect();
 
-    // Send notification (image fetch happens inside send_notification)
-    let id = send_notification(
-        dbus,
-        &rendered.app_name,
-        &rendered.title,
-        &rendered.body,
-        &rendered.icon,
-        rendered.image.as_deref(),
-        dbus_actions,
-        http,
-    )
-    .await
-    .inspect_err(|e| error!("notification dispatch failed: {e}"))?;
+    // Spawn the notification dispatch in a background task to avoid
+    // head-of-line blocking (image fetch + D-Bus call don't block the event loop)
+    let bus = Arc::clone(bus);
+    let http = (*http).clone();
+    let action_data_map = Arc::clone(action_data_map);
+    tokio::spawn(async move {
+        let Ok(proxy) = NotificationsProxy::new(&bus).await else {
+            error!("failed to create D-Bus proxy");
+            return;
+        };
 
-    info!("dbus notification sent, id={id}");
+        let image_data = if let Some(url) = &rendered.image {
+            fetch_image_as_dbus_hint(&http, url)
+                .await
+                .inspect_err(|e| warn!("image fetch failed: {e:#}"))
+                .ok()
+        } else {
+            None
+        };
 
-    Ok(Some(ActionData {
-        id,
-        actions: actions_map,
-    }))
+        let spec = NotificationSpec {
+            app_name: rendered.app_name,
+            title: rendered.title,
+            body: rendered.body,
+            icon: rendered.icon,
+            image_data,
+            actions: dbus_actions,
+        };
+
+        let Ok(id) = dispatch_notification(&proxy, spec)
+            .await
+            .inspect_err(|e| error!("notification dispatch failed: {e}"))
+        else {
+            return;
+        };
+        info!("dbus notification sent, id={id}");
+        if let Ok(mut guard) = action_data_map.lock() {
+            guard.insert(
+                id,
+                ActionData {
+                    id,
+                    actions: actions_map,
+                },
+            );
+        }
+    });
+
+    Ok(())
 }
 
 #[tokio::main]
@@ -414,13 +418,14 @@ async fn main() -> Result<()> {
         .redirect(Policy::none())
         .build()?;
 
-    let proxy = NotificationsProxy::new(&bus).await?;
-
     let action_data_map = Arc::new(Mutex::new(HashMap::<u32, ActionData>::new()));
     let action_data_map_clone = action_data_map.clone();
 
     // Clone client to be able to resubscribe on reconnect.
     let mqtt_client = client.clone();
+
+    // Clone bus for the event loop (original is used by D-Bus signal listeners)
+    let bus_for_event_loop = bus.clone();
 
     // Spawn the MQTT event loop in a background task
     tokio::spawn(async move {
@@ -459,34 +464,18 @@ async fn main() -> Result<()> {
                     };
 
                     let ctx = NotificationContext {
-                        dbus: &proxy,
+                        bus: &bus_for_event_loop,
                         topic: &publish.topic,
                         payload: &publish.payload,
                         http: &http,
                         topics: &topics,
                         env: &env,
+                        action_data_map: &action_data_map,
                     };
 
-                    match handle_mqtt_payload(&ctx).await.inspect_err(|e| {
+                    if let Err(e) = handle_mqtt_payload(ctx).await {
                         error!("mqtt payload error: {:?}", e);
-                    }) {
-                        Err(_) => {
-                            continue;
-                        }
-                        Ok(Some(action_data)) => {
-                            if action_data_map
-                                .lock()
-                                .map(|mut guard| {
-                                    guard.insert(action_data.id, action_data);
-                                })
-                                .inspect_err(|err| error!("action data map write: {err}"))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        _ => (),
-                    };
+                    }
                 }
                 Err(e) => {
                     error!("MQTT error: {e}");
