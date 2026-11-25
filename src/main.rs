@@ -14,7 +14,7 @@ use minijinja::{Environment, Value};
 use reqwest::Client;
 use reqwest::redirect::Policy;
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use url::Url;
 use zbus::Connection;
 
@@ -33,6 +33,11 @@ const MAX_PIXELS: u64 = 50_000_000; // ~50 MP
 /// Maximum longest-side dimension (in pixels) for notification images.
 /// Images larger than this are downscaled to fit, preserving aspect ratio.
 const MAX_IMAGE_DIMENSION: u32 = 256;
+/// Maximum MQTT packet size in bytes (1 MB), applied to both incoming and
+/// outgoing packets. Notification payloads are small JSON documents; anything
+/// larger is rejected by rumqttc *before* it is buffered, bounding memory use
+/// against a malicious or buggy publisher.
+const MAX_MQTT_PACKET_SIZE: usize = 1024 * 1024;
 
 /// Fetches an image from a URL, converts to RGBA, and returns the data
 /// in the format expected by the `image-data` D-Bus hint:
@@ -166,7 +171,12 @@ async fn handle_mqtt_payload(
 ) -> Result<Option<ActionData>> {
     // Find matching topic rule
     let Some(topic_rule) = topics.iter().find(|t| topic_matches(&t.pattern, topic)) else {
-        warn!("No rule matched topic: {}", topic);
+        // debug! (not warn!): unmatched messages are expected whenever the
+        // broker delivers more traffic than the rules cover (broad
+        // subscriptions, redeliveries during reconnect windows). Warning on
+        // every one of them spammed the logs; the info remains available
+        // under RUST_LOG=debug.
+        debug!("No rule matched topic: {}", topic);
         return Ok(None);
     };
 
@@ -335,6 +345,10 @@ async fn main() -> Result<()> {
     let client_id = format!("mqtt2dbus-{}", std::process::id());
     let mut mqtt_opts = MqttOptions::new(client_id, mqtt.broker.clone(), mqtt.port);
     mqtt_opts.set_keep_alive(std::time::Duration::from_secs(60));
+    // Cap packet size explicitly instead of relying on rumqttc's
+    // implementation-defined default: oversized incoming packets are rejected
+    // before they can be buffered (see MAX_MQTT_PACKET_SIZE).
+    mqtt_opts.set_max_packet_size(MAX_MQTT_PACKET_SIZE, MAX_MQTT_PACKET_SIZE);
 
     let pass_display = mqtt
         .password
