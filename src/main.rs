@@ -48,6 +48,99 @@ struct NotificationContext<'a> {
     action_data_map: &'a Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
 }
 
+/// Output of the pure decision phase: everything needed to dispatch a
+/// notification, minus the I/O (image fetch + D-Bus call).
+struct PreparedNotification {
+    /// Fully rendered spec. `image_data` is always `None` here — the I/O task
+    /// fills it in after fetching.
+    pub spec: NotificationSpec,
+    /// Rendered image URL to fetch (if the topic rule has one).
+    pub image_url: Option<String>,
+    /// Action key → executable mapping for the ActionInvoked handler.
+    pub actions_map: HashMap<String, ExecutableAction>,
+}
+
+/// Pure decision phase: match topic → validate JSON → render templates → build
+/// action structures. No I/O, no tokio runtime required.
+///
+/// Returns `Ok(None)` when the message should be silently skipped (no matching
+/// rule, or non-object payload). Returns `Err` for hard failures (malformed
+/// JSON, template rendering errors).
+fn prepare_notification(
+    topics: &[Topic],
+    env: &Environment<'_>,
+    topic: &str,
+    payload: &[u8],
+) -> Result<Option<PreparedNotification>> {
+    // 1. Find matching topic rule
+    let Some(topic_rule) = topics.iter().find(|t| topic_matches(&t.pattern, topic)) else {
+        debug!("No rule matched topic: {}", topic);
+        return Ok(None);
+    };
+
+    // 2. Parse and validate JSON payload
+    let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
+        let preview: String = std::str::from_utf8(payload)
+            .unwrap_or("<invalid utf-8>")
+            .chars()
+            .take(256)
+            .collect();
+        format!(
+            "failed to parse JSON on topic {}. json (truncated): {}",
+            topic_rule.pattern, preview
+        )
+    })?;
+
+    if !json_value.is_object() {
+        let kind = match &json_value {
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Null => "null",
+            serde_json::Value::Object(_) => "object", // unreachable
+        };
+        warn!(
+            "Skipping non-object JSON payload on topic '{topic}' (got {kind}); expected a JSON object for template context"
+        );
+        return Ok(None);
+    }
+
+    // 3. Build minijinja context (single parse, no double-decode)
+    let template_ctx = minijinja::Value::from(minijinja::value::Serde(json_value));
+
+    // 4. Render templates and validate actions
+    let rendered = topic_rule.render(env, &template_ctx)?;
+    tracing::debug!("rendered topic: {:#?}", rendered);
+
+    // 5. Build D-Bus flat action array + action data map simultaneously
+    let mut dbus_actions: Vec<String> = Vec::with_capacity(rendered.actions.len() * 2);
+    let mut actions_map: HashMap<String, ExecutableAction> =
+        HashMap::with_capacity(rendered.actions.len());
+
+    for (i, ra) in rendered.actions.iter().enumerate() {
+        let key = format!("action_{i}");
+        dbus_actions.extend([key.clone(), ra.label.clone()]);
+        actions_map.insert(key, ra.executable.clone());
+    }
+
+    // 6. Build the spec (image_data filled later by I/O task)
+    let spec = NotificationSpec {
+        app_name: rendered.app_name,
+        title: rendered.title,
+        body: rendered.body,
+        icon: rendered.icon,
+        image_data: None,
+        actions: dbus_actions,
+    };
+
+    Ok(Some(PreparedNotification {
+        spec,
+        image_url: rendered.image,
+        actions_map,
+    }))
+}
+
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let NotificationContext {
@@ -60,76 +153,12 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         action_data_map,
     } = ctx;
 
-    // Find matching topic rule
-    let Some(topic_rule) = topics.iter().find(|t| topic_matches(&t.pattern, topic)) else {
-        // debug! (not warn!): unmatched messages are expected whenever the
-        // broker delivers more traffic than the rules cover (broad
-        // subscriptions, redeliveries during reconnect windows). Warning on
-        // every one of them spammed the logs; the info remains available
-        // under RUST_LOG=debug.
-        debug!("No rule matched topic: {}", topic);
+    // Pure decision phase (testable without runtime)
+    let Some(prepared) = prepare_notification(topics, env, topic, payload)? else {
         return Ok(());
     };
 
-    // Build template context: spread payload fields at top level + settings.
-    // First validate the payload is a JSON object — non-object payloads (arrays,
-    // strings, numbers) would render to empty/garbage templates.
-    let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
-        let preview: String = std::str::from_utf8(payload)
-            .unwrap_or("<invalid utf-8>")
-            .chars()
-            .take(256)
-            .collect();
-        format!(
-            "failed to parse JSON on topic {}. json (truncated): {}",
-            topic_rule.pattern, preview
-        )
-    })?;
-    if !json_value.is_object() {
-        let kind = match &json_value {
-            serde_json::Value::Array(_) => "array",
-            serde_json::Value::String(_) => "string",
-            serde_json::Value::Number(_) => "number",
-            serde_json::Value::Bool(_) => "boolean",
-            serde_json::Value::Null => "null",
-            // Unreachable: we only reach here when !json_value.is_object()
-            serde_json::Value::Object(_) => "object",
-        };
-        warn!(
-            "Skipping non-object JSON payload on topic '{topic}' (got {kind}); expected a JSON object for template context"
-        );
-        return Ok(());
-    }
-
-    // Safe: payload was already validated as a valid JSON object above.
-    let ctx: minijinja::Value =
-        serde_json::from_slice(payload).expect("payload already validated as valid JSON object");
-
-    // Render templates and validate actions — single config→runtime boundary
-    let rendered = topic_rule.render(env, &ctx)?;
-
-    tracing::debug!("rendered topic: {:#?}", rendered);
-
-    // Build D-Bus flat action array: [key, label, key, label, ...]
-    // Keys are index-based (action_0, action_1, ...) to avoid collisions
-    // when two actions share the same display label.
-    let dbus_actions: Vec<String> = rendered
-        .actions
-        .iter()
-        .enumerate()
-        .flat_map(|(i, ra)| [format!("action_{i}"), ra.label.clone()])
-        .collect();
-
-    // Build the action data map using keys from dbus_actions (single source of truth)
-    let actions_map: HashMap<String, ExecutableAction> = rendered
-        .actions
-        .into_iter()
-        .zip(dbus_actions.iter().step_by(2))
-        .map(|(ra, key)| (key.clone(), ra.executable))
-        .collect();
-
-    // Spawn the notification dispatch in a background task to avoid
-    // head-of-line blocking (image fetch + D-Bus call don't block the event loop)
+    // I/O phase: fetch image + dispatch D-Bus notification
     let bus = Arc::clone(bus);
     let http = (*http).clone();
     let action_data_map = Arc::clone(action_data_map);
@@ -139,7 +168,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             return;
         };
 
-        let image_data = if let Some(url) = &rendered.image {
+        let image_data = if let Some(url) = &prepared.image_url {
             fetch_image_as_dbus_hint(&http, url)
                 .await
                 .inspect_err(|e| warn!("image fetch failed: {e:#}"))
@@ -148,14 +177,8 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             None
         };
 
-        let spec = NotificationSpec {
-            app_name: rendered.app_name,
-            title: rendered.title,
-            body: rendered.body,
-            icon: rendered.icon,
-            image_data,
-            actions: dbus_actions,
-        };
+        let mut spec = prepared.spec;
+        spec.image_data = image_data;
 
         let Ok(id) = dispatch_notification(&proxy, spec)
             .await
@@ -165,7 +188,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         };
         info!("dbus notification sent, id={id}");
         if let Ok(mut guard) = action_data_map.lock() {
-            guard.insert(id, actions_map);
+            guard.insert(id, prepared.actions_map);
         }
     });
 
@@ -412,4 +435,106 @@ async fn main() -> Result<()> {
     client.disconnect().await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minijinja::Environment;
+
+    fn test_env() -> Environment<'static> {
+        let mut env = Environment::new();
+        env.add_global(
+            "settings",
+            minijinja::Value::from_pairs([("host", "10.0.0.1")]),
+        );
+        env
+    }
+
+    #[test]
+    fn no_matching_topic_returns_none() {
+        let topics: Vec<Topic> = vec![];
+        let result = prepare_notification(&topics, &test_env(), "some/topic", br#"{"a":1}"#);
+        assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn non_object_payload_returns_none() {
+        let topics: Vec<Topic> = vec![Topic {
+            pattern: "cam/#".into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+        }];
+        let result = prepare_notification(&topics, &test_env(), "cam/1", b"[1,2,3]");
+        assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn valid_payload_produces_prepared() {
+        let topics: Vec<Topic> = vec![Topic {
+            pattern: "cam/#".into(),
+            title: "{{ name }}".into(),
+            body: "detected {{ count }}".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+        }];
+        let result = prepare_notification(
+            &topics,
+            &test_env(),
+            "cam/1",
+            br#"{"name":"front","count":3}"#,
+        )
+        .unwrap()
+        .expect("should be Some");
+        assert_eq!(result.spec.title, "front");
+        assert_eq!(result.spec.body, "detected 3");
+        assert!(result.image_url.is_none());
+    }
+
+    #[test]
+    fn actions_are_mapped_correctly() {
+        let topics: Vec<Topic> = vec![Topic {
+            pattern: "t".into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![config::LabeledAction {
+                label: "Open".into(),
+                config: config::Action::Url(config::UrlAction {
+                    url: "https://example.com/{{ id }}".into(),
+                }),
+            }],
+            app_name: None,
+            icon: None,
+        }];
+        let result = prepare_notification(&topics, &test_env(), "t", br#"{"id":"42"}"#)
+            .unwrap()
+            .expect("should be Some");
+        assert_eq!(
+            result.spec.actions,
+            vec!["action_0".to_string(), "Open".to_string()]
+        );
+        assert!(result.actions_map.contains_key("action_0"));
+    }
+
+    #[test]
+    fn invalid_json_returns_err() {
+        let topics: Vec<Topic> = vec![Topic {
+            pattern: "t".into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+        }];
+        let result = prepare_notification(&topics, &test_env(), "t", b"not json");
+        assert!(result.is_err());
+    }
 }
