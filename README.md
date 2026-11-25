@@ -221,7 +221,7 @@ If the file is not readable, `read()` returns an empty string.
 ```sh
 nix build                # → result/bin/mqtt2dbus
 nix run                  # run directly
-nix shell                # enter dev shell
+nix develop              # enter dev shell
 ```
 
 For non-Nix Linux distributions (where the dynamic linker path differs):
@@ -287,7 +287,7 @@ login.
 ## Development
 
 ```sh
-nix shell                # dev shell with toolchain + dependencies
+nix develop              # dev shell with toolchain + dependencies
 cargo test               # run unit tests
 RUST_LOG=debug mqtt2dbus  # verbose logging
 ```
