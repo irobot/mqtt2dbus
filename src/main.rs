@@ -160,15 +160,31 @@ async fn send_notification(
     dispatch_notification(dbus, app_name, title, body, icon, image_data, actions).await
 }
 
+/// Helper struct for [`handle_mqtt_payload`].
+///
+/// Bundles the shared dependencies (D-Bus proxy, HTTP client, template
+/// environment, topic rules) with the per-message data (topic, payload)
+/// needed to handle a single MQTT publish.
+struct NotificationContext<'a> {
+    dbus: &'a NotificationsProxy<'a>,
+    topic: &'a str,
+    payload: &'a [u8],
+    http: &'a Client,
+    topics: &'a [Topic],
+    env: &'a Environment<'a>,
+}
+
 /// MQTT Message Handling
-async fn handle_mqtt_payload(
-    dbus: &NotificationsProxy<'_>,
-    topic: &str,
-    payload: &[u8],
-    http: &Client,
-    topics: &[Topic],
-    env: &Environment<'_>,
-) -> Result<Option<ActionData>> {
+async fn handle_mqtt_payload(ctx: &NotificationContext<'_>) -> Result<Option<ActionData>> {
+    let NotificationContext {
+        dbus,
+        topic,
+        payload,
+        http,
+        topics,
+        env,
+    } = ctx;
+
     // Find matching topic rule
     let Some(topic_rule) = topics.iter().find(|t| topic_matches(&t.pattern, topic)) else {
         // debug! (not warn!): unmatched messages are expected whenever the
@@ -442,16 +458,16 @@ async fn main() -> Result<()> {
                         continue;
                     };
 
-                    match handle_mqtt_payload(
-                        &proxy,
-                        &publish.topic,
-                        &publish.payload,
-                        &http,
-                        &topics,
-                        &env,
-                    )
-                    .await
-                    .inspect_err(|e| {
+                    let ctx = NotificationContext {
+                        dbus: &proxy,
+                        topic: &publish.topic,
+                        payload: &publish.payload,
+                        http: &http,
+                        topics: &topics,
+                        env: &env,
+                    };
+
+                    match handle_mqtt_payload(&ctx).await.inspect_err(|e| {
                         error!("mqtt payload error: {:?}", e);
                     }) {
                         Err(_) => {
