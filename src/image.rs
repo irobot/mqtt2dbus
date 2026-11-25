@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 use url::Url;
-use zbus::zvariant::Type;
+use zbus::Type;
 use zvariant::OwnedValue;
 
 /// Maximum response body size in bytes (20 MB).

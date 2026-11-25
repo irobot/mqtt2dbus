@@ -11,10 +11,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
-use zbus::{
-    Connection,
-    zvariant::{DeserializeDict, SerializeDict, Type},
-};
+use zbus::{Connection, DeserializeDict, SerializeDict, Type};
 
 use crate::config::ExecutableAction;
 use crate::image::ImageData;
