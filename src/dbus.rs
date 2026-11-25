@@ -52,6 +52,8 @@ pub async fn dispatch_notification(
     let replaces_id: u32 = 0;
     let timeout: i32 = -1;
 
+    info!("dbus message actions: {:?}", actions);
+
     let result = dbus
         .notify(
             app_name,
@@ -59,14 +61,12 @@ pub async fn dispatch_notification(
             app_icon,
             title,
             body,
-            actions.clone(),
+            actions,
             // Build the (iiibiiay) tuple as an OwnedValue
             NotifyHints { image_data },
             timeout,
         )
         .await?;
-
-    info!("dbus message actions: {:?}", actions);
 
     Ok(result)
 }
@@ -77,7 +77,7 @@ pub struct NotifyHints {
     // Add fields for the hints you actually use.
     // For example, to pass an image as a notification icon:
     #[zvariant(rename = "image-data")]
-    image_data: Option<ImageData>, // not quite right for raw bytes
+    image_data: Option<ImageData>,
 }
 
 #[derive(Clone, Debug)]
