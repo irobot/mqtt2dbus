@@ -72,6 +72,9 @@ pub struct NotifyHints {
     image_data: Option<ImageData>,
 }
 
+// Exits permanently if the signal stream ends or errors; no reconnection is
+// attempted. This is acceptable because the session bus is highly stable and
+// the daemon runs as a user service that dies with the session.
 pub async fn action_invoked_listener(
     bus: Arc<Connection>,
     action_data_map: Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
@@ -128,6 +131,9 @@ pub async fn action_invoked_listener(
     Ok(())
 }
 
+// Exits permanently if the signal stream ends or errors; no reconnection is
+// attempted. This is acceptable because the session bus is highly stable and
+// the daemon runs as a user service that dies with the session.
 pub async fn notification_closed_listener(
     bus: Arc<Connection>,
     action_data_map: Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,

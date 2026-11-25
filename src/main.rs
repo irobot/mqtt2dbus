@@ -432,14 +432,16 @@ async fn main() -> Result<()> {
         let bus = bus.clone();
         let action_data_map = action_data_map.clone();
         tokio::spawn(async move {
-            if let Err(e) = action_invoked_listener(bus, action_data_map).await {
-                error!("action_invoked_listener exited: {e:#}");
+            match action_invoked_listener(bus, action_data_map).await {
+                Ok(()) => info!("action_invoked_listener exited (stream ended)"),
+                Err(e) => error!("action_invoked_listener exited: {e:#}"),
             }
         });
     }
     tokio::spawn(async move {
-        if let Err(e) = notification_closed_listener(bus, action_data_map).await {
-            error!("notification_closed_listener exited: {e:#}");
+        match notification_closed_listener(bus, action_data_map).await {
+            Ok(()) => info!("notification_closed_listener exited (stream ended)"),
+            Err(e) => error!("notification_closed_listener exited: {e:#}"),
         }
     });
 
