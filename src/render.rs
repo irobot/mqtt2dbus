@@ -1,0 +1,818 @@
+//! Template rendering and action validation.
+//!
+//! Transforms deserialized config types (from `crate::config`) into fully-rendered,
+//! validated runtime values ready for D-Bus dispatch. All security validation
+//! (URL scheme allow-listing, command null-byte/length checks) lives here.
+
+use anyhow::{Context, Result, bail};
+use minijinja::{Environment, Value};
+
+use crate::config::{Action, CommandAction, LabeledAction, Topic, UrlAction};
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+
+/// Maximum allowed length (in bytes) for a command or any single argument.
+pub const MAX_COMMAND_LEN: usize = 4096;
+
+/// Schemes permitted for action-button URLs.
+const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https"];
+
+// ─── Output types ────────────────────────────────────────────────────────────
+
+/// A fully-rendered, validated command ready for spawning.
+/// Construction validates; an invalid value cannot exist in this type.
+#[derive(Clone, Debug)]
+pub struct ExecutableCommandAction {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+impl ExecutableCommandAction {
+    /// Validate and construct. Rejects empty commands, null bytes, and strings exceeding MAX_COMMAND_LEN.
+    pub fn new(command: String, args: Vec<String>) -> Result<Self, String> {
+        if command.is_empty() {
+            return Err("command must not be empty".into());
+        }
+        if let Some(pos) = command.find('\0') {
+            return Err(format!(
+                "command '{}' contains a null byte",
+                &command[..pos]
+            ));
+        }
+        if command.len() > MAX_COMMAND_LEN {
+            return Err(format!(
+                "command is {} bytes (max {})",
+                command.len(),
+                MAX_COMMAND_LEN
+            ));
+        }
+        for arg in &args {
+            if let Some(pos) = arg.find('\0') {
+                return Err(format!("argument '{}' contains a null byte", &arg[..pos]));
+            }
+            if arg.len() > MAX_COMMAND_LEN {
+                return Err(format!(
+                    "an argument is {} bytes (max {})",
+                    arg.len(),
+                    MAX_COMMAND_LEN
+                ));
+            }
+        }
+        Ok(Self { command, args })
+    }
+}
+
+/// Runtime counterpart to the config-level `Action` enum.
+/// Carries final values, validated at construction.
+#[derive(Clone, Debug)]
+pub enum ExecutableAction {
+    Url(String),
+    Command(ExecutableCommandAction),
+}
+
+/// A rendered action: label + validated executable payload.
+#[derive(Clone, Debug)]
+pub struct RenderedAction {
+    pub label: String,
+    pub executable: ExecutableAction,
+}
+
+/// The output of `Topic::render()`. All fields are final, concrete values.
+/// No templates remain. Image is a URL (fetching happens elsewhere).
+#[derive(Debug)]
+pub struct RenderedTopic {
+    pub title: String,
+    pub body: String,
+    pub image: Option<String>,
+    pub actions: Vec<RenderedAction>,
+    pub app_name: String,
+    pub icon: String,
+}
+
+// ─── Internal helpers ────────────────────────────────────────────────────────
+
+/// Validate that a rendered URL uses an allowed scheme.
+fn validate_url_scheme(url_str: &str) -> Result<String> {
+    let parsed = url::Url::parse(url_str)
+        .with_context(|| format!("rendered action URL is not a valid URL: '{url_str}'"))?;
+    if !ALLOWED_URL_SCHEMES.contains(&parsed.scheme()) {
+        bail!(
+            "action URL scheme '{}' is not allowed (only {} permitted): '{}'",
+            parsed.scheme(),
+            ALLOWED_URL_SCHEMES.join("/"),
+            url_str
+        );
+    }
+    Ok(url_str.to_string())
+}
+
+// ─── Impl blocks (methods on config types, defined here) ─────────────────────
+
+impl Topic {
+    /// Render all templates and convert actions to their executable forms.
+    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedTopic> {
+        let title = env
+            .render_str(&self.title, ctx)
+            .with_context(|| format!("failed to render title for topic {}", self.pattern))?;
+
+        let body = env
+            .render_str(&self.body, ctx)
+            .with_context(|| format!("failed to render body for topic {}", self.pattern))?;
+
+        let image = self
+            .image
+            .as_ref()
+            .map(|template| {
+                env.render_str(template, ctx).with_context(|| {
+                    format!(
+                        "failed to render image template: {} for topic: {}",
+                        self.pattern, template
+                    )
+                })
+            })
+            .transpose()?
+            .filter(|s| !s.is_empty());
+
+        let actions = self
+            .actions
+            .iter()
+            .map(|la| {
+                la.render_executable(env, ctx)
+                    .with_context(|| format!("failed to render action '{}'", la.label))
+            })
+            .collect::<Result<Vec<RenderedAction>>>()?;
+
+        let app_name = self
+            .app_name
+            .as_ref()
+            .map(|template| {
+                env.render_str(template, ctx).with_context(|| {
+                    format!("failed to render app_name for topic {}", self.pattern)
+                })
+            })
+            .transpose()?
+            .unwrap_or_else(|| "mqtt2dbus".to_string());
+
+        let icon = self
+            .icon
+            .as_ref()
+            .map(|template| {
+                env.render_str(template, ctx)
+                    .with_context(|| format!("failed to render icon for topic {}", self.pattern))
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        Ok(RenderedTopic {
+            title,
+            body,
+            image,
+            actions,
+            app_name,
+            icon,
+        })
+    }
+}
+
+impl LabeledAction {
+    /// Render the label template and convert the action to its executable form.
+    pub fn render_executable(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedAction> {
+        let label = env
+            .render_str(&self.label, ctx)
+            .with_context(|| format!("failed to render action label '{}'", self.label))?;
+        let executable = self.config.to_executable(env, ctx)?;
+        Ok(RenderedAction { label, executable })
+    }
+}
+
+impl Action {
+    /// Render templates in this action and convert to its executable form.
+    /// The `command` field is intentionally NOT rendered (W3 security fix).
+    pub fn to_executable(&self, env: &Environment<'_>, ctx: &Value) -> Result<ExecutableAction> {
+        match self {
+            Action::Url(UrlAction { url }) => {
+                let rendered_url = env
+                    .render_str(url, ctx)
+                    .with_context(|| format!("failed to render action URL template '{url}'"))?;
+                let validated = validate_url_scheme(&rendered_url)?;
+                Ok(ExecutableAction::Url(validated))
+            }
+            Action::Command(CommandAction { command, args }) => {
+                let rendered_args = args
+                    .iter()
+                    .map(|arg| env.render_str(arg, ctx))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let exec = ExecutableCommandAction::new(command.clone(), rendered_args)
+                    .map_err(|e| anyhow::anyhow!("command action validation failed: {e}"))?;
+                Ok(ExecutableAction::Command(exec))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    // ─── Test helpers ────────────────────────────────────────────────────────
+
+    fn render_ctx(json: &str) -> Value {
+        serde_json::from_str(json).expect("failed to parse render context as JSON")
+    }
+
+    /// Build a minijinja Environment with an `env()` function backed by
+    /// the provided map — no global process env involved.
+    fn test_env(vars: &[(&str, &str)]) -> Environment<'static> {
+        let map: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut env = Environment::new();
+        env.add_function("env", move |name: String| -> Value {
+            map.get(name.as_str())
+                .map(Value::from)
+                .unwrap_or(Value::UNDEFINED)
+        });
+        env
+    }
+
+    /// Build a minijinja Environment with a `read()` function registered,
+    /// mirroring the production registration in main.rs.
+    fn test_env_with_read() -> Environment<'static> {
+        let mut env = Environment::new();
+        env.add_function("read", |path: String| -> Value {
+            std::fs::read_to_string(&path)
+                .map(|s| Value::from(s.trim_end_matches('\n')))
+                .unwrap_or(Value::UNDEFINED)
+        });
+        env
+    }
+
+    // ─── Topic::render() basics ──────────────────────────────────────────────
+
+    #[test]
+    fn test_render_drops_empty_image() {
+        let env = Environment::new();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "frigate/events".to_string(),
+            title: "Title".to_string(),
+            body: "Body".to_string(),
+            image: Some(String::new()),
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.image, None);
+    }
+
+    #[test]
+    fn test_render_propagates_error() {
+        let env = Environment::new();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "frigate/events".to_string(),
+            title: "{{ ".to_string(),
+            body: "Body".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        assert!(topic.render(&env, &ctx).is_err());
+    }
+
+    // ─── Action rendering ────────────────────────────────────────────────────
+
+    #[test]
+    fn test_render_action_command_renders_args() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+
+        let action = Action::Command(CommandAction {
+            command: "mpv".to_string(),
+            args: vec![
+                "{{ camera_name }}/index.m3u8".to_string(),
+                "--gpu-api=opengl".to_string(),
+            ],
+        });
+
+        let rendered = action.to_executable(&env, &ctx).unwrap();
+        match rendered {
+            ExecutableAction::Command(ExecutableCommandAction { command, args }) => {
+                assert_eq!(command, "mpv");
+                assert_eq!(args.len(), 2);
+                assert_eq!(args[0], "front_door/index.m3u8");
+                assert_eq!(args[1], "--gpu-api=opengl");
+            }
+            _ => panic!("expected an ExecutableAction::Command"),
+        }
+    }
+
+    #[test]
+    fn test_render_action_command_does_not_render_command_field() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera_name": "evil"}"#);
+        let action = Action::Command(CommandAction {
+            command: "{{ camera_name }}".to_string(), // would be dangerous if rendered
+            args: vec![],
+        });
+        let rendered = action.to_executable(&env, &ctx).unwrap();
+        match rendered {
+            ExecutableAction::Command(ExecutableCommandAction { command, .. }) => {
+                assert_eq!(command, "{{ camera_name }}"); // must remain unrendered
+            }
+            _ => panic!("expected an ExecutableAction::Command"),
+        }
+    }
+
+    #[test]
+    fn test_render_action_url() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+
+        let action = Action::Url(UrlAction {
+            url: "https://example.com/{{ camera_name }}".to_string(),
+        });
+
+        let rendered = action.to_executable(&env, &ctx).unwrap();
+        match rendered {
+            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com/front_door"),
+            _ => panic!("expected an ExecutableAction::Url"),
+        }
+    }
+
+    #[test]
+    fn test_render_labeled_action() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+
+        let labeled = LabeledAction {
+            label: "Open {{ camera_name }}".to_string(),
+            config: Action::Url(UrlAction {
+                url: "https://example.com".to_string(),
+            }),
+        };
+
+        let rendered = labeled.render_executable(&env, &ctx).unwrap();
+        assert_eq!(rendered.label, "Open front_door");
+        match rendered.executable {
+            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com"),
+            _ => panic!("expected an ExecutableAction::Url"),
+        }
+    }
+
+    // ─── Template interpolation (integration) ────────────────────────────────
+
+    #[test]
+    fn test_render_replaces_template_variables() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+
+        let topic = Topic {
+            pattern: "frigate/events".to_string(),
+            title: "{{ camera_name }} snapshot".to_string(),
+            body: "Motion detected on {{ camera_name }}".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.title, "front_door snapshot");
+        assert_eq!(rendered.body, "Motion detected on front_door");
+    }
+
+    #[test]
+    fn test_render_replaces_nested_template_variables() {
+        let env = Environment::new();
+        let ctx = render_ctx(
+            r#"{
+                "after": {
+                    "id": 42,
+                    "camera": "front_door",
+                    "severity": "record",
+                    "data": { "objects": ["person", "car"] }
+                }
+            }"#,
+        );
+
+        let topic = Topic {
+            pattern: "frigate/reviews".to_string(),
+            title: "{{ after.severity | capitalize }}".to_string(),
+            body: "A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"
+                .to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.title, "Record");
+        assert_eq!(rendered.body, "A person, car detected: front_door");
+    }
+
+    #[test]
+    fn test_render_image_template_with_settings() {
+        let mut env = Environment::new();
+        env.add_global(
+            "settings",
+            Value::from_pairs([("frigate_base_url", "https://frigate.example.com")]),
+        );
+        let ctx = render_ctx(r#"{"after": {"camera": "front_door"}}"#);
+
+        let topic = Topic {
+            pattern: "frigate/reviews".to_string(),
+            title: "Event".to_string(),
+            body: "Body".to_string(),
+            image: Some(
+                "{{ settings.frigate_base_url }}/api/events/{{ after.camera }}/thumbnail.jpg"
+                    .to_string(),
+            ),
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(
+            rendered.image.as_deref(),
+            Some("https://frigate.example.com/api/events/front_door/thumbnail.jpg")
+        );
+    }
+
+    // ─── env() function (render-time) ────────────────────────────────────────
+
+    #[test]
+    fn test_render_env_function_resolves_var() {
+        let env = test_env(&[("MY_VAR", "render_value")]);
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "t".to_string(),
+            title: "{{ env('MY_VAR') }}".to_string(),
+            body: "b".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.title, "render_value");
+    }
+
+    #[test]
+    fn test_render_env_function_missing_var_empty() {
+        let env = test_env(&[]);
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "t".to_string(),
+            title: "[{{ env('DOES_NOT_EXIST') }}]".to_string(),
+            body: "b".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        // Missing var → UNDEFINED → renders as empty string.
+        assert_eq!(rendered.title, "[]");
+    }
+
+    #[test]
+    fn test_render_env_function_no_recursion() {
+        let env = test_env(&[("RECUR", "{{ env('OTHER') }}")]);
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "t".to_string(),
+            title: "{{ env('RECUR') }}".to_string(),
+            body: "b".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        // The function returns the raw string; it is NOT re-parsed as a template.
+        assert_eq!(rendered.title, "{{ env('OTHER') }}");
+    }
+
+    // ─── read() function (render-time) ───────────────────────────────────────
+
+    #[test]
+    fn test_render_read_function_reads_file() {
+        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        use std::io::Write;
+        file.write_all(b"my_secret_value\n")
+            .expect("failed to write temp file");
+
+        let env = test_env_with_read();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "t".to_string(),
+            title: format!("{{{{ read('{}') }}}}", file.path().display()),
+            body: "b".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        // Trailing newline is trimmed.
+        assert_eq!(rendered.title, "my_secret_value");
+    }
+
+    #[test]
+    fn test_render_read_function_missing_file_empty() {
+        // Create a temp file then delete it, leaving a unique non-existent path.
+        let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        let path = temp.path().to_path_buf();
+        std::fs::remove_file(&path).expect("failed to remove temp file");
+
+        let env = test_env_with_read();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "t".to_string(),
+            title: format!("[{{{{ read('{}') }}}}]", path.display()),
+            body: "b".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        // Missing file → UNDEFINED → renders as empty string.
+        assert_eq!(rendered.title, "[]");
+    }
+
+    #[test]
+    fn test_render_read_function_trims_trailing_newline() {
+        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        use std::io::Write;
+        file.write_all(b"line1\nline2\n")
+            .expect("failed to write temp file");
+
+        let env = test_env_with_read();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "t".to_string(),
+            title: format!("[{{{{ read('{}') }}}}]", file.path().display()),
+            body: "b".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        // Only the final trailing newline is trimmed; internal newlines preserved.
+        assert_eq!(rendered.title, "[line1\nline2]");
+    }
+
+    // ─── ExecutableCommandAction validation ──────────────────────────────────
+
+    #[test]
+    fn test_executable_command_new_rejects_empty() {
+        let err = ExecutableCommandAction::new(String::new(), vec![]).unwrap_err();
+        assert!(err.contains("must not be empty"));
+    }
+
+    #[test]
+    fn test_executable_command_new_rejects_null_byte_in_command() {
+        let err = ExecutableCommandAction::new("bad\0cmd".into(), vec![]).unwrap_err();
+        assert!(err.contains("null byte"));
+    }
+
+    #[test]
+    fn test_executable_command_new_rejects_null_byte_in_arg() {
+        let err = ExecutableCommandAction::new("ok".into(), vec!["a\0b".into()]).unwrap_err();
+        assert!(err.contains("null byte"));
+    }
+
+    #[test]
+    fn test_executable_command_new_rejects_long_command() {
+        let long = "x".repeat(MAX_COMMAND_LEN + 1);
+        let err = ExecutableCommandAction::new(long, vec![]).unwrap_err();
+        assert!(err.contains("max"));
+    }
+
+    #[test]
+    fn test_executable_command_new_rejects_long_arg() {
+        let long = "x".repeat(MAX_COMMAND_LEN + 1);
+        let err = ExecutableCommandAction::new("ok".into(), vec![long]).unwrap_err();
+        assert!(err.contains("max"));
+    }
+
+    #[test]
+    fn test_executable_command_new_accepts_valid() {
+        let exec = ExecutableCommandAction::new("mpv".into(), vec!["-q".into()]).unwrap();
+        assert_eq!(exec.command, "mpv");
+        assert_eq!(exec.args, vec!["-q"]);
+    }
+
+    // ─── Topic::render() with actions → RenderedTopic ────────────────────────
+
+    #[test]
+    fn test_render_topic_with_valid_actions() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera": "front"}"#);
+
+        let topic = Topic {
+            pattern: "test".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: vec![
+                LabeledAction {
+                    label: "Open {{ camera }}".to_string(),
+                    config: Action::Url(UrlAction {
+                        url: "https://ex.com/{{ camera }}".into(),
+                    }),
+                },
+                LabeledAction {
+                    label: "Play".to_string(),
+                    config: Action::Command(CommandAction {
+                        command: "mpv".into(),
+                        args: vec!["{{ camera }}.m3u8".into()],
+                    }),
+                },
+            ],
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.actions.len(), 2);
+        assert_eq!(rendered.actions[0].label, "Open front");
+        match &rendered.actions[0].executable {
+            ExecutableAction::Url(url) => assert_eq!(url, "https://ex.com/front"),
+            _ => panic!("expected Url"),
+        }
+        assert_eq!(rendered.actions[1].label, "Play");
+        match &rendered.actions[1].executable {
+            ExecutableAction::Command(cmd) => {
+                assert_eq!(cmd.command, "mpv");
+                assert_eq!(cmd.args, vec!["front.m3u8"]);
+            }
+            _ => panic!("expected Command"),
+        }
+    }
+
+    // ─── Action URL scheme validation (W4 security fix) ──────────────────────
+
+    #[test]
+    fn test_url_scheme_http_allowed() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "http://example.com".to_string(),
+        });
+        let rendered = action.to_executable(&env, &ctx).unwrap();
+        match rendered {
+            ExecutableAction::Url(url) => assert_eq!(url, "http://example.com"),
+            _ => panic!("expected Url variant"),
+        }
+    }
+
+    #[test]
+    fn test_url_scheme_https_allowed() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "https://example.com".to_string(),
+        });
+        let rendered = action.to_executable(&env, &ctx).unwrap();
+        match rendered {
+            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com"),
+            _ => panic!("expected Url variant"),
+        }
+    }
+
+    #[test]
+    fn test_url_scheme_file_rejected() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "file:///etc/passwd".to_string(),
+        });
+        assert!(action.to_executable(&env, &ctx).is_err());
+    }
+
+    #[test]
+    fn test_url_scheme_custom_app_rejected() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "myapp://open/something".to_string(),
+        });
+        assert!(action.to_executable(&env, &ctx).is_err());
+    }
+
+    #[test]
+    fn test_url_scheme_payload_controlled_rejected() {
+        // Simulates a compromised publisher injecting a file:// URL via template
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
+        let action = Action::Url(UrlAction {
+            url: "{{ url }}".to_string(),
+        });
+        assert!(action.to_executable(&env, &ctx).is_err());
+    }
+
+    #[test]
+    fn test_url_scheme_invalid_url_rejected() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{}"#);
+        let action = Action::Url(UrlAction {
+            url: "not a url".to_string(),
+        });
+        assert!(action.to_executable(&env, &ctx).is_err());
+    }
+
+    // ─── Invalid command in Topic::render() ──────────────────────────────────
+
+    #[test]
+    fn test_render_topic_with_invalid_command_returns_err() {
+        let env = Environment::new();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "test".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: vec![LabeledAction {
+                label: "Bad".to_string(),
+                config: Action::Command(CommandAction {
+                    command: String::new(), // empty → invalid
+                    args: vec![],
+                }),
+            }],
+            app_name: None,
+            icon: None,
+        };
+
+        let result = topic.render(&env, &ctx);
+        assert!(result.is_err());
+    }
+
+    // ─── app_name and icon fields ────────────────────────────────────────────
+
+    #[test]
+    fn test_render_app_name_and_icon_defaults() {
+        let env = Environment::new();
+        let ctx = render_ctx("{}");
+
+        let topic = Topic {
+            pattern: "frigate/events".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: None,
+            icon: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.app_name, "mqtt2dbus");
+        assert_eq!(rendered.icon, "");
+    }
+
+    #[test]
+    fn test_render_app_name_and_icon_custom() {
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"camera": "front_door"}"#);
+
+        let topic = Topic {
+            pattern: "frigate/events".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: Vec::new(),
+            app_name: Some("Frigate {{ camera }}".to_string()),
+            icon: Some("video-camera".to_string()),
+        };
+
+        let rendered = topic.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.app_name, "Frigate front_door");
+        assert_eq!(rendered.icon, "video-camera");
+    }
+}

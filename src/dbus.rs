@@ -13,8 +13,8 @@ use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 use zbus::{Connection, DeserializeDict, SerializeDict, Type};
 
-use crate::config::ExecutableAction;
 use crate::image::ImageData;
+use crate::render::ExecutableAction;
 
 #[derive(Debug)]
 pub struct NotificationSpec {
