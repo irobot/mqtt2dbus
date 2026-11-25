@@ -15,12 +15,12 @@ use anyhow::{Context, Result};
 use minijinja::{Environment, Value};
 use reqwest::Client;
 use reqwest::redirect::Policy;
-use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
+use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
 use tracing::{debug, error, info, warn};
 use zbus::Connection;
 
 use crate::{
-    config::{Config, Topic, resolve_config_path, topic_matches},
+    config::{Config, MqttSettings, Topic, resolve_config_path, topic_matches},
     dbus::{
         NotificationSpec, NotificationsProxy, action_invoked_listener, dispatch_notification,
         notification_closed_listener,
@@ -202,6 +202,53 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Connect to the MQTT broker and subscribe to all configured topics.
+///
+/// Subscribes with QoS 0 (AtMostOnce): messages published during a disconnect
+/// are lost. This is deliberate — for a notification bridge, stale
+/// notifications are worse than no notification at all.
+async fn setup_mqtt(mqtt: &MqttSettings, topics: &[Topic]) -> Result<(AsyncClient, EventLoop)> {
+    let client_id = format!("mqtt2dbus-{}", std::process::id());
+    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.broker.clone(), mqtt.port);
+    mqtt_opts.set_keep_alive(Duration::from_secs(60));
+    // Cap packet size explicitly instead of relying on rumqttc's
+    // implementation-defined default: oversized incoming packets are rejected
+    // before they can be buffered (see MAX_MQTT_PACKET_SIZE).
+    mqtt_opts.set_max_packet_size(MAX_MQTT_PACKET_SIZE, MAX_MQTT_PACKET_SIZE);
+
+    if let (Some(user), Some(pass)) = (&mqtt.username, &mqtt.password) {
+        mqtt_opts.set_credentials(user.clone(), pass.clone());
+    }
+
+    let (client, mut event_loop) = AsyncClient::new(mqtt_opts, 1024);
+
+    for topic in topics {
+        client.subscribe(&topic.pattern, QoS::AtMostOnce).await?;
+        info!("Subscribed to: {}", topic.pattern);
+    }
+
+    info!(
+        "Connecting to MQTT at {}:{} targeting '{}'...",
+        mqtt.broker,
+        mqtt.port,
+        topics
+            .iter()
+            .map(|t| t.pattern.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    // Connect and subscribe
+    event_loop
+        .poll()
+        .await
+        .context("MQTT initial poll failed")?;
+
+    info!("MQTT connection handshake initialized successfully.");
+
+    Ok((client, event_loop))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -268,6 +315,16 @@ async fn main() -> Result<()> {
         anyhow::bail!("mqtt broker must not be empty");
     }
 
+    let pass_display = mqtt
+        .password
+        .as_ref()
+        .map(|_| "**********")
+        .unwrap_or("(none)");
+    info!(
+        "mqtt config: broker={}, port={}, username={:?}, password={}",
+        mqtt.broker, mqtt.port, mqtt.username, pass_display
+    );
+
     if topics.is_empty() {
         anyhow::bail!(
             "config contains no topic rules; add at least one [topic] to the config file"
@@ -285,55 +342,7 @@ async fn main() -> Result<()> {
     );
 
     // Set up MQTT
-    let client_id = format!("mqtt2dbus-{}", std::process::id());
-    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.broker.clone(), mqtt.port);
-    mqtt_opts.set_keep_alive(std::time::Duration::from_secs(60));
-    // Cap packet size explicitly instead of relying on rumqttc's
-    // implementation-defined default: oversized incoming packets are rejected
-    // before they can be buffered (see MAX_MQTT_PACKET_SIZE).
-    mqtt_opts.set_max_packet_size(MAX_MQTT_PACKET_SIZE, MAX_MQTT_PACKET_SIZE);
-
-    let pass_display = mqtt
-        .password
-        .as_ref()
-        .map(|_| "**********")
-        .unwrap_or("(none)");
-    info!(
-        "mqtt config: broker={}, port={}, username={:?}, password={}",
-        mqtt.broker, mqtt.port, mqtt.username, pass_display
-    );
-    if let (Some(user), Some(pass)) = (mqtt.username, mqtt.password) {
-        mqtt_opts.set_credentials(user, pass);
-    }
-
-    let (client, mut event_loop) = AsyncClient::new(mqtt_opts, 1024);
-
-    for topic in &topics {
-        // QoS 0 (AtMostOnce): messages published during a disconnect are lost.
-        // This is deliberate — for a notification bridge, stale notifications
-        // are worse than no notification at all.
-        client.subscribe(&topic.pattern, QoS::AtMostOnce).await?;
-        info!("Subscribed to: {}", topic.pattern);
-    }
-
-    info!(
-        "Connecting to MQTT at {}:{} targeting '{}'...",
-        mqtt.broker,
-        mqtt.port,
-        topics
-            .iter()
-            .map(|t| t.pattern.clone())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-
-    // Connect and subscribe
-    event_loop
-        .poll()
-        .await
-        .context("MQTT initial poll failed")?;
-
-    info!("MQTT connection handshake initialized successfully.");
+    let (client, mut event_loop) = setup_mqtt(&mqtt, &topics).await?;
 
     // Create an HTTP client for fetching images
     let http = Client::builder()
