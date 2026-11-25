@@ -1,7 +1,7 @@
 # TODOs — mqtt2dbus
 
-Maintainer todos for mqtt2dbus, moved here from `AGENTS.md` (which is
-reserved for targeted work only).
+Maintainer todos for mqtt2dbus, moved here from `AGENTS.md` (which is reserved
+for targeted work only).
 
 ## Quirks & Pitfalls
 
@@ -12,18 +12,9 @@ reserved for targeted work only).
    that field in `dbus.rs`: "not quite right for raw bytes". Works via
    `SerializeDict` → `(iiibiiay)` tuple, but treat as fragile if changing the
    hint.
-3. **Subscriptions use `QoS::AtMostOnce`** (the `subscribe()` calls in
-   `main()`, `src/main.rs`) — messages can be lost on reconnect; MQTT
-   auto-reconnect is relied upon via `poll()` retry (see the comment in the
-   event-loop task).
-4. **Nightly-only toolchain.** Plain `cargo build` fails on stable; use
+3. **Nightly-only toolchain.** Plain `cargo build` fails on stable; use
    `nix shell` or install nightly. OpenSSL is a hard build dependency
    (native-tls).
-5. Minor: `Config::load(path: &PathBuf)` should be `&Path` (clippy would flag);
+4. Minor: `Config::load(path: &PathBuf)` should be `&Path` (clippy would flag);
    `flake.nix` `checks` duplicates the whole build stanza instead of reusing
    `makeRustPackage`.
-
-## Open Questions
-
-- [ ] Should `config.toml` stay in the repo as an example (using `{{ env() }}`
-      for secrets), move to an `example/` dir, or be gitignored?

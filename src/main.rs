@@ -490,8 +490,12 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => {
                     error!("MQTT error: {e}");
-                    // poll() will automatically attempt to reconnect on next iteration
-                    // but we need to re-subscribe to the topics.
+                    // Auto-reconnect relies on poll() retrying on the next
+                    // iteration; it re-establishes the connection itself.
+                    // Re-subscription is manual (clean_session = true drops
+                    // subscriptions), and messages published during the
+                    // disconnect window are lost — QoS 0 is deliberate, see
+                    // the subscribe() comments above.
                     needs_resubscribe = true;
                     // Wait a few seconds before retrying to avoid flooding the logs with errors
                     tokio::time::sleep(Duration::from_secs(5)).await;
