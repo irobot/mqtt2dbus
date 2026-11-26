@@ -143,6 +143,30 @@ fn validate_topic_pattern(pattern: &str) -> Result<()> {
     Ok(())
 }
 
+impl Cli {
+    /// Cli-provided values override environment and config ones
+    pub fn apply_overrides(&self, mqtt: &mut MqttSettings) -> Result<()> {
+        if let Some(host) = &self.host {
+            mqtt.broker = host.clone();
+        }
+        if let Some(port) = self.port {
+            mqtt.port = port;
+        }
+        if let Some(username) = &self.username {
+            mqtt.username = Some(username.clone());
+        }
+        if let Some(password) = &self.password {
+            mqtt.password = Some(password.clone());
+        }
+        if let Some(path) = &self.password_file {
+            let content = std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read password file: {}", path.display()))?;
+            mqtt.password = Some(content.trim_end_matches('\n').to_string());
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     /// Load config from file, rendering settings and mqtt credentials through
     /// the provided minijinja environment (resolves `{{ env('VAR') }}` references).
