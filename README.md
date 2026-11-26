@@ -14,8 +14,9 @@ the bridge is source-agnostic.
 1. Connects to an MQTT broker and subscribes to configured topic patterns.
 2. For each incoming message, matches it against your topic rules.
 3. Renders the notification **title**, **body**, **image URL**, and **action
-   labels/args** using [Jinja2-style templates](https://minijinja.org/) with the
-   JSON payload as context.
+   labels/args** using
+   [Jinja2-style templates](https://docs.rs/minijinja/latest/minijinja/) with
+   the JSON payload as context.
 4. Sends a desktop notification over the D-Bus session bus, optionally with a
    thumbnail and action buttons.
 
@@ -116,8 +117,8 @@ url   = "http://homeassistant.local:8123"
 Key-value pairs made available as `{{ settings.<key> }}` in all templates.
 Useful for base URLs, paths, or other shared values.
 
-Setting values are rendered as minijinja templates at config load time, so
-they can use the `env()` function to pull from environment variables:
+Setting values are rendered as minijinja templates at config load time, so they
+can use the `env()` function to pull from environment variables:
 
 ```toml
 [settings]
@@ -201,18 +202,18 @@ agenix, or Docker secrets:
 If the file is not readable, `read()` returns an empty string.
 
 > **Security note:** The path argument is evaluated at render time. In
-> per-message templates (title, body, image, actions), payload data is
-> available as template variables — if you interpolate a payload field into a
-> `read()` path, a compromised publisher controls which file is read. This is
-> the same trust model as all other template rendering: the MQTT broker and its
+> per-message templates (title, body, image, actions), payload data is available
+> as template variables — if you interpolate a payload field into a `read()`
+> path, a compromised publisher controls which file is read. This is the same
+> trust model as all other template rendering: the MQTT broker and its
 > publishers are trusted.
 
 ### Topic matching
 
-| Pattern          | Matches                                                                       |
-| ---------------- | ----------------------------------------------------------------------------- |
-| `frigate/events` | exactly `frigate/events`                                                      |
-| `frigate/#`      | `frigate` and everything under it (e.g. `frigate/events`, `frigate/reviews`)   |
+| Pattern          | Matches                                                                      |
+| ---------------- | ---------------------------------------------------------------------------- |
+| `frigate/events` | exactly `frigate/events`                                                     |
+| `frigate/#`      | `frigate` and everything under it (e.g. `frigate/events`, `frigate/reviews`) |
 
 ## Building
 
@@ -248,14 +249,14 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 
 ### CLI arguments
 
-| Flag                 | Description                                      |
-| -------------------- | ------------------------------------------------ |
-| `--config <path>`    | Path to config file (overrides default)          |
-| `--mqtt-host <host>` | MQTT broker host (overrides config file)         |
-| `--mqtt-port <port>` | MQTT broker port (overrides config file)         |
-| `--mqtt-username <u>`| MQTT username (overrides config file)            |
-| `--mqtt-password <p>`| MQTT password (overrides config file)            |
-| `--mqtt-password-file <path>`| Path to file containing MQTT password (mutually exclusive with `--mqtt-password`) |
+| Flag                          | Description                                                                       |
+| ----------------------------- | --------------------------------------------------------------------------------- |
+| `--config <path>`             | Path to config file (overrides default)                                           |
+| `--mqtt-host <host>`          | MQTT broker host (overrides config file)                                          |
+| `--mqtt-port <port>`          | MQTT broker port (overrides config file)                                          |
+| `--mqtt-username <u>`         | MQTT username (overrides config file)                                             |
+| `--mqtt-password <p>`         | MQTT password (overrides config file)                                             |
+| `--mqtt-password-file <path>` | Path to file containing MQTT password (mutually exclusive with `--mqtt-password`) |
 
 The MQTT flags are useful when the broker details differ from what's in the
 config file (e.g. overriding a remote broker for local testing).
