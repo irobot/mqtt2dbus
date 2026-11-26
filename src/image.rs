@@ -29,11 +29,29 @@ pub struct ImageData {
     pub data: Vec<u8>,
 }
 
+/// Compute the target dimensions for downscaling, or `None` if no resize is needed.
+///
+/// Returns `Ok(None)` if neither dimension exceeds `MAX_IMAGE_DIMENSION` (no resize needed).
+/// Returns `Err` if the image area exceeds `MAX_PIXELS` (decompression bomb guard).
+fn resize_target(width: u32, height: u32) -> Result<Option<(u32, u32)>> {
+    // Guard against decompression bomb before allocating RGBA buffer
+    if (width as u64) * (height as u64) > MAX_PIXELS {
+        anyhow::bail!("image dimensions too large ({width}x{height}, max {MAX_PIXELS} pixels)");
+    }
+
+    if width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION {
+        return Ok(None);
+    }
+    let scale = MAX_IMAGE_DIMENSION as f64 / width.max(height) as f64;
+    let [new_w, new_h] = [width, height].map(|d| (d as f64 * scale).round().max(1.0) as u32);
+    Ok(Some((new_w, new_h)))
+}
+
 /// Fetches an image from a URL, converts to RGBA, and returns the data
 /// in the format expected by the `image-data` D-Bus hint:
 /// (width, height, rowstride, has_alpha, bits_per_sample, channels, raw_bytes)
 pub async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<ImageData> {
-    // Validate URL scheme — only allow http/https
+    // Validate URL scheme - only allow http/https
     let parsed_url =
         Url::parse(url_str).with_context(|| format!("invalid image URL '{url_str}'"))?;
 
@@ -83,30 +101,21 @@ pub async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<Im
     let img = image::load_from_memory(&body)
         .with_context(|| format!("failed to decode image from {url_str}"))?;
 
-    // Guard against decompression bomb before allocating RGBA buffer
-    let (w, h) = (img.width(), img.height());
-    if (w as u64) * (h as u64) > MAX_PIXELS {
-        anyhow::bail!("image dimensions too large ({w}x{h}, max {MAX_PIXELS} pixels): {url_str}");
-    }
-
-    // Downscale if the longest side exceeds MAX_IMAGE_DIMENSION
-    let rgba: image::RgbaImage =
-        if img.width() > MAX_IMAGE_DIMENSION || img.height() > MAX_IMAGE_DIMENSION {
-            let scale = MAX_IMAGE_DIMENSION as f64 / img.width().max(img.height()) as f64;
-            let [new_w, new_h] =
-                [img.width(), img.height()].map(|d| (d as f64 * scale).round().max(1.0) as u32);
-            info!(
-                "Downscaling image from {}x{} to {}x{}",
-                img.width(),
-                img.height(),
-                new_w,
-                new_h
-            );
-            // resize() on a DynamicImage returns its default container (RgbaImage)
-            image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3)
-        } else {
-            img.to_rgba8()
-        };
+    let rgba = if let Some((new_w, new_h)) =
+        resize_target(img.width(), img.height()).with_context(|| format!("image url: {url_str}"))?
+    {
+        info!(
+            "Downscaling image from {}x{} to {}x{}",
+            img.width(),
+            img.height(),
+            new_w,
+            new_h
+        );
+        // resize() on a DynamicImage returns its default container (RgbaImage)
+        image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3)
+    } else {
+        img.to_rgba8()
+    };
 
     let (width, height) = rgba.dimensions();
 
@@ -122,4 +131,74 @@ pub async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<Im
         channels: 4,
         data: rgba.into_raw(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exactly_at_threshold_no_resize() {
+        assert_eq!(resize_target(256, 256).unwrap(), None);
+    }
+
+    #[test]
+    fn just_below_threshold_no_resize() {
+        assert_eq!(resize_target(255, 255).unwrap(), None);
+    }
+
+    #[test]
+    fn small_image_passes_through_unchanged() {
+        assert_eq!(resize_target(100, 50).unwrap(), None);
+        assert_eq!(resize_target(1, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn width_just_above_threshold_resizes() {
+        // scale = 256/257 ≈ 0.9961; new_h = round(100 * 0.9961) = 100
+        assert_eq!(resize_target(257, 100).unwrap(), Some((256, 100)));
+    }
+
+    #[test]
+    fn height_just_above_threshold_resizes() {
+        // scale = 256/257 ≈ 0.9961; new_w = round(100 * 0.9961) = 100
+        assert_eq!(resize_target(100, 257).unwrap(), Some((100, 256)));
+    }
+
+    #[test]
+    fn width_well_above_resizes_preserving_aspect_ratio() {
+        // scale = 256/300 ≈ 0.8533; new_h = round(100 * 0.8533) = 85
+        assert_eq!(resize_target(300, 100).unwrap(), Some((256, 85)));
+    }
+
+    #[test]
+    fn height_well_above_resizes_preserving_aspect_ratio() {
+        // scale = 256/400 = 0.64; new_w = round(100 * 0.64) = 64
+        assert_eq!(resize_target(100, 400).unwrap(), Some((64, 256)));
+    }
+
+    #[test]
+    fn elongated_image_clamps_small_dimension_to_one() {
+        // scale = 256/1000 = 0.256; new_h = round(1 * 0.256) = 0 → clamped to 1
+        assert_eq!(resize_target(1000, 1).unwrap(), Some((256, 1)));
+    }
+
+    #[test]
+    fn bomb_guard_triggers() {
+        // 8000 * 7000 = 56_000_000 > MAX_PIXELS (50_000_000)
+        assert!(resize_target(8000, 7000).is_err());
+    }
+
+    #[test]
+    fn just_under_pixel_limit_does_not_trigger_bomb() {
+        // 7071 * 7071 = 49_999_041 ≤ MAX_PIXELS; will resize since > 256
+        let result = resize_target(7071, 7071).unwrap();
+        assert_eq!(result, Some((256, 256)));
+    }
+
+    #[test]
+    fn just_over_pixel_limit_triggers_bomb() {
+        // 7072 * 7072 = 50_013_184 > MAX_PIXELS
+        assert!(resize_target(7072, 7072).is_err());
+    }
 }
