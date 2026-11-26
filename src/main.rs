@@ -282,24 +282,7 @@ async fn main() -> Result<()> {
         mut mqtt,
     } = Config::load(&config_path, &env)?;
 
-    // Apply CLI overrides for MQTT settings
-    if let Some(host) = cli.host {
-        mqtt.broker = host;
-    }
-    if let Some(port) = cli.port {
-        mqtt.port = port;
-    }
-    if let Some(username) = cli.username {
-        mqtt.username = Some(username);
-    }
-    if let Some(password) = cli.password {
-        mqtt.password = Some(password);
-    }
-    if let Some(path) = &cli.password_file {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read password file: {}", path.display()))?;
-        mqtt.password = Some(content.trim_end_matches('\n').to_string());
-    }
+    cli.apply_overrides(&mut mqtt)?;
 
     if mqtt.broker.trim().is_empty() {
         anyhow::bail!("mqtt broker must not be empty");
