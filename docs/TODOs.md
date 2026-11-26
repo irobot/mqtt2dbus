@@ -15,6 +15,3 @@ for targeted work only).
 3. **Nightly-only toolchain.** Plain `cargo build` fails on stable; use
    `nix shell` or install nightly. OpenSSL is a hard build dependency
    (native-tls).
-4. Minor: `Config::load(path: &PathBuf)` should be `&Path` (clippy would flag);
-   `flake.nix` `checks` duplicates the whole build stanza instead of reusing
-   `makeRustPackage`.
