@@ -68,7 +68,7 @@ struct PreparedNotification {
 /// Returns:
 /// - `Ok(None)` when the message should be silently skipped.
 /// - `Err` for hard failures (malformed JSON, template rendering errors).
-fn prepare_notification(
+fn render_notification(
     topics: &[Topic],
     env: &Environment<'_>,
     topic: &str,
@@ -145,7 +145,7 @@ fn prepare_notification(
 
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
-    let Some(prepared) = prepare_notification(ctx.topics, ctx.env, ctx.topic, ctx.payload)? else {
+    let Some(prepared) = render_notification(ctx.topics, ctx.env, ctx.topic, ctx.payload)? else {
         return Ok(());
     };
 
@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn no_matching_topic_returns_none() {
         let topics: Vec<Topic> = vec![];
-        let result = prepare_notification(&topics, &test_env(), "some/topic", br#"{"a":1}"#);
+        let result = render_notification(&topics, &test_env(), "some/topic", br#"{"a":1}"#);
         assert!(result.unwrap().is_none());
     }
 
@@ -460,7 +460,7 @@ mod tests {
             app_name: None,
             icon: None,
         }];
-        let result = prepare_notification(&topics, &test_env(), "cam/1", b"[1,2,3]");
+        let result = render_notification(&topics, &test_env(), "cam/1", b"[1,2,3]");
         assert!(result.unwrap().is_none());
     }
 
@@ -475,7 +475,7 @@ mod tests {
             app_name: None,
             icon: None,
         }];
-        let result = prepare_notification(
+        let result = render_notification(
             &topics,
             &test_env(),
             "cam/1",
@@ -504,7 +504,7 @@ mod tests {
             app_name: None,
             icon: None,
         }];
-        let result = prepare_notification(&topics, &test_env(), "t", br#"{"id":"42"}"#)
+        let result = render_notification(&topics, &test_env(), "t", br#"{"id":"42"}"#)
             .unwrap()
             .expect("should be Some");
         assert_eq!(
@@ -525,7 +525,7 @@ mod tests {
             app_name: None,
             icon: None,
         }];
-        let result = prepare_notification(&topics, &test_env(), "t", b"not json");
+        let result = render_notification(&topics, &test_env(), "t", b"not json");
         assert!(result.is_err());
     }
 }
