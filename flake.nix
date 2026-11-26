@@ -94,22 +94,6 @@
         echo "> mqtt2dbus dev shell <"
       '';
     };
-    checks.x86_64-linux.default = pkgs.rustPlatform.buildRustPackage {
-      inherit pname version;
-      src = pkgs.lib.cleanSource ./.;
-      cargoLock = {lockFile = ./Cargo.lock;};
-      rustc = toolchain;
-      cargo = toolchain;
-
-      buildInputs = with pkgs; [
-        openssl
-        pkg-config
-      ];
-      nativeBuildInputs = with pkgs; [
-        toolchain
-        pkg-config
-      ];
-      doCheck = true;
-    };
+    checks.x86_64-linux.default = makeRustPackage {} // {doCheck = true;};
   };
 }

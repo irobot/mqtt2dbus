@@ -2,7 +2,10 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use minijinja::{Environment, Value};
 use serde::Deserialize;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use tracing::{debug, warn};
 
 #[derive(Parser)]
@@ -170,7 +173,7 @@ impl Cli {
 impl Config {
     /// Load config from file, rendering settings and mqtt credentials through
     /// the provided minijinja environment (resolves `{{ env('VAR') }}` references).
-    pub fn load(path: &PathBuf, env: &Environment<'_>) -> Result<Self> {
+    pub fn load(path: &Path, env: &Environment<'_>) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read config: {}", path.display()))?;
 
@@ -454,7 +457,7 @@ mod tests {
     #[test]
     fn test_load_valid_config() -> Result<()> {
         let path = write_temp_config(VALID_CONFIG);
-        let config = Config::load(&path.path().to_path_buf(), &Environment::new())?;
+        let config = Config::load(path.path(), &Environment::new())?;
 
         assert_eq!(config.mqtt.broker, "localhost");
         assert_eq!(config.mqtt.port, 1883); // defaults when unset
@@ -488,7 +491,7 @@ mod tests {
     #[test]
     fn test_load_invalid_toml() -> Result<()> {
         let path = write_temp_config("this is {{{ not valid toml");
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("invalid TOML should fail to load");
         let chain = err_chain(&err);
         assert!(
@@ -501,7 +504,7 @@ mod tests {
     #[test]
     fn test_load_missing_required_sections() -> Result<()> {
         let path = write_temp_config("[settings]\n");
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("missing required sections should fail to load");
         let chain = err_chain(&err);
         assert!(
@@ -518,7 +521,7 @@ mod tests {
     #[test]
     fn test_load_missing_mqtt_broker() -> Result<()> {
         let path = write_temp_config("[mqtt]\nport = 1883\n");
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("missing mqtt.broker should fail to load");
         // This must fail at deserialization (missing field), not the
         // empty-broker validation — the two have distinct messages.
@@ -539,7 +542,7 @@ mod tests {
         let path = write_temp_config(
             "[mqtt]\nbroker = \"localhost\"\n\n[[topics]]\nmatch = \"frigate/events\"\nbody = \"hello\"\n",
         );
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("topic missing `title` should fail to load");
         let chain = err_chain(&err);
         assert!(
@@ -624,7 +627,7 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let config = Config::load(&path.path().to_path_buf(), &Environment::new())?;
+        let config = Config::load(path.path(), &Environment::new())?;
 
         assert_eq!(config.topics.len(), 1);
         let actions = &config.topics[0].actions;
@@ -671,7 +674,7 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("an action with both `url` and `command` should be rejected");
         let chain = err_chain(&err);
         assert!(
@@ -715,7 +718,7 @@ mod tests {
             "#,
         );
         let env = test_env(&[("API_KEY", "resolved_value")]);
-        let config = Config::load(&path.path().to_path_buf(), &env)?;
+        let config = Config::load(path.path(), &env)?;
 
         assert_eq!(
             config.settings.get("api_key").map(String::as_str),
@@ -744,7 +747,7 @@ mod tests {
             "#,
         );
         let env = test_env(&[("MQTT_HOST", "broker.example.com")]);
-        let config = Config::load(&path.path().to_path_buf(), &env)?;
+        let config = Config::load(path.path(), &env)?;
 
         assert_eq!(config.mqtt.broker, "broker.example.com");
         Ok(())
@@ -767,7 +770,7 @@ mod tests {
             "#,
         );
         let env = test_env(&[("MQTT_PASS", "s3cret")]);
-        let config = Config::load(&path.path().to_path_buf(), &env)?;
+        let config = Config::load(path.path(), &env)?;
 
         assert_eq!(config.mqtt.password.as_deref(), Some("s3cret"));
         Ok(())
@@ -857,7 +860,7 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("pattern with '+' should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
@@ -882,7 +885,7 @@ mod tests {
                 broker = "localhost"
             "##,
         );
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("bare '#' pattern should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
@@ -907,7 +910,7 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("mid-pattern '#' should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
@@ -982,7 +985,7 @@ mod tests {
                 brocker = "localhost"
             "#,
         );
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("unknown top-level field should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
@@ -1012,7 +1015,7 @@ mod tests {
                 keep_alive = 60
             "#,
         );
-        let err = Config::load(&path.path().to_path_buf(), &Environment::new())
+        let err = Config::load(path.path(), &Environment::new())
             .expect_err("unknown mqtt field should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
@@ -1041,7 +1044,7 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let config = Config::load(&path.path().to_path_buf(), &Environment::new())?;
+        let config = Config::load(path.path(), &Environment::new())?;
         assert_eq!(config.topics[0].pattern, "frigate/events/#");
         Ok(())
     }
