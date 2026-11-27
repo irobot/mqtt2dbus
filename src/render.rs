@@ -179,7 +179,7 @@ impl LabeledAction {
 
 impl Action {
     /// Render templates in this action and convert to its executable form.
-    /// The `command` field is intentionally NOT rendered (W3 security fix).
+    /// The `command` field is intentionally NOT rendered, preventing payload-controlled binary substitution.
     pub fn to_executable(&self, env: &Environment<'_>, ctx: &Value) -> Result<ExecutableAction> {
         match self {
             Action::Url(UrlAction { url }) => {

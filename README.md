@@ -28,8 +28,8 @@ the bridge is source-agnostic.
   `{{ settings.key }}` in any template.
 - **Topic wildcards** — Exact match or trailing `/#` (e.g. `frigate/events/#`).
 - **Thumbnails** — Fetch an image URL and include it in the notification.
-- **Actions** — Attach buttons that open a URL (`xdg-open`) or spawn a shell
-  command.
+- **Actions** — Attach buttons that open a URL (`xdg-open`) or spawn a command
+  (no shell).
 - **Nix flake** — Reproducible builds, dev shell, and Home Manager module for a
   systemd user service.
 
@@ -147,7 +147,7 @@ Each action is either a **URL** or a **command**:
 label = "Open"
 url   = "https://example.com/{{ some_field }}"
 
-# Spawn a shell command
+# Spawn a command directly (no shell)
 [[topics.actions]]
 label = "Watch"
 command = "mpv"
@@ -169,9 +169,9 @@ args    = ["{{ stream_url }}", "--no-video"]
 | `username` | no       | —       | Optional auth username          |
 | `password` | no       | —       | Optional auth password          |
 
-`username` and `password` are rendered as minijinja templates at config load
-time, so you can use `{{ env('MQTT_PASSWORD') }}` to pull secrets from the
-environment.
+`broker`, `username`, and `password` are rendered as minijinja templates at
+config load time, so you can use `{{ env('MQTT_PASSWORD') }}` to pull secrets
+from the environment.
 
 ### Template context
 
@@ -231,12 +231,26 @@ For non-Nix Linux distributions (where the dynamic linker path differs):
 nix build .#genericLinux
 ```
 
+A pure-Rust TLS variant is also available that avoids the OpenSSL system
+dependency entirely:
+
+```sh
+nix build .#rustls              # Nix systems
+nix build .#genericLinuxRustls  # non-Nix Linux
+```
+
 ### Cargo
 
 Prerequisites: Rust (see `rust-toolchain.toml`), OpenSSL.
 
 ```sh
 cargo build --release
+```
+
+To avoid the OpenSSL dependency, build with the pure-Rust TLS backend:
+
+```sh
+cargo build --release --no-default-features --features rustls
 ```
 
 ## Running
