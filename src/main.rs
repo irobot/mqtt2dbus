@@ -278,10 +278,11 @@ async fn main() -> Result<()> {
 
     let Config {
         topics,
-        settings,
+        mut settings,
         mut mqtt,
     } = Config::load(&config_path, &env)?;
 
+    cli.apply_settings_override(&mut settings)?;
     cli.apply_overrides(&mut mqtt)?;
 
     if mqtt.broker.trim().is_empty() {
@@ -304,7 +305,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    env.add_global("settings", Value::from_pairs(settings.iter()));
+    env.add_global("settings", Value::from(minijinja::value::Serde(settings)));
 
     // Connect to the D-Bus session bus
     info!("Connecting to D-Bus session bus...");
