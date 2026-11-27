@@ -14,7 +14,7 @@ in {
       description = "The mqtt2dbus package.";
     };
 
-    config = lib.mkOption {
+    configFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
       description = "Path to mqtt2dbus config file.";
@@ -64,7 +64,7 @@ in {
         systemd.user.services.mqtt2dbus = {
           Unit.Description = "Relay notification messages from MQTT to D-Bus";
           Service.Type = "simple";
-          Service.ExecStart = lib.getExe cfg.package + lib.optionalString (cfg.config != null) " --config ${cfg.config}"
+          Service.ExecStart = lib.getExe cfg.package + lib.optionalString (cfg.configFile != null) " --config-file ${cfg.configFile}"
             + lib.optionalString (cfg.mqttHost != null) " --mqtt-host ${cfg.mqttHost}"
             + lib.optionalString (cfg.mqttPort != null) " --mqtt-port ${toString cfg.mqttPort}"
             + lib.optionalString (cfg.mqttUsername != null) " --mqtt-username ${cfg.mqttUsername}"

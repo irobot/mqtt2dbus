@@ -12,8 +12,8 @@ use tracing::{debug, warn};
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
 pub struct Cli {
     /// Path to config file
-    #[arg(short, long)]
-    pub config: Option<PathBuf>,
+    #[arg(short, long = "config-file")]
+    pub config_file: Option<PathBuf>,
 
     /// MQTT broker host (overrides config)
     #[arg(long = "mqtt-host")]
@@ -271,7 +271,11 @@ pub fn topic_matches(pattern: &str, topic: &str) -> bool {
 
 /// Resolve the config path: CLI flag > env var > default.
 pub fn resolve_config_path(cli: &Cli, env_config_path: Option<String>) -> PathBuf {
-    if let Some(path) = cli.config.clone().or(env_config_path.map(PathBuf::from)) {
+    if let Some(path) = cli
+        .config_file
+        .clone()
+        .or(env_config_path.map(PathBuf::from))
+    {
         return path;
     }
     dirs::config_dir()
@@ -330,7 +334,7 @@ mod tests {
     #[test]
     fn test_resolve_config_path_cli_flag_wins() {
         let cli = Cli {
-            config: Some(PathBuf::from("/cli/wins.toml")),
+            config_file: Some(PathBuf::from("/cli/wins.toml")),
             ..Default::default()
         };
         assert_eq!(

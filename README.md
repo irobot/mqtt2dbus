@@ -36,7 +36,7 @@ the bridge is source-agnostic.
 ## Configuration
 
 The config is a TOML file. Default path: `~/.config/mqtt2dbus/config.toml`
-(Override with `--config <path>` or the `MQTT2DBUS_CONFIG` environment
+(Override with `--config-file <path>` or the `MQTT2DBUS_CONFIG` environment
 variable.)
 
 ### Frigate example
@@ -257,7 +257,7 @@ cargo build --release --no-default-features --features rustls
 
 ```sh
 mqtt2dbus                     # uses default config path
-mqtt2dbus --config /path/to/config.toml
+mqtt2dbus --config-file /path/to/config.toml
 MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 ```
 
@@ -265,7 +265,7 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 
 | Flag                          | Description                                                                       |
 | ----------------------------- | --------------------------------------------------------------------------------- |
-| `--config <path>`             | Path to config file (overrides default)                                           |
+| `--config-file <path>`        | Path to config file (overrides default)                                           |
 | `--mqtt-host <host>`          | MQTT broker host (overrides config file)                                          |
 | `--mqtt-port <port>`          | MQTT broker port (overrides config file)                                          |
 | `--mqtt-username <u>`         | MQTT username (overrides config file)                                             |
@@ -286,7 +286,7 @@ Enable the systemd user service via the bundled Home Manager module:
 
   services.mqtt2dbus = {
     enable = true;
-    config = ./mqtt2dbus.toml;      # optional; defaults to ~/.config/mqtt2dbus/config.toml
+    configFile = ./mqtt2dbus.toml;  # optional; defaults to ~/.config/mqtt2dbus/config.toml
     mqttHost = "localhost";         # optional; overrides [mqtt].broker in config
     mqttPort = 1883;                # optional; overrides [mqtt].port in config
     mqttUsername = null;            # optional; overrides [mqtt].username in config
