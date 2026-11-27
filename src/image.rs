@@ -111,7 +111,7 @@ pub async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<Im
             new_w,
             new_h
         );
-        // resize() on a DynamicImage returns its default container (RgbaImage)
+        // resize() returns ImageBuffer<Rgba<u8>, _> for a DynamicImage input
         image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3)
     } else {
         img.to_rgba8()

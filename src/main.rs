@@ -268,8 +268,8 @@ async fn main() -> Result<()> {
     // image, actions). In per-message templates the MQTT payload is spread into
     // the context, so a user could write e.g. `read('/base/' + after.camera)`
     // which makes the path payload-influenced. This is accepted by design:
-    // the project's trust model is "trust your broker" (same as W3/W4 in the
-    // code review). The intended pattern is static literal paths.
+    // the project's trust model is "trust your broker". The intended pattern
+    // is static literal paths.
     env.add_function("read", |path: String| -> Value {
         std::fs::read_to_string(&path)
             .map(|s| Value::from(s.trim_end_matches('\n')))

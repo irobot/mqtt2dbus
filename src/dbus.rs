@@ -1,9 +1,7 @@
 // Needed for the zbus-generated proxy trait (macro expansion triggers it)
 #![allow(clippy::too_many_arguments)]
 
-///
-/// D-Bus Notification Dispatch
-///
+//! D-Bus notification dispatch and signal listeners.
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -38,7 +36,6 @@ pub async fn dispatch_notification(
         debug!("No image for notification");
     }
 
-    // Build the body tuple matching signature: susssasa{sv}i
     let replaces_id: u32 = 0;
     let timeout: i32 = -1;
 
@@ -52,7 +49,6 @@ pub async fn dispatch_notification(
             &spec.title,
             &spec.body,
             spec.actions,
-            // Build the (iiibiiay) tuple as an OwnedValue
             NotifyHints {
                 image_data: spec.image_data,
             },
@@ -66,8 +62,6 @@ pub async fn dispatch_notification(
 #[derive(SerializeDict, DeserializeDict, Type, Default)]
 #[zvariant(signature = "dict")]
 pub struct NotifyHints {
-    // Add fields for the hints you actually use.
-    // For example, to pass an image as a notification icon:
     #[zvariant(rename = "image-data")]
     image_data: Option<ImageData>,
 }

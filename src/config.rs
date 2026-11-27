@@ -147,7 +147,7 @@ fn validate_topic_pattern(pattern: &str) -> Result<()> {
 }
 
 impl Cli {
-    /// Cli-provided values override environment and config ones
+    /// Cli-provided values override config file values
     pub fn apply_overrides(&self, mqtt: &mut MqttSettings) -> Result<()> {
         if let Some(host) = &self.host {
             mqtt.broker = host.clone();
@@ -179,7 +179,7 @@ impl Config {
 
         let mut config: Config = toml::from_str(&raw).context("Failed to parse config TOML")?;
 
-        // Validate topic patterns at load time (N9: reject unsupported wildcards).
+        // Validate topic patterns at load time.
         for topic in &config.topics {
             validate_topic_pattern(&topic.pattern)?;
         }
@@ -776,8 +776,6 @@ mod tests {
         Ok(())
     }
 
-    // N3: app_name and icon fields
-
     #[test]
     fn test_topic_app_name_and_icon_default() {
         let raw = r#"
@@ -805,8 +803,6 @@ mod tests {
         assert_eq!(topic.app_name.as_deref(), Some("Frigate"));
         assert_eq!(topic.icon.as_deref(), Some("video-camera"));
     }
-
-    // N9: load-time validation of topic patterns
 
     #[test]
     fn test_validate_pattern_exact_ok() {
@@ -919,8 +915,6 @@ mod tests {
         );
         Ok(())
     }
-
-    // W1: deny_unknown_fields on Config and MqttSettings
 
     #[test]
     fn test_config_rejects_unknown_top_level_field() {
