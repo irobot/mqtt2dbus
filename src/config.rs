@@ -8,7 +8,7 @@ use std::{
 };
 use tracing::{debug, warn};
 
-#[derive(Parser)]
+#[derive(Parser, Default)]
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
 pub struct Cli {
     /// Path to config file
@@ -331,12 +331,7 @@ mod tests {
     fn test_resolve_config_path_cli_flag_wins() {
         let cli = Cli {
             config: Some(PathBuf::from("/cli/wins.toml")),
-            host: None,
-            port: None,
-            username: None,
-            password: None,
-            password_file: None,
-            settings_json_file: None,
+            ..Default::default()
         };
         assert_eq!(
             resolve_config_path(&cli, Some("/should/not/be/used.toml".into())),
@@ -346,15 +341,7 @@ mod tests {
 
     #[test]
     fn test_resolve_config_path_env_var() {
-        let cli = Cli {
-            config: None,
-            host: None,
-            port: None,
-            username: None,
-            password: None,
-            password_file: None,
-            settings_json_file: None,
-        };
+        let cli = Cli::default();
         assert_eq!(
             resolve_config_path(&cli, Some("/from/env.toml".into())),
             PathBuf::from("/from/env.toml")
@@ -368,15 +355,7 @@ mod tests {
             return;
         }
 
-        let cli = Cli {
-            config: None,
-            host: None,
-            port: None,
-            username: None,
-            password: None,
-            password_file: None,
-            settings_json_file: None,
-        };
+        let cli = Cli::default();
         let path = resolve_config_path(&cli, None);
         assert!(
             path.ends_with("mqtt2dbus/config.toml"),
@@ -1097,13 +1076,8 @@ mod tests {
         )?;
 
         let cli = Cli {
-            config: None,
-            host: None,
-            port: None,
-            username: None,
-            password: None,
-            password_file: None,
             settings_json_file: Some(json_file.path().to_path_buf()),
+            ..Default::default()
         };
         cli.apply_settings_override(&mut settings)?;
 
@@ -1129,13 +1103,8 @@ mod tests {
         .unwrap();
 
         let cli = Cli {
-            config: None,
-            host: None,
-            port: None,
-            username: None,
-            password: None,
-            password_file: None,
             settings_json_file: Some(json_file.path().to_path_buf()),
+            ..Default::default()
         };
         let mut settings: HashMap<String, serde_json::Value> = HashMap::new();
         cli.apply_settings_override(&mut settings)?;
@@ -1151,15 +1120,7 @@ mod tests {
 
     #[test]
     fn test_apply_settings_override_noop_when_none() -> Result<()> {
-        let cli = Cli {
-            config: None,
-            host: None,
-            port: None,
-            username: None,
-            password: None,
-            password_file: None,
-            settings_json_file: None,
-        };
+        let cli = Cli::default();
         let mut settings: HashMap<String, serde_json::Value> =
             HashMap::from([("a".into(), serde_json::json!("b"))]);
         cli.apply_settings_override(&mut settings)?;
