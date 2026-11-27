@@ -1,6 +1,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }: let
   cfg = config.services.mqtt2dbus;
@@ -48,6 +49,12 @@ in {
       default = null;
       description = "Path to a file containing the MQTT password (overrides config file; mutually exclusive with mqttPassword).";
     };
+
+    settings = lib.mkOption {
+      type = lib.types.json;
+      default = {};
+      description = "Extra settings merged into the template `settings` global (overrides config.toml `[settings]` on key collision). Supports strings, numbers, booleans, lists, and nested attrsets.";
+    };
   };
 
   config = lib.mkIf cfg.enable (
@@ -62,7 +69,8 @@ in {
             + lib.optionalString (cfg.mqttPort != null) " --mqtt-port ${toString cfg.mqttPort}"
             + lib.optionalString (cfg.mqttUsername != null) " --mqtt-username ${cfg.mqttUsername}"
             + lib.optionalString (cfg.mqttPassword != null) " --mqtt-password ${cfg.mqttPassword}"
-            + lib.optionalString (cfg.mqttPasswordFile != null) " --mqtt-password-file ${toString cfg.mqttPasswordFile}";
+            + lib.optionalString (cfg.mqttPasswordFile != null) " --mqtt-password-file ${toString cfg.mqttPasswordFile}"
+            + lib.optionalString (cfg.settings != {}) " --settings-json-file ${pkgs.writeText "mqtt2dbus-settings.json" (builtins.toJSON cfg.settings)}";
           Install.WantedBy = [ "default.target" ];
         };
       }

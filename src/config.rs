@@ -34,6 +34,10 @@ pub struct Cli {
     /// Path to a file containing the MQTT password (overrides config; mutually exclusive with --mqtt-password)
     #[arg(long = "mqtt-password-file", conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
+
+    /// Path to a JSON file containing extra settings (overrides config.toml `[settings]`)
+    #[arg(long = "settings-json-file")]
+    pub settings_json_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,7 +57,7 @@ fn default_mqtt_port() -> u16 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub settings: HashMap<String, String>,
+    pub settings: HashMap<String, serde_json::Value>,
     pub topics: Vec<Topic>,
     pub mqtt: MqttSettings,
 }
@@ -147,6 +151,34 @@ fn validate_topic_pattern(pattern: &str) -> Result<()> {
 }
 
 impl Cli {
+    /// Load settings from a JSON file and merge into the given map.
+    /// Keys in the JSON file override existing keys (CLI takes precedence).
+    pub fn apply_settings_override(
+        &self,
+        settings: &mut HashMap<String, serde_json::Value>,
+    ) -> Result<()> {
+        if let Some(path) = &self.settings_json_file {
+            let raw = std::fs::read_to_string(path).with_context(|| {
+                format!("Failed to read settings JSON file: {}", path.display())
+            })?;
+            let extra: HashMap<String, serde_json::Value> = serde_json::from_str(&raw)
+                .with_context(|| {
+                    format!(
+                        "Failed to parse settings JSON file '{}' — expected a JSON object",
+                        path.display()
+                    )
+                })?;
+            debug!("Merging {} setting(s) from {}", extra.len(), path.display());
+            for (key, value) in extra {
+                if settings.contains_key(&key) {
+                    debug!("setting '{}' overridden by --settings-json-file", key);
+                }
+                settings.insert(key, value);
+            }
+        }
+        Ok(())
+    }
+
     /// Cli-provided values override config file values
     pub fn apply_overrides(&self, mqtt: &mut MqttSettings) -> Result<()> {
         if let Some(host) = &self.host {
@@ -185,20 +217,23 @@ impl Config {
         }
 
         // Render settings values through minijinja (resolves {{ env('VAR') }}).
+        // Only string variants are rendered; non-string values pass through unchanged.
         for (key, value) in config.settings.iter_mut() {
-            let had_template_syntax = value.contains("{{");
-            let rendered = env
-                .render_str(value, &Value::UNDEFINED)
-                .with_context(|| format!("failed to render setting '{}'", key))?;
-            if had_template_syntax && rendered.is_empty() {
-                warn!(
-                    "setting '{}' contained template syntax but rendered to empty string — \
-                     did you mean to use env('...') or read('...')?",
-                    key
-                );
+            if let serde_json::Value::String(s) = value {
+                let had_template_syntax = s.contains("{{");
+                let rendered = env
+                    .render_str(s, &Value::UNDEFINED)
+                    .with_context(|| format!("failed to render setting '{}'", key))?;
+                if had_template_syntax && rendered.is_empty() {
+                    warn!(
+                        "setting '{}' contained template syntax but rendered to empty string — \
+                         did you mean to use env('...') or read('...')?",
+                        key
+                    );
+                }
+                *s = rendered;
+                debug!("resolved setting '{}'", key);
             }
-            *value = rendered;
-            debug!("resolved setting '{}'", key);
         }
 
         // Render mqtt settings through minijinja.
@@ -301,6 +336,7 @@ mod tests {
             username: None,
             password: None,
             password_file: None,
+            settings_json_file: None,
         };
         assert_eq!(
             resolve_config_path(&cli, Some("/should/not/be/used.toml".into())),
@@ -317,6 +353,7 @@ mod tests {
             username: None,
             password: None,
             password_file: None,
+            settings_json_file: None,
         };
         assert_eq!(
             resolve_config_path(&cli, Some("/from/env.toml".into())),
@@ -338,6 +375,7 @@ mod tests {
             username: None,
             password: None,
             password_file: None,
+            settings_json_file: None,
         };
         let path = resolve_config_path(&cli, None);
         assert!(
@@ -462,8 +500,8 @@ mod tests {
         assert_eq!(config.mqtt.broker, "localhost");
         assert_eq!(config.mqtt.port, 1883); // defaults when unset
         assert_eq!(
-            config.settings.get("camera").map(String::as_str),
-            Some("front_door")
+            config.settings.get("camera"),
+            Some(&serde_json::json!("front_door"))
         );
         assert_eq!(config.topics.len(), 1);
         assert_eq!(config.topics[0].pattern, "frigate/events");
@@ -721,12 +759,12 @@ mod tests {
         let config = Config::load(path.path(), &env)?;
 
         assert_eq!(
-            config.settings.get("api_key").map(String::as_str),
-            Some("resolved_value")
+            config.settings.get("api_key"),
+            Some(&serde_json::json!("resolved_value"))
         );
         assert_eq!(
-            config.settings.get("plain").map(String::as_str),
-            Some("no_ref_here")
+            config.settings.get("plain"),
+            Some(&serde_json::json!("no_ref_here"))
         );
         Ok(())
     }
@@ -1040,6 +1078,92 @@ mod tests {
         );
         let config = Config::load(path.path(), &Environment::new())?;
         assert_eq!(config.topics[0].pattern, "frigate/events/#");
+        Ok(())
+    }
+
+    // Settings JSON file merge
+
+    #[test]
+    fn test_apply_settings_override_merges_and_overrides() -> Result<()> {
+        let mut settings: HashMap<String, serde_json::Value> = HashMap::from([
+            ("existing".to_string(), serde_json::json!("old_value")),
+            ("config_only".to_string(), serde_json::json!("keep_me")),
+        ]);
+
+        let json_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            json_file.path(),
+            r#"{"existing": "cli_wins", "new_key": 42}"#,
+        )?;
+
+        let cli = Cli {
+            config: None,
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            password_file: None,
+            settings_json_file: Some(json_file.path().to_path_buf()),
+        };
+        cli.apply_settings_override(&mut settings)?;
+
+        assert_eq!(
+            settings.get("existing"),
+            Some(&serde_json::json!("cli_wins"))
+        );
+        assert_eq!(
+            settings.get("config_only"),
+            Some(&serde_json::json!("keep_me"))
+        );
+        assert_eq!(settings.get("new_key"), Some(&serde_json::json!(42)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_settings_override_accepts_non_string_values() -> Result<()> {
+        let json_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            json_file.path(),
+            r#"{"port": 8080, "enabled": true, "urls": ["http://a.com", "http://b.com"]}"#,
+        )
+        .unwrap();
+
+        let cli = Cli {
+            config: None,
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            password_file: None,
+            settings_json_file: Some(json_file.path().to_path_buf()),
+        };
+        let mut settings: HashMap<String, serde_json::Value> = HashMap::new();
+        cli.apply_settings_override(&mut settings)?;
+
+        assert_eq!(settings.get("port"), Some(&serde_json::json!(8080)));
+        assert_eq!(settings.get("enabled"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            settings.get("urls"),
+            Some(&serde_json::json!(["http://a.com", "http://b.com"]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_settings_override_noop_when_none() -> Result<()> {
+        let cli = Cli {
+            config: None,
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            password_file: None,
+            settings_json_file: None,
+        };
+        let mut settings: HashMap<String, serde_json::Value> =
+            HashMap::from([("a".into(), serde_json::json!("b"))]);
+        cli.apply_settings_override(&mut settings)?;
+        assert_eq!(settings.len(), 1);
         Ok(())
     }
 }
