@@ -38,6 +38,10 @@ match = "homeassistant/notifications/#"
 title = "{{ title }}"
 body  = "{{ message }}"
 image = "{{ data.image_url | default('') }}"
+# icon: a file URI ("file:///path/to/icon.png") or a freedesktop theme
+# name (e.g. "mail-send"); theme names are resolved by the notification
+# daemon against the current desktop's icon theme.
+icon  = "mail-send"
 
 [[topics.actions]]
 label = "View"

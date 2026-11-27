@@ -134,7 +134,7 @@ base_url = "https://{{ env('DOMAIN') }}"   # rendered at startup
 | `body`     | yes      | Notification body (Jinja2 template)                                                          |
 | `image`    | no       | Image URL to fetch as thumbnail (Jinja2 template). Omitted if it renders to an empty string. |
 | `app_name` | no       | App name shown in notification center (Jinja2 template). Defaults to `mqtt2dbus`.            |
-| `icon`     | no       | Icon name (Jinja2 template). Defaults to theme/default icon.                                 |
+| `icon`     | no       | Notification icon (Jinja2 template). Accepts a freedesktop icon theme name (e.g. `dialog-information`) or a file URI (e.g. `file:///home/user/icons/my-icon.png`). Defaults to `""` (daemon default) when omitted. |
 | `actions`  | no       | List of action buttons (see below)                                                           |
 
 #### `[[topics.actions]]`
