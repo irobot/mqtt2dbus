@@ -4,13 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 
+[features]
+default      = ["native-tls"]
+native-tls   = ["rumqttc/use-native-tls", "reqwest/native-tls"]
+rustls       = ["rumqttc/use-rustls", "reqwest/rustls"]
+
 [dependencies]
 # Configuration
 minijinja = { version = "3.1.0", features = ["serde"] }
 toml      = "1.2.2"
 
 # MQTT
-rumqttc = { version = "0.25.1", features = ["use-native-tls"] }
+rumqttc = { version = "0.25.1", default-features = false }
 
 # D-Bus
 zbus     = "6.5.0"
@@ -18,7 +23,7 @@ zvariant = "5.15.1"
 
 # Thumbnail fetching
 image   = { version = "0.25.10", features = ["png", "jpeg", "webp"] }
-reqwest = { version = "0.13.5", features = ["json"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "http2"] }
 url     = "2.5.9"
 
 # Infra
