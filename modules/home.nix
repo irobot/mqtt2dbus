@@ -74,7 +74,7 @@ in {
     };
 
     topics = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule ({ name, ... }: {
+      type = lib.types.listOf (lib.types.submodule ({ ... }: {
         options = {
           match = lib.mkOption {
             type = lib.types.str;
@@ -161,14 +161,14 @@ in {
             Unit.Description = "Relay notification messages from MQTT to D-Bus";
             Service.Type = "simple";
             Service.ExecStart = lib.getExe cfg.package
-              + lib.mkIf (cfg.topics != [ ]) " --config-json-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON jsonConfig)}"
-              + lib.mkIf (cfg.topics == [ ] && cfg.configFile != null) " --config-file ${cfg.configFile}"
+              + lib.optionalString (cfg.topics != [ ]) " --config-json-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON jsonConfig)}"
+              + lib.optionalString (cfg.topics == [ ] && cfg.configFile != null) " --config-file ${cfg.configFile}"
               + lib.optionalString (cfg.mqtt.host != null) " --mqtt-host ${cfg.mqtt.host}"
               + lib.optionalString (cfg.mqtt.port != null) " --mqtt-port ${toString cfg.mqtt.port}"
               + lib.optionalString (cfg.mqtt.username != null) " --mqtt-username ${cfg.mqtt.username}"
               + lib.optionalString (cfg.mqtt.password != null) " --mqtt-password ${cfg.mqtt.password}"
               + lib.optionalString (cfg.mqtt.passwordFile != null) " --mqtt-password-file ${cfg.mqtt.passwordFile}"
-              + lib.mkIf (cfg.settings != {}) " --settings-json-file ${pkgs.writeText "mqtt2dbus-settings.json" (builtins.toJSON cfg.settings)}";
+              + lib.optionalString (cfg.settings != {}) " --settings-json-file ${pkgs.writeText "mqtt2dbus-settings.json" (builtins.toJSON cfg.settings)}";
             Install.WantedBy = [ "default.target" ];
           };
         })

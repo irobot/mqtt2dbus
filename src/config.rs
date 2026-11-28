@@ -2,10 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use minijinja::{Environment, Value};
 use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, path::PathBuf};
 use tracing::{debug, warn};
 
 #[derive(Parser, Default)]
@@ -226,8 +223,9 @@ impl Cli {
 impl Config {
     /// Load config from a TOML file, rendering settings and mqtt credentials through
     /// the provided minijinja environment (resolves `{{ env('VAR') }}` references).
-    #[allow(dead_code)]
-    pub fn load(path: &Path, env: &Environment<'_>) -> Result<Self> {
+    /// Convenience wrapper for tests; production uses [`ConfigSource::load`].
+    #[cfg(test)]
+    pub fn load(path: &std::path::Path, env: &Environment<'_>) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read config: {}", path.display()))?;
 
@@ -287,6 +285,15 @@ impl Config {
 pub enum ConfigSource {
     Toml(PathBuf),
     Json(PathBuf),
+}
+
+impl std::fmt::Display for ConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigSource::Toml(path) => write!(f, "TOML config at {}", path.display()),
+            ConfigSource::Json(path) => write!(f, "JSON config at {}", path.display()),
+        }
+    }
 }
 
 impl ConfigSource {

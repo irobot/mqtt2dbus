@@ -245,7 +245,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let config_source = resolve_config_source(&cli, std::env::var("MQTT2DBUS_CONFIG").ok());
-    info!("Loading config: {:?}", config_source);
+    info!("Loading config: {}", config_source);
 
     let mut env = Environment::new();
 
