@@ -6,21 +6,36 @@
 }: let
   cfg = config.services.mqtt2dbus;
 
+  assertTopic = t:
+    lib.isString (t.match or null)
+    && lib.isString (t.title or null)
+    && lib.isString (t.body or null)
+    && ((t.image or null) == null || lib.isString t.image)
+    && ((t.appName or null) == null || lib.isString t.appName)
+    && ((t.icon or null) == null || lib.isString t.icon)
+    && lib.isList (t.actions or [ ]);
+
+  assertAction = a:
+    lib.isString (a.label or null)
+    && ((a.url or null) == null || lib.isString a.url)
+    && ((a.command or null) == null || lib.isString a.command)
+    && lib.isList (a.args or [ ]);
+
   serializeAction = action:
-    (lib.optionalAttrs (action.url != null) { url = action.url; })
-    // (lib.optionalAttrs (action.command != null) { command = action.command; })
-    // (lib.optionalAttrs (action.args != [ ]) { args = action.args; })
+    (lib.optionalAttrs ((action.url or null) != null) { url = action.url; })
+    // (lib.optionalAttrs ((action.command or null) != null) { command = action.command; })
+    // (lib.optionalAttrs ((action.args or [ ]) != [ ]) { args = action.args; })
     // { label = action.label; };
 
   serializeTopic = topic:
-    (lib.optionalAttrs (topic.image != null) { image = topic.image; })
-    // (lib.optionalAttrs (topic.appName != null) { app_name = topic.appName; })
-    // (lib.optionalAttrs (topic.icon != null) { icon = topic.icon; })
+    (lib.optionalAttrs ((topic.image or null) != null) { image = topic.image; })
+    // (lib.optionalAttrs ((topic.appName or null) != null) { app_name = topic.appName; })
+    // (lib.optionalAttrs ((topic.icon or null) != null) { icon = topic.icon; })
     // {
       match = topic.match;
       title = topic.title;
       body = topic.body;
-      actions = map serializeAction topic.actions;
+      actions = map serializeAction (topic.actions or [ ]);
     };
 in {
   options.services.mqtt2dbus = {
@@ -38,137 +53,71 @@ in {
     };
 
     mqtt = lib.mkOption {
-      type = lib.types.submodule ({ ... }: {
-        options = {
-          host = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "MQTT broker hostname.";
-          };
-          port = lib.mkOption {
-            type = lib.types.nullOr lib.types.int;
-            default = null;
-            description = "MQTT broker port (default 1883).";
-          };
-          username = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "MQTT username.";
-          };
-          password = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "MQTT password.";
-          };
-          passwordFile = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Path to file containing MQTT password.";
-          };
-        };
-      });
+      type = lib.types.attrs;
       default = { };
       description = "MQTT connection settings. All fields optional; passed as CLI overrides.";
     };
 
     topics = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule ({ ... }: {
-        options = {
-          match = lib.mkOption {
-            type = lib.types.str;
-            description = "MQTT topic pattern (exact or trailing /# wildcard).";
-          };
-          title = lib.mkOption {
-            type = lib.types.str;
-            description = "Minijinja template for notification title.";
-          };
-          body = lib.mkOption {
-            type = lib.types.str;
-            description = "Minijinja template for notification body.";
-          };
-          image = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Minijinja template for image URL (null to omit).";
-          };
-          appName = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "App name shown in notification center (null for default).";
-          };
-          icon = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Icon name or file URI (null for default).";
-          };
-          actions = lib.mkOption {
-            type = lib.types.listOf (lib.types.submodule ({ ... }: {
-              options = {
-                label = lib.mkOption {
-                  type = lib.types.str;
-                  description = "Button label.";
-                };
-                url = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
-                  default = null;
-                  description = "URL to open (mutually exclusive with command).";
-                };
-                command = lib.mkOption {
-                  type = lib.types.nullOr lib.types.str;
-                  default = null;
-                  description = "Command to spawn (mutually exclusive with url).";
-                };
-                args = lib.mkOption {
-                  type = lib.types.listOf lib.types.str;
-                  default = [ ];
-                  description = "Arguments for the command (only when command is set).";
-                };
-              };
-            }));
-            default = [ ];
-            description = "Action buttons for this topic rule.";
-          };
-        };
-      }));
+      type = lib.types.listOf lib.types.attrs;
       default = [ ];
-      description = "Topic rules. When non-empty, the module generates a JSON config containing only topics and passes it via --config-json-file (mutually exclusive with configFile).";
+      description = ''
+        Topic rules. When non-empty, the module generates a JSON config containing
+        only topics and passes it via --config-json-file (mutually exclusive with configFile).
+
+        Each topic is an attrset with:
+        - match (string, required): MQTT topic pattern
+        - title (string, required): Minijinja template
+        - body (string, required): Minijinja template
+        - image (string or null, optional): Minijinja template for image URL
+        - appName (string or null, optional): App name in notification center
+        - icon (string or null, optional): Icon name or file URI
+        - actions (list, optional): List of action attrsets with label, url/command, args
+      '';
     };
 
     settings = lib.mkOption {
       type = lib.types.json;
       default = {};
-      description = "Extra settings merged into the template `settings` global (overrides config.toml `[settings]` on key collision). Supports strings, numbers, booleans, lists, and nested attrsets.";
+      description = "Extra settings for the template `settings` global.";
     };
   };
 
   config = lib.mkIf cfg.enable (
-    lib.mkAssert (lib.all (topic: lib.all topic.actions (action:
-      let
-        hasUrl = action.url != null;
-        hasCmd = action.command != null;
-      in
-        (hasUrl != hasCmd) && (!hasUrl || action.args == [ ])
-    )) cfg.topics)
-      "mqtt2dbus: each action must have exactly one of 'url' or 'command'; 'args' is only allowed with 'command'"
+    lib.mkAssert (lib.all assertTopic cfg.topics)
+      "mqtt2dbus: each topic must have string 'match', 'title', 'body'; optional 'image'/'appName'/'icon' are string or null; 'actions' is a list"
 
-      (lib.mkAssert (cfg.configFile == null || cfg.topics == [ ])
-        "mqtt2dbus: configFile and topics are mutually exclusive; use one or the other"
+      (lib.mkAssert (lib.all (t: lib.all assertAction (t.actions or [ ])) cfg.topics)
+        "mqtt2dbus: each action must have string 'label'; 'url'/'command' are string or null; 'args' is a list"
 
-        {
-          systemd.user.services.mqtt2dbus = {
-            Unit.Description = "Relay notification messages from MQTT to D-Bus";
-            Service.Type = "simple";
-            Service.ExecStart = lib.getExe cfg.package
-              + lib.optionalString (cfg.topics != [ ]) " --config-json-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON { topics = map serializeTopic cfg.topics; })}"
-              + lib.optionalString (cfg.topics == [ ] && cfg.configFile != null) " --config-file ${cfg.configFile}"
-              + lib.optionalString (cfg.mqtt.host != null) " --mqtt-host ${cfg.mqtt.host}"
-              + lib.optionalString (cfg.mqtt.port != null) " --mqtt-port ${toString cfg.mqtt.port}"
-              + lib.optionalString (cfg.mqtt.username != null) " --mqtt-username ${cfg.mqtt.username}"
-              + lib.optionalString (cfg.mqtt.password != null) " --mqtt-password ${cfg.mqtt.password}"
-              + lib.optionalString (cfg.mqtt.passwordFile != null) " --mqtt-password-file ${cfg.mqtt.passwordFile}"
-              + lib.optionalString (cfg.settings != {}) " --settings-json-file ${pkgs.writeText "mqtt2dbus-settings.json" (builtins.toJSON cfg.settings)}";
-            Install.WantedBy = [ "default.target" ];
-          };
-        })
+        (lib.mkAssert (lib.all (topic: lib.all (action:
+          let
+            hasUrl = (action.url or null) != null;
+            hasCmd = (action.command or null) != null;
+          in
+            (hasUrl != hasCmd) && (!hasUrl || (action.args or [ ]) == [ ])
+        ) (topic.actions or [ ])) cfg.topics)
+          "mqtt2dbus: each action must have exactly one of 'url' or 'command'; 'args' is only allowed with 'command'"
+
+          (lib.mkAssert (cfg.configFile == null || cfg.topics == [ ])
+            "mqtt2dbus: configFile and topics are mutually exclusive; use one or the other"
+
+            {
+              systemd.user.services.mqtt2dbus = {
+                Unit.Description = "Relay notification messages from MQTT to D-Bus";
+                Service.Type = "simple";
+                Service.ExecStart = lib.getExe cfg.package
+                  + lib.optionalString (cfg.topics != [ ]) " --config-json-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON { topics = map serializeTopic cfg.topics; })}"
+                  + lib.optionalString (cfg.topics == [ ] && cfg.configFile != null) " --config-file ${cfg.configFile}"
+                  + lib.optionalString ((cfg.mqtt.host or null) != null) " --mqtt-host ${cfg.mqtt.host}"
+                  + lib.optionalString ((cfg.mqtt.port or null) != null) " --mqtt-port ${toString cfg.mqtt.port}"
+                  + lib.optionalString ((cfg.mqtt.username or null) != null) " --mqtt-username ${cfg.mqtt.username}"
+                  + lib.optionalString ((cfg.mqtt.password or null) != null) " --mqtt-password ${cfg.mqtt.password}"
+                  + lib.optionalString ((cfg.mqtt.passwordFile or null) != null) " --mqtt-password-file ${cfg.mqtt.passwordFile}"
+                  + lib.optionalString (cfg.settings != {}) " --settings-json-file ${pkgs.writeText "mqtt2dbus-settings.json" (builtins.toJSON cfg.settings)}";
+                Install.WantedBy = [ "default.target" ];
+              };
+            })
+        ))
   );
 }
