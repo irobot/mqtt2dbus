@@ -202,12 +202,12 @@ agenix, or Docker secrets:
 
 If the file is not readable, `read()` returns an empty string.
 
-> **Security note:** The path argument is evaluated at render time. In
-> per-message templates (title, body, image, actions), payload data is available
-> as template variables — if you interpolate a payload field into a `read()`
-> path, a compromised publisher controls which file is read. This is the same
-> trust model as all other template rendering: the MQTT broker and its
-> publishers are trusted.
+> **Security note:** In per-message templates, `read()` is evaluated at render
+> time with the MQTT payload as template context. If you interpolate a payload
+> field into the path (e.g. `{{ read('/base/' + after.camera) }}`), a
+> compromised publisher controls which file is read and its contents appear in
+> the notification. Prefer static literal paths; use templated paths only if
+> you trust your broker and its publishers.
 
 ### Topic matching
 
