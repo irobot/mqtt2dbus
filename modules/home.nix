@@ -22,8 +22,6 @@
       body = topic.body;
       actions = map serializeAction topic.actions;
     };
-
-  jsonConfig = { topics = map serializeTopic cfg.topics; };
 in {
   options.services.mqtt2dbus = {
     enable = lib.mkEnableOption "mqtt2dbus";
@@ -161,7 +159,7 @@ in {
             Unit.Description = "Relay notification messages from MQTT to D-Bus";
             Service.Type = "simple";
             Service.ExecStart = lib.getExe cfg.package
-              + lib.optionalString (cfg.topics != [ ]) " --config-json-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON jsonConfig)}"
+              + lib.optionalString (cfg.topics != [ ]) " --config-json-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON { topics = map serializeTopic cfg.topics; })}"
               + lib.optionalString (cfg.topics == [ ] && cfg.configFile != null) " --config-file ${cfg.configFile}"
               + lib.optionalString (cfg.mqtt.host != null) " --mqtt-host ${cfg.mqtt.host}"
               + lib.optionalString (cfg.mqtt.port != null) " --mqtt-port ${toString cfg.mqtt.port}"
