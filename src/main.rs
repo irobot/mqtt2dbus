@@ -20,7 +20,7 @@ use tracing::{debug, error, info, warn};
 use zbus::Connection;
 
 use crate::{
-    config::{Config, MqttSettings, Topic, resolve_config_path, topic_matches},
+    config::{Config, MqttSettings, Topic, resolve_config_source, topic_matches},
     dbus::{
         NotificationSpec, NotificationsProxy, action_invoked_listener, dispatch_notification,
         notification_closed_listener,
@@ -244,8 +244,8 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
-    let config_path = resolve_config_path(&cli, std::env::var("MQTT2DBUS_CONFIG").ok());
-    info!("Loading config from {}", config_path.display());
+    let config_source = resolve_config_source(&cli, std::env::var("MQTT2DBUS_CONFIG").ok());
+    info!("Loading config: {:?}", config_source);
 
     let mut env = Environment::new();
 
@@ -280,7 +280,7 @@ async fn main() -> Result<()> {
         topics,
         mut settings,
         mut mqtt,
-    } = Config::load(&config_path, &env)?;
+    } = config_source.load(&env)?;
 
     cli.apply_settings_override(&mut settings)?;
     cli.apply_overrides(&mut mqtt)?;
