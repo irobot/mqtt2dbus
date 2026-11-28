@@ -35,9 +35,10 @@ the bridge is source-agnostic.
 
 ## Configuration
 
-The config is a TOML file. Default path: `~/.config/mqtt2dbus/config.toml`
-(Override with `--config-file <path>` or the `MQTT2DBUS_CONFIG` environment
-variable.)
+The config is a TOML file by default. Default path:
+`~/.config/mqtt2dbus/config.toml` (override with `--config-file <path>` or the
+`MQTT2DBUS_CONFIG` environment variable). A JSON config can also be used via
+`--config-json-file <path>` (mutually exclusive with `--config-file`).
 
 ### Frigate example
 
@@ -258,6 +259,7 @@ cargo build --release --no-default-features --features rustls
 ```sh
 mqtt2dbus                     # uses default config path
 mqtt2dbus --config-file /path/to/config.toml
+mqtt2dbus --config-json-file /path/to/config.json
 MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 ```
 
@@ -265,7 +267,9 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 
 | Flag                          | Description                                                                       |
 | ----------------------------- | --------------------------------------------------------------------------------- |
-| `--config-file <path>`        | Path to config file (overrides default)                                           |
+| `--config-file <path>`        | Path to a TOML config file (overrides default)                                    |
+| `--config-json-file <path>`   | Path to a JSON config file (mutually exclusive with `--config-file`)              |
+| `--settings-json-file <path>` | Path to a JSON file with extra settings (overrides `[settings]` in config)        |
 | `--mqtt-host <host>`          | MQTT broker host (overrides config file)                                          |
 | `--mqtt-port <port>`          | MQTT broker port (overrides config file)                                          |
 | `--mqtt-username <u>`         | MQTT username (overrides config file)                                             |
@@ -286,14 +290,53 @@ Enable the systemd user service via the bundled Home Manager module:
 
   services.mqtt2dbus = {
     enable = true;
-    configFile = ./mqtt2dbus.toml;  # optional; defaults to ~/.config/mqtt2dbus/config.toml
-    mqttHost = "localhost";         # optional; overrides [mqtt].broker in config
-    mqttPort = 1883;                # optional; overrides [mqtt].port in config
-    mqttUsername = null;            # optional; overrides [mqtt].username in config
-    mqttPassword = null;            # optional; overrides [mqtt].password in config
-    mqttPasswordFile = null;        # optional; path to file containing MQTT password (mutually exclusive with mqttPassword)
+    configFile = ./mqtt2dbus.toml;  # optional; path to a TOML config file
+    mqtt = {
+      host = "localhost";           # optional; overrides [mqtt].broker in config
+      port = 1883;                  # optional; overrides [mqtt].port in config
+    };
   };
 }
+```
+
+### Defining topics in Nix
+
+Instead of (or as an alternative to) a TOML config file, topic rules can be
+defined directly in Nix. When `topics` is non-empty, the module serializes them
+to JSON and passes the result via `--config-json-file`. This is mutually
+exclusive with `configFile`.
+
+```nix
+services.mqtt2dbus = {
+  enable = true;
+  mqtt.host = "localhost";
+  topics = [
+    {
+      match = "frigate/events";
+      title = "{{ after.severity | capitalize }} alert";
+      body = "{{ after.data.objects | join(', ') }} detected on {{ after.camera }}";
+      image = "https://frigate.example.com/api/events/{{ after.camera }}/thumbnail.jpg";
+      actions = [
+        { label = "View event"; url = "https://frigate.example.com/events/{{ after.id }}"; }
+        { label = "Watch live"; command = "mpv"; args = [ "http://localhost:8080/mastcam/stream.m3u8" ]; }
+      ];
+    }
+  ];
+};
+```
+
+Each topic supports the same fields as `[[topics]]` in TOML (field names use
+camelCase in Nix, e.g. `appName` instead of `app_name`). Each action has either
+a `url` or a `command` (not both), with optional `args` for commands.
+
+### Settings override
+
+The `settings` option accepts a JSON-compatible attrset that is merged into the
+template `settings` global at startup (keys in `settings` override keys in the
+config file on collision):
+
+```nix
+services.mqtt2dbus.settings = { frigate_base_url = "https://frigate.example.com"; };
 ```
 
 This installs a `systemd` user service (`mqtt2dbus.service`) that starts at
