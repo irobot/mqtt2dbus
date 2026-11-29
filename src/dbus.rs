@@ -126,8 +126,8 @@ pub async fn action_invoked_listener(
             }
         }
 
-        // The closed listener skips reason-4 (action invoked) entries, so this
-        // listener is responsible for removing its own entry.
+        // Remove the entry immediately after processing. If the closed listener
+        // has already scheduled a delayed removal, that will be a no-op.
         action_data_map
             .lock()
             .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?
@@ -157,19 +157,17 @@ pub async fn notification_closed_listener(
             continue;
         };
         debug!("Notification closed: id={id}, reason={reason}");
-        // Reason 4 means the notification was closed because an action was
-        // invoked. The action_invoked_listener removes its own entry, so skip
-        // here to avoid racing with it.
-        if reason == 4 {
-            debug!("Skipping removal for notification {id} (closed by action invoke)");
-            continue;
-        }
-        let mut guard = action_data_map
-            .lock()
-            .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?;
-        if guard.remove(&id).is_some() {
-            debug!("Removed action data for notification {id}");
-        }
+        // Defer removal to avoid racing with a concurrent ActionInvoked signal
+        // for the same notification id. The action_invoked_listener removes
+        // its entry immediately after processing; this delayed cleanup is a
+        // fallback for cases where no action was invoked.
+        let map = Arc::clone(&action_data_map);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if map.lock().ok().and_then(|mut g| g.remove(&id)).is_some() {
+                debug!("Removed action data for notification {id} (delayed)");
+            }
+        });
     }
 
     Ok(())
