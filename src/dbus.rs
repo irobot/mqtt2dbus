@@ -95,6 +95,11 @@ pub async fn action_invoked_listener(
 
         let Some(action) = action else {
             warn!("no action '{action_key}' found for notification {id}, ignoring");
+            // Still remove the entry so it doesn't linger in the map.
+            action_data_map
+                .lock()
+                .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?
+                .remove(&id);
             continue;
         };
 
@@ -120,6 +125,13 @@ pub async fn action_invoked_listener(
                     .ok();
             }
         }
+
+        // The closed listener skips reason-4 (action invoked) entries, so this
+        // listener is responsible for removing its own entry.
+        action_data_map
+            .lock()
+            .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?
+            .remove(&id);
     }
 
     Ok(())
@@ -145,6 +157,13 @@ pub async fn notification_closed_listener(
             continue;
         };
         debug!("Notification closed: id={id}, reason={reason}");
+        // Reason 4 means the notification was closed because an action was
+        // invoked. The action_invoked_listener removes its own entry, so skip
+        // here to avoid racing with it.
+        if reason == 4 {
+            debug!("Skipping removal for notification {id} (closed by action invoke)");
+            continue;
+        }
         let mut guard = action_data_map
             .lock()
             .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?;
