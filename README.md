@@ -165,12 +165,12 @@ args    = ["{{ stream_url }}", "--no-video"]
 
 | Field      | Required | Default | Description                     |
 | ---------- | -------- | ------- | ------------------------------- |
-| `broker`   | yes      | —       | Broker host (must be non-empty) |
+| `host`     | yes      | —       | Host (must be non-empty)        |
 | `port`     | no       | `1883`  | Broker port                     |
 | `username` | no       | —       | Optional auth username          |
 | `password` | no       | —       | Optional auth password          |
 
-`broker`, `username`, and `password` are rendered as minijinja templates at
+`host`, `username`, and `password` are rendered as minijinja templates at
 config load time, so you can use `{{ env('MQTT_PASSWORD') }}` to pull secrets
 from the environment.
 
@@ -290,7 +290,7 @@ Enable the systemd user service via the bundled Home Manager module:
     enable = true;
     configFile = ./mqtt2dbus.toml;  # optional; path to a TOML config file
     mqtt = {
-      host = "localhost";           # optional; overrides [mqtt].broker in config
+      host = "localhost";           # optional; overrides [mqtt].host in config
       port = 1883;                  # optional; overrides [mqtt].port in config
     };
   };

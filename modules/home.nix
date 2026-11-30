@@ -83,7 +83,7 @@
   # Map Nix option names to config field names. passwordFile uses the
   # minijinja read() template since MqttSettings.password is rendered at load time.
   serializeMqtt = m:
-    (lib.optionalAttrs ((m.host or null) != null) {broker = m.host;})
+    (lib.optionalAttrs ((m.host or null) != null) {host = m.host;})
     // (lib.optionalAttrs ((m.port or null) != null) {port = m.port;})
     // (lib.optionalAttrs ((m.username or null) != null) {username = m.username;})
     // (lib.optionalAttrs ((m.password or null) != null) {password = m.password;})

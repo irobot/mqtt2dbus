@@ -199,7 +199,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
 /// notifications are worse than no notification at all.
 async fn setup_mqtt(mqtt: &ResolvedMqtt, topics: &[Topic]) -> Result<(AsyncClient, EventLoop)> {
     let client_id = format!("mqtt2dbus-{}", std::process::id());
-    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.broker.clone(), mqtt.port);
+    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.host.clone(), mqtt.port);
     mqtt_opts.set_keep_alive(Duration::from_secs(60));
     // Cap packet size explicitly instead of relying on rumqttc's
     // implementation-defined default: oversized incoming packets are rejected
@@ -219,7 +219,7 @@ async fn setup_mqtt(mqtt: &ResolvedMqtt, topics: &[Topic]) -> Result<(AsyncClien
 
     info!(
         "Connecting to MQTT at {}:{} targeting '{}'...",
-        mqtt.broker,
+        mqtt.host,
         mqtt.port,
         topics
             .iter()
@@ -289,8 +289,8 @@ async fn main() -> Result<()> {
 
     let mqtt = config.mqtt.resolve();
 
-    if mqtt.broker.trim().is_empty() {
-        anyhow::bail!("mqtt broker must not be empty");
+    if mqtt.host.trim().is_empty() {
+        anyhow::bail!("mqtt host must not be empty");
     }
 
     let pass_display = mqtt
@@ -299,8 +299,8 @@ async fn main() -> Result<()> {
         .map(|_| "**********")
         .unwrap_or("(none)");
     info!(
-        "mqtt config: broker={}, port={}, username={:?}, password={}",
-        mqtt.broker, mqtt.port, mqtt.username, pass_display
+        "mqtt config: host={}, port={}, username={:?}, password={}",
+        mqtt.host, mqtt.port, mqtt.username, pass_display
     );
 
     let Config {
