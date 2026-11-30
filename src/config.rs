@@ -31,6 +31,30 @@ pub struct Cli {
     /// Path to a file containing the MQTT password (mutually exclusive with --mqtt-password)
     #[arg(long = "mqtt-password-file", conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
+
+    /// Path to CA certificate file for TLS (PEM). Enables TLS when set.
+    #[arg(long = "tls-ca-cert")]
+    pub tls_ca_cert: Option<PathBuf>,
+
+    /// Path to client certificate file (PEM, rustls build only)
+    #[cfg(feature = "rustls")]
+    #[arg(long = "tls-cert")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Path to client private key file (PEM, rustls build only)
+    #[cfg(feature = "rustls")]
+    #[arg(long = "tls-key")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Path to PKCS12 identity file (native-tls build only)
+    #[cfg(feature = "native-tls")]
+    #[arg(long = "tls-pkcs12")]
+    pub tls_pkcs12: Option<PathBuf>,
+
+    /// Password for the PKCS12 file (native-tls build only)
+    #[cfg(feature = "native-tls")]
+    #[arg(long = "tls-pkcs12-password")]
+    pub tls_pkcs12_password: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -40,6 +64,46 @@ pub struct MqttSettings {
     pub port: Option<u16>,
     pub username: Option<String>,
     pub password: Option<String>,
+    #[serde(default)]
+    pub tls: Option<TlsSettings>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TlsSettings {
+    /// CA certificate file (PEM). Required when TLS is enabled.
+    pub ca_cert: Option<PathBuf>,
+    /// Client certificate chain (PEM). rustls backend only.
+    #[cfg(feature = "rustls")]
+    pub cert: Option<PathBuf>,
+    /// Client private key (PEM). rustls backend only; must pair with `cert`.
+    #[cfg(feature = "rustls")]
+    pub key: Option<PathBuf>,
+    /// PKCS12 identity file (DER). native-tls backend only.
+    #[cfg(feature = "native-tls")]
+    pub pkcs12: Option<PathBuf>,
+    /// Password for the PKCS12 file (rendered through minijinja at load time).
+    #[cfg(feature = "native-tls")]
+    pub pkcs12_password: Option<String>,
+}
+
+impl TlsSettings {
+    /// Merge `other` into self. Fields present in `other` override self.
+    pub fn merge_from(&mut self, other: Self) {
+        self.ca_cert = other.ca_cert.or_else(|| self.ca_cert.take());
+        #[cfg(feature = "rustls")]
+        {
+            self.cert = other.cert.or_else(|| self.cert.take());
+            self.key = other.key.or_else(|| self.key.take());
+        }
+        #[cfg(feature = "native-tls")]
+        {
+            self.pkcs12 = other.pkcs12.or_else(|| self.pkcs12.take());
+            self.pkcs12_password = other
+                .pkcs12_password
+                .or_else(|| self.pkcs12_password.take());
+        }
+    }
 }
 
 impl MqttSettings {
@@ -49,16 +113,49 @@ impl MqttSettings {
         self.port = other.port.or(self.port);
         self.username = other.username.or_else(|| self.username.take());
         self.password = other.password.or_else(|| self.password.take());
+        match (&mut self.tls, other.tls) {
+            (Some(base), Some(over)) => base.merge_from(over),
+            (None, Some(t)) => self.tls = Some(t),
+            _ => {}
+        }
     }
 
     /// Resolve to concrete values, applying defaults for unset fields.
-    pub fn resolve(self) -> ResolvedMqtt {
-        ResolvedMqtt {
+    pub fn resolve(self) -> Result<ResolvedMqtt> {
+        let tls = match self.tls {
+            Some(t) => {
+                let ca_cert = t.ca_cert.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[mqtt.tls] requires 'ca_cert' (path to a CA certificate PEM file)"
+                    )
+                })?;
+                Some(ResolvedTls {
+                    ca_cert,
+                    #[cfg(feature = "rustls")]
+                    client_auth: match (t.cert, t.key) {
+                        (Some(c), Some(k)) => Some((c, k)),
+                        _ => None,
+                    },
+                    #[cfg(feature = "native-tls")]
+                    pkcs12_identity: match (t.pkcs12, t.pkcs12_password) {
+                        (Some(f), Some(pw)) => Some((f, pw)),
+                        _ => None,
+                    },
+                })
+            }
+            None => None,
+        };
+
+        // Default port to 8883 when TLS is active and no explicit port was given.
+        let default_port = if tls.is_some() { 8883 } else { 1883 };
+
+        Ok(ResolvedMqtt {
             host: self.host.unwrap_or_default(),
-            port: self.port.unwrap_or(1883),
+            port: self.port.unwrap_or(default_port),
             username: self.username,
             password: self.password,
-        }
+            tls,
+        })
     }
 }
 
@@ -69,6 +166,46 @@ pub struct ResolvedMqtt {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub tls: Option<ResolvedTls>,
+}
+
+/// TLS configuration after resolution. File paths are carried as-is;
+/// file contents are read at connect time in `setup_mqtt()`.
+#[derive(Debug)]
+pub struct ResolvedTls {
+    pub ca_cert: PathBuf,
+    #[cfg(feature = "rustls")]
+    pub client_auth: Option<(PathBuf, PathBuf)>,
+    #[cfg(feature = "native-tls")]
+    pub pkcs12_identity: Option<(PathBuf, String)>,
+}
+
+/// Validate structural constraints on TLS settings.
+/// Called post-merge (after all config files and CLI overrides are applied).
+pub fn validate_tls(tls: &TlsSettings) -> Result<()> {
+    if tls.ca_cert.is_none() {
+        bail!("[mqtt.tls] requires 'ca_cert' (path to a CA certificate PEM file)");
+    }
+    #[cfg(feature = "rustls")]
+    {
+        let has_cert = tls.cert.is_some();
+        let has_key = tls.key.is_some();
+        if has_cert != has_key {
+            bail!("[mqtt.tls] 'cert' and 'key' must both be set or both absent");
+        }
+    }
+    #[cfg(feature = "native-tls")]
+    {
+        if let Some(pkcs12) = &tls.pkcs12
+            && tls.pkcs12_password.is_none()
+        {
+            bail!(
+                "[mqtt.tls] 'pkcs12_password' is required when 'pkcs12' is set (path: {})",
+                pkcs12.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -136,6 +273,14 @@ impl Config {
             *pass = env
                 .render_str(pass, &Value::UNDEFINED)
                 .with_context(|| "failed to render mqtt password")?;
+        }
+        #[cfg(feature = "native-tls")]
+        if let Some(tls) = config.mqtt.tls.as_mut()
+            && let Some(pw) = tls.pkcs12_password.as_mut()
+        {
+            *pw = env
+                .render_str(pw, &Value::UNDEFINED)
+                .with_context(|| "failed to render mqtt.tls.pkcs12_password")?;
         }
 
         Ok(config)
@@ -250,6 +395,47 @@ impl Cli {
                 .with_context(|| format!("Failed to read password file: {}", path.display()))?;
             mqtt.password = Some(content.trim_end_matches('\n').to_string());
         }
+
+        // TLS overrides: if any TLS flag is set, ensure a TlsSettings exists and
+        // merge CLI values in (CLI wins over config file).
+        let tls_enabled = {
+            #[cfg(feature = "rustls")]
+            {
+                self.tls_ca_cert.is_some() || self.tls_cert.is_some() || self.tls_key.is_some()
+            }
+            #[cfg(feature = "native-tls")]
+            {
+                self.tls_ca_cert.is_some()
+                    || self.tls_pkcs12.is_some()
+                    || self.tls_pkcs12_password.is_some()
+            }
+        };
+
+        if tls_enabled {
+            let tls = mqtt.tls.get_or_insert_with(TlsSettings::default);
+            if let Some(p) = &self.tls_ca_cert {
+                tls.ca_cert = Some(p.clone());
+            }
+            #[cfg(feature = "rustls")]
+            {
+                if let Some(p) = &self.tls_cert {
+                    tls.cert = Some(p.clone());
+                }
+                if let Some(p) = &self.tls_key {
+                    tls.key = Some(p.clone());
+                }
+            }
+            #[cfg(feature = "native-tls")]
+            {
+                if let Some(p) = &self.tls_pkcs12 {
+                    tls.pkcs12 = Some(p.clone());
+                }
+                if let Some(pw) = &self.tls_pkcs12_password {
+                    tls.pkcs12_password = Some(pw.clone());
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -329,6 +515,7 @@ pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Vec<P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     // MQTT topic validation
 
@@ -1326,7 +1513,7 @@ mod tests {
     #[test]
     fn test_mqtt_resolve_defaults() {
         let mqtt = MqttSettings::default();
-        let resolved = mqtt.resolve();
+        let resolved = mqtt.resolve().unwrap();
         assert_eq!(resolved.host, "");
         assert_eq!(resolved.port, 1883);
         assert!(resolved.username.is_none());
@@ -1340,8 +1527,9 @@ mod tests {
             port: Some(9999),
             username: Some("user".into()),
             password: Some("pass".into()),
+            tls: None,
         };
-        let resolved = mqtt.resolve();
+        let resolved = mqtt.resolve().unwrap();
         assert_eq!(resolved.host, "myhost");
         assert_eq!(resolved.port, 9999);
         assert_eq!(resolved.username.as_deref(), Some("user"));
@@ -1355,16 +1543,274 @@ mod tests {
             port: Some(1111),
             username: None,
             password: None,
+            tls: None,
         };
         let other = MqttSettings {
             host: Some("other".into()),
             port: None,
             username: Some("u".into()),
             password: None,
+            tls: None,
         };
         base.merge_from(other);
         assert_eq!(base.host.as_deref(), Some("other"));
         assert_eq!(base.port, Some(1111)); // retained
         assert_eq!(base.username.as_deref(), Some("u"));
+    }
+
+    // TLS config parsing & validation
+
+    #[test]
+    fn test_tls_parses_ca_cert_only() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+            [mqtt]
+            host = "localhost"
+
+            [mqtt.tls]
+            ca_cert = "/etc/ssl/ca.pem"
+        "#,
+        );
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+        let tls = config.mqtt.tls.expect("tls section should be present");
+        assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/etc/ssl/ca.pem")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_tls_requires_ca_cert() -> Result<()> {
+        // cert without ca_cert should fail validation (structural check)
+        let mut mqtt = MqttSettings {
+            host: Some("localhost".into()),
+            port: None,
+            username: None,
+            password: None,
+            tls: Some(TlsSettings {
+                ca_cert: None,
+                #[cfg(feature = "rustls")]
+                cert: Some(PathBuf::from("/etc/ssl/client.pem")),
+                #[cfg(feature = "rustls")]
+                key: Some(PathBuf::from("/etc/ssl/client.key")),
+                #[cfg(feature = "native-tls")]
+                pkcs12: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12_password: None,
+            }),
+        };
+        // Structural validation is separate from deserialization.
+        let err = validate_tls(mqtt.tls.as_ref().unwrap()).expect_err("should fail");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("ca_cert"),
+            "error should mention ca_cert, got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "rustls")]
+    #[test]
+    fn test_tls_cert_without_key_rejected() {
+        let tls = TlsSettings {
+            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+            cert: Some(PathBuf::from("/etc/ssl/client.pem")),
+            key: None,
+        };
+        let err = validate_tls(&tls).expect_err("cert without key should fail");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("cert"),
+            "error should mention cert, got: {chain}"
+        );
+    }
+
+    #[cfg(feature = "rustls")]
+    #[test]
+    fn test_tls_key_without_cert_rejected() {
+        let tls = TlsSettings {
+            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+            cert: None,
+            key: Some(PathBuf::from("/etc/ssl/client.key")),
+        };
+        let err = validate_tls(&tls).expect_err("key without cert should fail");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("cert"),
+            "error should mention cert, got: {chain}"
+        );
+    }
+
+    #[test]
+    fn test_tls_pkcs12_requires_password() {
+        #[cfg(feature = "native-tls")]
+        let tls = TlsSettings {
+            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+            pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
+            pkcs12_password: None,
+        };
+        #[cfg(feature = "native-tls")]
+        {
+            let err = validate_tls(&tls).expect_err("pkcs12 without password should fail");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("pkcs12_password"),
+                "error should mention pkcs12_password, got: {chain}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tls_rejects_unknown_field() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+            [mqtt]
+            host = "localhost"
+
+            [mqtt.tls]
+            ca_cert = "/etc/ssl/ca.pem"
+            bogus   = true
+        "#,
+        );
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            .expect_err("unknown tls field should be rejected");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("bogus"),
+            "error should mention 'bogus', got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_tls_absent_by_default() -> Result<()> {
+        let path = write_temp_config("[mqtt]\nhost = \"localhost\"\n");
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+        assert!(config.mqtt.tls.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_tls_port_defaults_to_8883() {
+        let mqtt = MqttSettings {
+            host: Some("broker.example.com".into()),
+            port: None,
+            username: None,
+            password: None,
+            tls: Some(TlsSettings {
+                ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+                #[cfg(feature = "rustls")]
+                cert: None,
+                #[cfg(feature = "rustls")]
+                key: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12_password: None,
+            }),
+        };
+        let resolved = mqtt.resolve().unwrap();
+        assert_eq!(resolved.port, 8883);
+    }
+
+    #[test]
+    fn test_tls_explicit_port_overrides_default() {
+        let mqtt = MqttSettings {
+            host: Some("broker.example.com".into()),
+            port: Some(9443),
+            username: None,
+            password: None,
+            tls: Some(TlsSettings {
+                ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+                #[cfg(feature = "rustls")]
+                cert: None,
+                #[cfg(feature = "rustls")]
+                key: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12_password: None,
+            }),
+        };
+        let resolved = mqtt.resolve().unwrap();
+        assert_eq!(resolved.port, 9443);
+    }
+
+    #[test]
+    fn test_no_tls_port_still_defaults_to_1883() {
+        let mqtt = MqttSettings {
+            host: Some("broker.example.com".into()),
+            port: None,
+            username: None,
+            password: None,
+            tls: None,
+        };
+        let resolved = mqtt.resolve().unwrap();
+        assert_eq!(resolved.port, 1883);
+    }
+
+    #[test]
+    fn test_tls_merge_from_overrides_fields() {
+        let mut base = TlsSettings {
+            ca_cert: Some(PathBuf::from("/base/ca.pem")),
+            #[cfg(feature = "rustls")]
+            cert: Some(PathBuf::from("/base/cert.pem")),
+            #[cfg(feature = "rustls")]
+            key: None,
+            #[cfg(feature = "native-tls")]
+            pkcs12: None,
+            #[cfg(feature = "native-tls")]
+            pkcs12_password: None,
+        };
+        let other = TlsSettings {
+            ca_cert: Some(PathBuf::from("/other/ca.pem")),
+            #[cfg(feature = "rustls")]
+            cert: None,
+            #[cfg(feature = "rustls")]
+            key: Some(PathBuf::from("/other/key.pem")),
+            #[cfg(feature = "native-tls")]
+            pkcs12: None,
+            #[cfg(feature = "native-tls")]
+            pkcs12_password: None,
+        };
+        base.merge_from(other);
+        assert_eq!(base.ca_cert.as_deref(), Some(Path::new("/other/ca.pem")));
+        #[cfg(feature = "rustls")]
+        {
+            // cert retained from base (other was None), key taken from other
+            assert_eq!(base.cert.as_deref(), Some(Path::new("/base/cert.pem")));
+            assert_eq!(base.key.as_deref(), Some(Path::new("/other/key.pem")));
+        }
+    }
+
+    #[test]
+    fn test_tls_pkcs12_password_rendered_at_load() -> Result<()> {
+        #[cfg(feature = "native-tls")]
+        {
+            let path = write_temp_config(
+                r#"
+                    [mqtt]
+                    host = "localhost"
+
+                    [mqtt.tls]
+                    ca_cert         = "/etc/ssl/ca.pem"
+                    pkcs12          = "/etc/ssl/id.p12"
+                    pkcs12_password = "{{ env('PKCS12_PASS') }}"
+                "#,
+            );
+            let env = test_env(&[("PKCS12_PASS", "s3kr1t")]);
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+            let tls = config.mqtt.tls.expect("tls should be present");
+            assert_eq!(tls.pkcs12_password.as_deref(), Some("s3kr1t"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_tls_json_config_parses() -> Result<()> {
+        let path = write_temp_json_config(
+            r#"{"mqtt": {"host": "localhost", "tls": {"ca_cert": "/etc/ssl/ca.pem"}}}"#,
+        );
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+        assert!(config.mqtt.tls.is_some());
+        Ok(())
     }
 }

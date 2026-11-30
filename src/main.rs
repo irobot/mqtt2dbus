@@ -20,7 +20,10 @@ use tracing::{debug, error, info, warn};
 use zbus::Connection;
 
 use crate::{
-    config::{Config, ResolvedMqtt, Topic, load_config_files, resolve_config_paths, topic_matches},
+    config::{
+        Config, ResolvedMqtt, ResolvedTls, Topic, load_config_files, resolve_config_paths,
+        topic_matches, validate_tls,
+    },
     dbus::{
         NotificationSpec, NotificationsProxy, action_invoked_listener, dispatch_notification,
         notification_closed_listener,
@@ -192,6 +195,75 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Whether the resolved TLS config includes client credentials (mTLS).
+fn tls_has_client_auth(tls: &ResolvedTls) -> bool {
+    #[cfg(feature = "rustls")]
+    {
+        tls.client_auth.is_some()
+    }
+    #[cfg(feature = "native-tls")]
+    {
+        tls.pkcs12_identity.is_some()
+    }
+}
+
+/// Read TLS files from disk and construct a rumqttc `Transport`.
+/// Returns `Ok(Transport::Tcp)` if no TLS config is present.
+fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> {
+    let Some(tls) = tls else {
+        return Ok(rumqttc::Transport::Tcp);
+    };
+
+    let ca_bytes = std::fs::read(&tls.ca_cert).with_context(|| {
+        format!(
+            "failed to read CA certificate file: {}",
+            tls.ca_cert.display()
+        )
+    })?;
+
+    #[cfg(feature = "rustls")]
+    {
+        let client_auth = match &tls.client_auth {
+            Some((cert, key)) => {
+                let cert_pem = std::fs::read(cert).with_context(|| {
+                    format!("failed to read client certificate file: {}", cert.display())
+                })?;
+                let key_pem = std::fs::read(key).with_context(|| {
+                    format!("failed to read client key file: {}", key.display())
+                })?;
+                Some((cert_pem, key_pem))
+            }
+            None => None,
+        };
+
+        Ok(rumqttc::Transport::Tls(rumqttc::TlsConfiguration::Simple {
+            ca: ca_bytes,
+            alpn: None,
+            client_auth,
+        }))
+    }
+
+    #[cfg(feature = "native-tls")]
+    {
+        let client_auth = match &tls.pkcs12_identity {
+            Some((path, password)) => {
+                let der = std::fs::read(path).with_context(|| {
+                    format!("failed to read PKCS12 identity file: {}", path.display())
+                })?;
+                Some((der, password.clone()))
+            }
+            None => None,
+        };
+
+        Ok(rumqttc::Transport::Tls(
+            rumqttc::TlsConfiguration::SimpleNative {
+                ca: ca_bytes,
+                client_auth,
+            },
+        ))
+    }
+}
+
 /// Connect to the MQTT broker and subscribe to all configured topics.
 ///
 /// Subscribes with QoS 0 (AtMostOnce): messages published during a disconnect
@@ -210,6 +282,11 @@ async fn setup_mqtt(mqtt: &ResolvedMqtt, topics: &[Topic]) -> Result<(AsyncClien
         mqtt_opts.set_credentials(user.clone(), pass.clone());
     }
 
+    let transport = build_tls_transport(&mqtt.tls)?;
+    if matches!(transport, rumqttc::Transport::Tls(_)) {
+        mqtt_opts.set_transport(transport);
+    }
+
     let (client, mut event_loop) = AsyncClient::new(mqtt_opts, 1024);
 
     for topic in topics {
@@ -217,10 +294,12 @@ async fn setup_mqtt(mqtt: &ResolvedMqtt, topics: &[Topic]) -> Result<(AsyncClien
         info!("Subscribed to: {}", topic.pattern);
     }
 
+    let transport_str = if mqtt.tls.is_some() { "TLS" } else { "TCP" };
     info!(
-        "Connecting to MQTT at {}:{} targeting '{}'...",
+        "Connecting to MQTT at {}:{} ({}) targeting '{}'...",
         mqtt.host,
         mqtt.port,
+        transport_str,
         topics
             .iter()
             .map(|t| t.pattern.clone())
@@ -287,10 +366,22 @@ async fn main() -> Result<()> {
     let mut config = load_config_files(&config_paths, &env)?;
     cli.apply_overrides(&mut config.mqtt)?;
 
-    let mqtt = config.mqtt.resolve();
+    // Structural TLS validation must run post-merge: fields may be split
+    // across multiple config files (e.g. cert in file 1, key in file 2).
+    if let Some(ref tls) = config.mqtt.tls {
+        validate_tls(tls)?;
+    }
+
+    let port_was_unspecified = config.mqtt.port.is_none();
+    let tls_active = config.mqtt.tls.is_some();
+    let mqtt = config.mqtt.resolve()?;
 
     if mqtt.host.trim().is_empty() {
         anyhow::bail!("mqtt host must not be empty");
+    }
+
+    if tls_active && port_was_unspecified {
+        info!("port not set in config and TLS enabled; using default 8883");
     }
 
     let pass_display = mqtt
@@ -302,6 +393,18 @@ async fn main() -> Result<()> {
         "mqtt config: host={}, port={}, username={:?}, password={}",
         mqtt.host, mqtt.port, mqtt.username, pass_display
     );
+    if let Some(tls) = &mqtt.tls {
+        let client_auth_desc = if tls_has_client_auth(tls) {
+            "configured (mTLS)"
+        } else {
+            "not configured (one-way TLS)"
+        };
+        info!(
+            "TLS enabled: ca_cert={}, client_auth={}",
+            tls.ca_cert.display(),
+            client_auth_desc
+        );
+    }
 
     let Config {
         topics, settings, ..

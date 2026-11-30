@@ -1,0 +1,1 @@
+- [ ] **Future review:** Why is `TlsSettings.ca_cert` an `Option`? It could be a non-optional `PathBuf` with a custom deserializer to enforce the invariant at the type level, but that would change merge logic, deserialization, and all tests (~40+ lines) — likely overkill for a field that's only meaningful when TLS is enabled.

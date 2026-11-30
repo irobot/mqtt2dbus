@@ -4,10 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 
+# TLS backend selection (mutually exclusive at compile time):
+#   native-tls (default) — links OpenSSL; mTLS requires a PKCS12 bundle.
+#   rustls               — no system deps; mTLS uses standard PEM files.
+# For mTLS, the rustls variant is recommended: most Linux CA/broker tooling
+# (mosquitto, Let's Encrypt, sops-nix) produces separate PEM cert+key files,
+# which map directly to TlsConfiguration::Simple without a conversion step.
 [features]
-default      = ["native-tls"]
-native-tls   = ["rumqttc/use-native-tls", "reqwest/native-tls"]
-rustls       = ["rumqttc/use-rustls", "reqwest/rustls"]
+default    = ["native-tls"]
+native-tls = ["rumqttc/use-native-tls", "reqwest/native-tls"]
+rustls     = ["rumqttc/use-rustls", "reqwest/rustls"]
 
 [dependencies]
 # Configuration
@@ -22,9 +28,12 @@ zbus     = "6.5.0"
 zvariant = "5.15.1"
 
 # Thumbnail fetching
-image   = { version = "0.25.10", features = ["png", "jpeg", "webp"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "http2"] }
-url     = "2.5.9"
+image = { version = "0.25.10", features = ["png", "jpeg", "webp"] }
+reqwest = { version = "0.13.5", default-features = false, features = [
+  "json",
+  "http2",
+] }
+url = "2.5.9"
 
 # Infra
 clap               = { version = "4.6.9", features = ["derive"] }
