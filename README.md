@@ -35,10 +35,10 @@ the bridge is source-agnostic.
 
 ## Configuration
 
-The config is a TOML file by default. Default path:
-`~/.config/mqtt2dbus/config.toml` (override with `--config-file <path>` or the
-`MQTT2DBUS_CONFIG` environment variable). A JSON config can also be used via
-`--config-json-file <path>` (mutually exclusive with `--config-file`).
+The config file format is detected by extension (`.toml` or `.json`). Default
+path: `~/.config/mqtt2dbus/config.toml` (override with one or more
+`--config-file <path>` flags or the `MQTT2DBUS_CONFIG` environment variable).
+Multiple `--config-file` flags are merged in order (later files win per-field).
 
 ### Frigate example
 
@@ -257,9 +257,9 @@ cargo build --release --no-default-features --features rustls
 ## Running
 
 ```sh
-mqtt2dbus                     # uses default config path
-mqtt2dbus --config-file /path/to/config.toml
-mqtt2dbus --config-json-file /path/to/config.json
+mqtt2dbus                                     # uses default config path
+mqtt2dbus --config-file /path/to/config.toml  # explicit path
+mqtt2dbus --config-file base.toml --config-file overrides.json  # merge multiple
 MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 ```
 
@@ -267,9 +267,7 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 
 | Flag                          | Description                                                                       |
 | ----------------------------- | --------------------------------------------------------------------------------- |
-| `--config-file <path>`        | Path to a TOML config file (overrides default)                                    |
-| `--config-json-file <path>`   | Path to a JSON config file (mutually exclusive with `--config-file`)              |
-| `--settings-json-file <path>` | Path to a JSON file with extra settings (overrides `[settings]` in config)        |
+| `--config-file <path>`        | Path to a config file (TOML or JSON, detected by extension). Repeatable; later files override earlier ones. |
 | `--mqtt-host <host>`          | MQTT broker host (overrides config file)                                          |
 | `--mqtt-port <port>`          | MQTT broker port (overrides config file)                                          |
 | `--mqtt-username <u>`         | MQTT username (overrides config file)                                             |
@@ -301,10 +299,11 @@ Enable the systemd user service via the bundled Home Manager module:
 
 ### Defining topics in Nix
 
-Instead of (or as an alternative to) a TOML config file, topic rules can be
-defined directly in Nix. When `topics` is non-empty, the module serializes them
-to JSON and passes the result via `--config-json-file`. This is mutually
-exclusive with `configFile`.
+Instead of (or in addition to) a TOML config file, topic rules can be defined
+directly in Nix. When `topics` is non-empty, the module serializes them to JSON
+along with any `mqtt` and `settings` options into a single generated config
+file, passed alongside `configFile` (if set) via repeatable `--config-file`
+flags.
 
 ```nix
 services.mqtt2dbus = {
