@@ -9,19 +9,23 @@
   mqttAssertions = m: [
     {
       msg = "mqtt2dbus: mqtt.password and mqtt.passwordFile are mutually exclusive";
-      assertion = (m.password or null) == null || (m.passwordFile or null) == null;
+      assertion = !(m ? password && m ? passwordFile);
     }
     {
       msg = "mqtt2dbus: mqtt.passwordFile does not exist on the build host";
-      assertion = (m.passwordFile or null) == null || builtins.pathExists m.passwordFile;
+      assertion = !(m ? passwordFile) || (lib.isString m.passwordFile && builtins.pathExists m.passwordFile);
     }
     {
       msg = "mqtt2dbus: mqtt.passwordFile must not contain a single quote (it is interpolated into a minijinja template)";
-      assertion = (m.passwordFile or null) == null || lib.strings.replace "'" "" m.passwordFile == m.passwordFile;
+      assertion = !(m ? passwordFile) || (lib.isString m.passwordFile && !lib.strings.hasInfix "'" m.passwordFile);
     }
     {
       msg = "mqtt2dbus: mqtt.port must be an integer";
-      assertion = (m.port or null) == null || lib.isInt m.port;
+      assertion = !(m ? port) || lib.isInt m.port;
+    }
+    {
+      msg = "mqtt2dbus: mqtt fields must not be null; omit the field instead";
+      assertion = lib.all (_: v: v != null) (lib.attrValues m);
     }
   ];
 
@@ -52,14 +56,14 @@
     {
       msg = "mqtt2dbus: each action must have exactly one of 'url' or 'command'; 'args' is only allowed with 'command'";
       assertion = lib.all (topic:
-          lib.all (
-            action: let
-              hasUrl = (action.url or null) != null;
-              hasCmd = (action.command or null) != null;
-            in
-              (hasUrl != hasCmd) && (!hasUrl || (action.args or []) == [])
-          ) (topic.actions or []))
-        topics;
+        lib.all (
+          action: let
+            hasUrl = (action.url or null) != null;
+            hasCmd = (action.command or null) != null;
+          in
+            (hasUrl != hasCmd) && (!hasUrl || (action.args or []) == [])
+        ) (topic.actions or []))
+      topics;
     }
   ];
 
@@ -83,11 +87,14 @@
   # Map Nix option names to config field names. passwordFile uses the
   # minijinja read() template since MqttSettings.password is rendered at load time.
   serializeMqtt = m:
-    (lib.optionalAttrs ((m.host or null) != null) {host = m.host;})
-    // (lib.optionalAttrs ((m.port or null) != null) {port = m.port;})
-    // (lib.optionalAttrs ((m.username or null) != null) {username = m.username;})
-    // (lib.optionalAttrs ((m.password or null) != null) {password = m.password;})
-    // (lib.optionalAttrs ((m.passwordFile or null) != null) {password = "{{ read('${m.passwordFile}') }}";});
+    (lib.filterAttrs (_: v: v != null) {
+      host = m.host or null;
+      port = m.port or null;
+      username = m.username or null;
+      password = m.password or null;
+    })
+    // (lib.optionalAttrs (m ? passwordFile)
+      {password = "{{ read('${m.passwordFile}') }}";});
 
   generatedConfig =
     (lib.optionalAttrs (cfg.topics != []) {topics = map serializeTopic cfg.topics;})
@@ -112,7 +119,6 @@ in {
       type = lib.types.attrs;
       default = {};
       description = "MQTT connection settings. Fields: host, port, username, password, passwordFile.";
-      assertions = mqttAssertions cfg.mqtt;
     };
 
     topics = lib.mkOption {
@@ -130,7 +136,6 @@ in {
         - icon (string or null, optional): Icon name or file URI
         - actions (list, optional): List of action attrsets with label, url/command, args
       '';
-      assertions = topicAssertions cfg.topics;
     };
 
     settings = lib.mkOption {
@@ -140,15 +145,19 @@ in {
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    systemd.user.services.mqtt2dbus = {
-      Unit.Description = "Relay notification messages from MQTT to D-Bus";
-      Service.Type = "simple";
-      Service.ExecStart =
-        lib.getExe cfg.package
-        + lib.optionalString (cfg.configFile != null) " --config-file ${cfg.configFile}"
-        + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
-      Install.WantedBy = ["default.target"];
+  config =
+    {
+      assertions = mqttAssertions cfg.mqtt ++ topicAssertions cfg.topics;
+    }
+    // lib.mkIf cfg.enable {
+      systemd.user.services.mqtt2dbus = {
+        Unit.Description = "Relay notification messages from MQTT to D-Bus";
+        Service.Type = "simple";
+        Service.ExecStart =
+          lib.getExe cfg.package
+          + lib.optionalString (cfg.configFile != null) " --config-file ${cfg.configFile}"
+          + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
+        Install.WantedBy = ["default.target"];
+      };
     };
-  };
 }
