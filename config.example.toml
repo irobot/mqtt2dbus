@@ -48,7 +48,7 @@ label = "View"
 url   = "{{ url | default('') }}"
 
 [mqtt]
-broker   = "{{ env(MQTT_BROKER_HOST) }}"
+host     = "{{ env(MQTT_BROKER_HOST) }}"
 port     = 1883
 username = "{{ env(MQTT_USER) | default('mqtt-user') }}"
 password = "{{ env(MQTT_PASSWORD) }}"

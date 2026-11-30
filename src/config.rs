@@ -36,7 +36,7 @@ pub struct Cli {
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MqttSettings {
-    pub broker: Option<String>,
+    pub host: Option<String>,
     pub port: Option<u16>,
     pub username: Option<String>,
     pub password: Option<String>,
@@ -45,24 +45,16 @@ pub struct MqttSettings {
 impl MqttSettings {
     /// Merge `other` into self. Fields present in `other` override self.
     pub fn merge_from(&mut self, other: Self) {
-        if let Some(v) = other.broker {
-            self.broker = Some(v);
-        }
-        if let Some(v) = other.port {
-            self.port = Some(v);
-        }
-        if let Some(v) = other.username {
-            self.username = Some(v);
-        }
-        if let Some(v) = other.password {
-            self.password = Some(v);
-        }
+        self.host = other.host.or_else(|| self.host.take());
+        self.port = other.port.or(self.port);
+        self.username = other.username.or_else(|| self.username.take());
+        self.password = other.password.or_else(|| self.password.take());
     }
 
     /// Resolve to concrete values, applying defaults for unset fields.
     pub fn resolve(self) -> ResolvedMqtt {
         ResolvedMqtt {
-            broker: self.broker.unwrap_or_default(),
+            host: self.host.unwrap_or_default(),
             port: self.port.unwrap_or(1883),
             username: self.username,
             password: self.password,
@@ -73,7 +65,7 @@ impl MqttSettings {
 /// Concrete MQTT connection parameters after merging and defaulting.
 #[derive(Debug)]
 pub struct ResolvedMqtt {
-    pub broker: String,
+    pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
@@ -130,10 +122,10 @@ impl Config {
         }
 
         // Render mqtt settings through minijinja.
-        if let Some(ref mut broker) = config.mqtt.broker {
-            *broker = env
-                .render_str(broker, &Value::UNDEFINED)
-                .with_context(|| "failed to render mqtt broker")?;
+        if let Some(ref mut host) = config.mqtt.host {
+            *host = env
+                .render_str(host, &Value::UNDEFINED)
+                .with_context(|| "failed to render mqtt host")?;
         }
         if let Some(ref mut user) = config.mqtt.username {
             *user = env
@@ -242,7 +234,7 @@ impl Cli {
     /// Cli-provided values override config file values
     pub fn apply_overrides(&self, mqtt: &mut MqttSettings) -> Result<()> {
         if let Some(host) = &self.host {
-            mqtt.broker = Some(host.clone());
+            mqtt.host = Some(host.clone());
         }
         if let Some(port) = self.port {
             mqtt.port = Some(port);
@@ -495,7 +487,7 @@ mod tests {
         body = "Someone is at the front door"
 
         [mqtt]
-        broker = "localhost"
+        host = "localhost"
     "#;
 
     /// Format an error with its full cause chain. `Display` on an anyhow
@@ -541,7 +533,7 @@ mod tests {
         let path = write_temp_config(VALID_CONFIG);
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.broker.as_deref(), Some("localhost"));
+        assert_eq!(config.mqtt.host.as_deref(), Some("localhost"));
         assert_eq!(config.mqtt.port, None);
         assert_eq!(
             config.settings.get("camera"),
@@ -587,17 +579,17 @@ mod tests {
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         assert!(config.topics.is_empty());
-        assert_eq!(config.mqtt.broker, None);
+        assert_eq!(config.mqtt.host, None);
         assert_eq!(config.mqtt.port, None);
         Ok(())
     }
 
     #[test]
-    fn test_load_mqtt_without_broker_defaults_to_empty() -> Result<()> {
+    fn test_load_mqtt_without_host_defaults_to_empty() -> Result<()> {
         let path = write_temp_config("[mqtt]\nport = 1883\n");
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.broker, None);
+        assert_eq!(config.mqtt.host, None);
         assert_eq!(config.mqtt.port, Some(1883));
         Ok(())
     }
@@ -605,7 +597,7 @@ mod tests {
     #[test]
     fn test_load_topic_missing_required_fields() -> Result<()> {
         let path = write_temp_config(
-            "[mqtt]\nbroker = \"localhost\"\n\n[[topics]]\nmatch = \"frigate/events\"\nbody = \"hello\"\n",
+            "[mqtt]\nhost = \"localhost\"\n\n[[topics]]\nmatch = \"frigate/events\"\nbody = \"hello\"\n",
         );
         let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("topic missing `title` should fail to load");
@@ -689,7 +681,7 @@ mod tests {
                 args = ["{{ camera }}"]
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
             "#,
         );
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
@@ -736,7 +728,7 @@ mod tests {
                 command = "mpv"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
             "#,
         );
         let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
@@ -779,7 +771,7 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
             "#,
         );
         let env = test_env(&[("API_KEY", "resolved_value")]);
@@ -797,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn test_load_resolves_mqtt_broker_env_ref() -> Result<()> {
+    fn test_load_resolves_mqtt_host_env_ref() -> Result<()> {
         let path = write_temp_config(
             r#"
                 [settings]
@@ -808,13 +800,13 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "{{ env('MQTT_HOST') }}"
+                host = "{{ env('MQTT_HOST') }}"
             "#,
         );
         let env = test_env(&[("MQTT_HOST", "broker.example.com")]);
         let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-        assert_eq!(config.mqtt.broker.as_deref(), Some("broker.example.com"));
+        assert_eq!(config.mqtt.host.as_deref(), Some("broker.example.com"));
         Ok(())
     }
 
@@ -830,7 +822,7 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
                 password = "{{ env('MQTT_PASS') }}"
             "#,
         );
@@ -918,7 +910,7 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
             "#,
         );
         let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
@@ -943,7 +935,7 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
             "##,
         );
         let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
@@ -968,7 +960,7 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
             "#,
         );
         let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
@@ -993,7 +985,7 @@ mod tests {
             body = "b"
 
             [mqtt]
-            broker = "localhost"
+            host = "localhost"
 
             topcis = []
         "#;
@@ -1016,7 +1008,7 @@ mod tests {
             body = "b"
 
             [mqtt]
-            broker = "localhost"
+            host = "localhost"
             keep_alive = 60
         "#;
         let err = toml::from_str::<Config>(raw).expect_err("unknown mqtt field should be rejected");
@@ -1039,7 +1031,7 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
 
                 brocker = "localhost"
             "#,
@@ -1070,7 +1062,7 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
                 keep_alive = 60
             "#,
         );
@@ -1100,7 +1092,7 @@ mod tests {
                 body = "b"
 
                 [mqtt]
-                broker = "localhost"
+                host = "localhost"
             "#,
         );
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
@@ -1113,7 +1105,7 @@ mod tests {
     const VALID_JSON_CONFIG: &str = r#"{
         "settings": {"camera": "front_door"},
         "topics": [{"match": "frigate/events", "title": "Front door event", "body": "Someone is at the front door"}],
-        "mqtt": {"broker": "localhost"}
+        "mqtt": {"host": "localhost"}
     }"#;
 
     const TOPICS_ONLY_JSON: &str = r#"{
@@ -1125,7 +1117,7 @@ mod tests {
         let path = write_temp_json_config(VALID_JSON_CONFIG);
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.broker.as_deref(), Some("localhost"));
+        assert_eq!(config.mqtt.host.as_deref(), Some("localhost"));
         assert_eq!(config.mqtt.port, None);
         assert_eq!(
             config.settings.get("camera"),
@@ -1141,7 +1133,7 @@ mod tests {
         let path = write_temp_json_config(TOPICS_ONLY_JSON);
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.broker, None);
+        assert_eq!(config.mqtt.host, None);
         assert_eq!(config.topics.len(), 1);
         assert_eq!(config.topics[0].pattern, "frigate/events");
         assert!(config.settings.is_empty());
@@ -1151,7 +1143,7 @@ mod tests {
     #[test]
     fn test_load_json_rejects_unknown_fields() -> Result<()> {
         let path = write_temp_json_config(
-            r#"{"topics": [], "mqtt": {"broker": "localhost"}, "unknown_field": 1}"#,
+            r#"{"topics": [], "mqtt": {"host": "localhost"}, "unknown_field": 1}"#,
         );
         let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("unknown field should be rejected");
@@ -1170,7 +1162,7 @@ mod tests {
     #[test]
     fn test_load_json_action_url() -> Result<()> {
         let path = write_temp_json_config(
-            r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Open", "url": "https://example.com"}]}], "mqtt": {"broker": "localhost"}}"#,
+            r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Open", "url": "https://example.com"}]}], "mqtt": {"host": "localhost"}}"#,
         );
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
@@ -1186,7 +1178,7 @@ mod tests {
     #[test]
     fn test_load_json_action_command() -> Result<()> {
         let path = write_temp_json_config(
-            r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Run", "command": "/bin/echo", "args": ["hi"]}]}], "mqtt": {"broker": "localhost"}}"#,
+            r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Run", "command": "/bin/echo", "args": ["hi"]}]}], "mqtt": {"host": "localhost"}}"#,
         );
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
@@ -1247,15 +1239,15 @@ mod tests {
 
     #[test]
     fn test_merge_mqtt_per_field_override() -> Result<()> {
-        let file1 = write_temp_config("[mqtt]\nbroker = \"first\"\nport = 1234\n");
-        let file2 = write_temp_config("[mqtt]\nbroker = \"second\"\n");
+        let file1 = write_temp_config("[mqtt]\nhost = \"first\"\nport = 1234\n");
+        let file2 = write_temp_config("[mqtt]\nhost = \"second\"\n");
 
         let config = load_config_files(
             &[file1.path().to_path_buf(), file2.path().to_path_buf()],
             &Environment::new(),
         )?;
 
-        assert_eq!(config.mqtt.broker.as_deref(), Some("second"));
+        assert_eq!(config.mqtt.host.as_deref(), Some("second"));
         assert_eq!(config.mqtt.port, Some(1234)); // retained from first file
         Ok(())
     }
@@ -1264,7 +1256,7 @@ mod tests {
     fn test_load_config_files_mixed_formats() -> Result<()> {
         let toml_file = write_temp_config("[settings]\nfrom_toml = \"yes\"\n[mqtt]\nport = 9999\n");
         let json_file = write_temp_json_config(
-            r#"{"settings": {"from_json": "yes"}, "mqtt": {"broker": "json-broker"}}"#,
+            r#"{"settings": {"from_json": "yes"}, "mqtt": {"host": "json-broker"}}"#,
         );
 
         let config = load_config_files(
@@ -1283,7 +1275,7 @@ mod tests {
             config.settings.get("from_json"),
             Some(&serde_json::json!("yes"))
         );
-        assert_eq!(config.mqtt.broker.as_deref(), Some("json-broker"));
+        assert_eq!(config.mqtt.host.as_deref(), Some("json-broker"));
         assert_eq!(config.mqtt.port, Some(9999));
         Ok(())
     }
@@ -1293,7 +1285,7 @@ mod tests {
         let builder = tempfile::Builder::new();
         // No suffix — the file has no extension
         let file = builder.tempfile().expect("failed to create temp file");
-        std::fs::write(file.path(), "[mqtt]\nbroker = \"localhost\"\n")?;
+        std::fs::write(file.path(), "[mqtt]\nhost = \"localhost\"\n")?;
 
         let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
             .expect_err("no extension should fail");
@@ -1310,7 +1302,7 @@ mod tests {
         let mut builder = tempfile::Builder::new();
         builder.suffix(".yaml");
         let file = builder.tempfile().expect("failed to create temp file");
-        std::fs::write(file.path(), "broker: localhost\n")?;
+        std::fs::write(file.path(), "host: localhost\n")?;
 
         let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
             .expect_err("unsupported extension should fail");
@@ -1335,7 +1327,7 @@ mod tests {
     fn test_mqtt_resolve_defaults() {
         let mqtt = MqttSettings::default();
         let resolved = mqtt.resolve();
-        assert_eq!(resolved.broker, "");
+        assert_eq!(resolved.host, "");
         assert_eq!(resolved.port, 1883);
         assert!(resolved.username.is_none());
         assert!(resolved.password.is_none());
@@ -1344,13 +1336,13 @@ mod tests {
     #[test]
     fn test_mqtt_resolve_preserves_values() {
         let mqtt = MqttSettings {
-            broker: Some("myhost".into()),
+            host: Some("myhost".into()),
             port: Some(9999),
             username: Some("user".into()),
             password: Some("pass".into()),
         };
         let resolved = mqtt.resolve();
-        assert_eq!(resolved.broker, "myhost");
+        assert_eq!(resolved.host, "myhost");
         assert_eq!(resolved.port, 9999);
         assert_eq!(resolved.username.as_deref(), Some("user"));
         assert_eq!(resolved.password.as_deref(), Some("pass"));
@@ -1359,19 +1351,19 @@ mod tests {
     #[test]
     fn test_mqtt_merge_from_overrides_present_fields() {
         let mut base = MqttSettings {
-            broker: Some("base".into()),
+            host: Some("base".into()),
             port: Some(1111),
             username: None,
             password: None,
         };
         let other = MqttSettings {
-            broker: Some("other".into()),
+            host: Some("other".into()),
             port: None,
             username: Some("u".into()),
             password: None,
         };
         base.merge_from(other);
-        assert_eq!(base.broker.as_deref(), Some("other"));
+        assert_eq!(base.host.as_deref(), Some("other"));
         assert_eq!(base.port, Some(1111)); // retained
         assert_eq!(base.username.as_deref(), Some("u"));
     }
