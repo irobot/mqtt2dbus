@@ -27,6 +27,22 @@
       msg = "mqtt2dbus: mqtt fields must not be null; omit the field instead";
       assertion = lib.all (_: v: v != null) (lib.attrValues m);
     }
+    {
+      msg = "mqtt2dbus: mqtt.tls.caCert is required when any other TLS field is set";
+      assertion = !(m ? tls) || (m.tls == {}) || m.tls.caCert != null;
+    }
+    {
+      msg = "mqtt2dbus: mqtt.tls.cert and mqtt.tls.key must both be set or both absent";
+      assertion = !(m ? tls) || ((m.tls.cert or null) == null) == ((m.tls.key or null) == null);
+    }
+    {
+      msg = "mqtt2dbus: mqtt.tls.pkcs12 is mutually exclusive with cert/key";
+      assertion = !(m ? tls) || (m.tls.pkcs12 or null) == null || ((m.tls.cert or null) == null && (m.tls.key or null) == null);
+    }
+    {
+      msg = "mqtt2dbus: mqtt.tls.pkcs12Password is required when pkcs12 is set";
+      assertion = !(m ? tls) || (m.tls.pkcs12 or null) == null || m.tls.pkcs12Password != null;
+    }
   ];
 
   assertTopic = t:
@@ -94,7 +110,16 @@
       password = m.password or null;
     })
     // (lib.optionalAttrs (m ? passwordFile)
-      {password = "{{ read('${m.passwordFile}') }}";});
+      {password = "{{ read('${m.passwordFile}') }}";})
+    // (lib.optionalAttrs (m ? tls && m.tls != {}) {
+      tls = lib.filterAttrs (_: v: v != null) {
+        ca_cert         = m.tls.caCert or null;
+        cert            = m.tls.cert or null;
+        key             = m.tls.key or null;
+        pkcs12          = m.tls.pkcs12 or null;
+        pkcs12_password = m.tls.pkcs12Password or null;
+      };
+    });
 
   generatedConfig =
     (lib.optionalAttrs (cfg.topics != []) {topics = map serializeTopic cfg.topics;})
@@ -118,7 +143,7 @@ in {
     mqtt = lib.mkOption {
       type = lib.types.attrs;
       default = {};
-      description = "MQTT connection settings. Fields: host, port, username, password, passwordFile.";
+      description = "MQTT connection settings. Fields: host, port, username, password, passwordFile, tls (attrset with caCert, cert, key, pkcs12, pkcs12Password).";
     };
 
     topics = lib.mkOption {
