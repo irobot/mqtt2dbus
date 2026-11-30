@@ -20,7 +20,7 @@ use tracing::{debug, error, info, warn};
 use zbus::Connection;
 
 use crate::{
-    config::{Config, MqttSettings, Topic, resolve_config_source, topic_matches},
+    config::{Config, ResolvedMqtt, Topic, load_config_files, resolve_config_paths, topic_matches},
     dbus::{
         NotificationSpec, NotificationsProxy, action_invoked_listener, dispatch_notification,
         notification_closed_listener,
@@ -197,7 +197,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
 /// Subscribes with QoS 0 (AtMostOnce): messages published during a disconnect
 /// are lost. This is deliberate — for a notification bridge, stale
 /// notifications are worse than no notification at all.
-async fn setup_mqtt(mqtt: &MqttSettings, topics: &[Topic]) -> Result<(AsyncClient, EventLoop)> {
+async fn setup_mqtt(mqtt: &ResolvedMqtt, topics: &[Topic]) -> Result<(AsyncClient, EventLoop)> {
     let client_id = format!("mqtt2dbus-{}", std::process::id());
     let mut mqtt_opts = MqttOptions::new(client_id, mqtt.broker.clone(), mqtt.port);
     mqtt_opts.set_keep_alive(Duration::from_secs(60));
@@ -244,8 +244,16 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
-    let config_source = resolve_config_source(&cli, std::env::var("MQTT2DBUS_CONFIG").ok());
-    info!("Loading config: {}", config_source);
+    let config_paths = resolve_config_paths(&cli, std::env::var("MQTT2DBUS_CONFIG").ok());
+    info!(
+        "Loading config from {} file(s): {}",
+        config_paths.len(),
+        config_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     let mut env = Environment::new();
 
@@ -276,14 +284,10 @@ async fn main() -> Result<()> {
             .unwrap_or(Value::UNDEFINED)
     });
 
-    let Config {
-        topics,
-        mut settings,
-        mut mqtt,
-    } = config_source.load(&env)?;
+    let mut config = load_config_files(&config_paths, &env)?;
+    cli.apply_overrides(&mut config.mqtt)?;
 
-    cli.apply_settings_override(&mut settings)?;
-    cli.apply_overrides(&mut mqtt)?;
+    let mqtt = config.mqtt.resolve();
 
     if mqtt.broker.trim().is_empty() {
         anyhow::bail!("mqtt broker must not be empty");
@@ -299,10 +303,12 @@ async fn main() -> Result<()> {
         mqtt.broker, mqtt.port, mqtt.username, pass_display
     );
 
+    let Config {
+        topics, settings, ..
+    } = config;
+
     if topics.is_empty() {
-        anyhow::bail!(
-            "config contains no topic rules; add at least one [topic] to the config file"
-        );
+        anyhow::bail!("config contains no topic rules; add at least one [[topics]] entry");
     }
 
     env.add_global("settings", Value::from(minijinja::value::Serde(settings)));

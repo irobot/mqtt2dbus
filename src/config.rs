@@ -8,13 +8,9 @@ use tracing::{debug, warn};
 #[derive(Parser, Default)]
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
 pub struct Cli {
-    /// Path to config file
-    #[arg(short, long = "config-file")]
-    pub config_file: Option<PathBuf>,
-
-    /// Path to a JSON config file (alternative to --config-file)
-    #[arg(long = "config-json-file", conflicts_with = "config_file")]
-    pub config_json_file: Option<PathBuf>,
+    /// Path(s) to config file(s). Repeatable; later files override earlier ones.
+    #[arg(short, long = "config-file", num_args = 1)]
+    pub config_files: Vec<PathBuf>,
 
     /// MQTT broker host (overrides config)
     #[arg(long = "mqtt-host")]
@@ -28,48 +24,62 @@ pub struct Cli {
     #[arg(long = "mqtt-username")]
     pub username: Option<String>,
 
-    /// MQTT password (overrides config)
+    /// MQTT password (overrides config; mutually exclusive with --mqtt-password-file)
     #[arg(long = "mqtt-password", conflicts_with = "password_file")]
     pub password: Option<String>,
 
-    /// Path to a file containing the MQTT password (overrides config; mutually exclusive with --mqtt-password)
+    /// Path to a file containing the MQTT password (mutually exclusive with --mqtt-password)
     #[arg(long = "mqtt-password-file", conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
-
-    /// Path to a JSON file containing extra settings (overrides config.toml `[settings]`)
-    #[arg(long = "settings-json-file")]
-    pub settings_json_file: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MqttSettings {
-    #[serde(default)]
-    pub broker: String,
-    #[serde(default = "default_mqtt_port")]
-    pub port: u16,
-    #[serde(default)]
+    pub broker: Option<String>,
+    pub port: Option<u16>,
     pub username: Option<String>,
-    #[serde(default)]
     pub password: Option<String>,
 }
 
-impl Default for MqttSettings {
-    fn default() -> Self {
-        Self {
-            broker: String::new(),
-            port: 1883,
-            username: None,
-            password: None,
+impl MqttSettings {
+    /// Merge `other` into self. Fields present in `other` override self.
+    pub fn merge_from(&mut self, other: Self) {
+        if let Some(v) = other.broker {
+            self.broker = Some(v);
+        }
+        if let Some(v) = other.port {
+            self.port = Some(v);
+        }
+        if let Some(v) = other.username {
+            self.username = Some(v);
+        }
+        if let Some(v) = other.password {
+            self.password = Some(v);
+        }
+    }
+
+    /// Resolve to concrete values, applying defaults for unset fields.
+    pub fn resolve(self) -> ResolvedMqtt {
+        ResolvedMqtt {
+            broker: self.broker.unwrap_or_default(),
+            port: self.port.unwrap_or(1883),
+            username: self.username,
+            password: self.password,
         }
     }
 }
 
-fn default_mqtt_port() -> u16 {
-    1883
+/// Concrete MQTT connection parameters after merging and defaulting.
+#[derive(Debug)]
+pub struct ResolvedMqtt {
+    pub broker: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -78,6 +88,66 @@ pub struct Config {
     pub topics: Vec<Topic>,
     #[serde(default)]
     pub mqtt: MqttSettings,
+}
+
+impl Config {
+    /// Merge another (later) config into self.
+    /// - settings: union (later wins on key conflict)
+    /// - topics: append
+    /// - mqtt: per-field override
+    pub fn merge_from(&mut self, other: Self) {
+        for (k, v) in other.settings {
+            self.settings.insert(k, v);
+        }
+        self.topics.extend(other.topics);
+        self.mqtt.merge_from(other.mqtt);
+    }
+
+    fn finalize(mut config: Self, env: &Environment<'_>) -> Result<Self> {
+        // Validate topic patterns at load time.
+        for topic in &config.topics {
+            validate_topic_pattern(&topic.pattern)?;
+        }
+
+        // Render settings values through minijinja (resolves {{ env('VAR') }}).
+        // Only string variants are rendered; non-string values pass through unchanged.
+        for (key, value) in config.settings.iter_mut() {
+            if let serde_json::Value::String(s) = value {
+                let had_template_syntax = s.contains("{{");
+                let rendered = env
+                    .render_str(s, &Value::UNDEFINED)
+                    .with_context(|| format!("failed to render setting '{}'", key))?;
+                if had_template_syntax && rendered.is_empty() {
+                    warn!(
+                        "setting '{}' contained template syntax but rendered to empty string — \
+                         did you mean to use env('...') or read('...')?",
+                        key
+                    );
+                }
+                *s = rendered;
+                debug!("resolved setting '{}'", key);
+            }
+        }
+
+        // Render mqtt settings through minijinja.
+        if let Some(ref mut broker) = config.mqtt.broker {
+            *broker = env
+                .render_str(broker, &Value::UNDEFINED)
+                .with_context(|| "failed to render mqtt broker")?;
+        }
+        if let Some(ref mut user) = config.mqtt.username {
+            *user = env
+                .render_str(user, &Value::UNDEFINED)
+                .with_context(|| "failed to render mqtt username")?;
+        }
+        if let Some(ref mut pass) = config.mqtt.password {
+            *pass = env
+                .render_str(pass, &Value::UNDEFINED)
+                .with_context(|| "failed to render mqtt password")?;
+        }
+
+        Ok(config)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,41 +239,13 @@ fn validate_topic_pattern(pattern: &str) -> Result<()> {
 }
 
 impl Cli {
-    /// Load settings from a JSON file and merge into the given map.
-    /// Keys in the JSON file override existing keys (CLI takes precedence).
-    pub fn apply_settings_override(
-        &self,
-        settings: &mut HashMap<String, serde_json::Value>,
-    ) -> Result<()> {
-        if let Some(path) = &self.settings_json_file {
-            let raw = std::fs::read_to_string(path).with_context(|| {
-                format!("Failed to read settings JSON file: {}", path.display())
-            })?;
-            let extra: HashMap<String, serde_json::Value> = serde_json::from_str(&raw)
-                .with_context(|| {
-                    format!(
-                        "Failed to parse settings JSON file '{}' — expected a JSON object",
-                        path.display()
-                    )
-                })?;
-            debug!("Merging {} setting(s) from {}", extra.len(), path.display());
-            for (key, value) in extra {
-                if settings.contains_key(&key) {
-                    debug!("setting '{}' overridden by --settings-json-file", key);
-                }
-                settings.insert(key, value);
-            }
-        }
-        Ok(())
-    }
-
     /// Cli-provided values override config file values
     pub fn apply_overrides(&self, mqtt: &mut MqttSettings) -> Result<()> {
         if let Some(host) = &self.host {
-            mqtt.broker = host.clone();
+            mqtt.broker = Some(host.clone());
         }
         if let Some(port) = self.port {
-            mqtt.port = port;
+            mqtt.port = Some(port);
         }
         if let Some(username) = &self.username {
             mqtt.username = Some(username.clone());
@@ -217,100 +259,6 @@ impl Cli {
             mqtt.password = Some(content.trim_end_matches('\n').to_string());
         }
         Ok(())
-    }
-}
-
-impl Config {
-    /// Load config from a TOML file, rendering settings and mqtt credentials through
-    /// the provided minijinja environment (resolves `{{ env('VAR') }}` references).
-    /// Convenience wrapper for tests; production uses [`ConfigSource::load`].
-    #[cfg(test)]
-    pub fn load(path: &std::path::Path, env: &Environment<'_>) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config: {}", path.display()))?;
-
-        let config: Config = toml::from_str(&raw).context("Failed to parse config TOML")?;
-        Self::finalize(config, env)
-    }
-
-    fn finalize(mut config: Self, env: &Environment<'_>) -> Result<Self> {
-        // Validate topic patterns at load time.
-        for topic in &config.topics {
-            validate_topic_pattern(&topic.pattern)?;
-        }
-
-        // Render settings values through minijinja (resolves {{ env('VAR') }}).
-        // Only string variants are rendered; non-string values pass through unchanged.
-        for (key, value) in config.settings.iter_mut() {
-            if let serde_json::Value::String(s) = value {
-                let had_template_syntax = s.contains("{{");
-                let rendered = env
-                    .render_str(s, &Value::UNDEFINED)
-                    .with_context(|| format!("failed to render setting '{}'", key))?;
-                if had_template_syntax && rendered.is_empty() {
-                    warn!(
-                        "setting '{}' contained template syntax but rendered to empty string — \
-                         did you mean to use env('...') or read('...')?",
-                        key
-                    );
-                }
-                *s = rendered;
-                debug!("resolved setting '{}'", key);
-            }
-        }
-
-        // Render mqtt settings through minijinja.
-        if !config.mqtt.broker.is_empty() {
-            config.mqtt.broker = env
-                .render_str(&config.mqtt.broker, &Value::UNDEFINED)
-                .with_context(|| "failed to render mqtt broker")?;
-        }
-        if let Some(ref mut user) = config.mqtt.username {
-            *user = env
-                .render_str(user, &Value::UNDEFINED)
-                .with_context(|| "failed to render mqtt username")?;
-        }
-        if let Some(ref mut pass) = config.mqtt.password {
-            *pass = env
-                .render_str(pass, &Value::UNDEFINED)
-                .with_context(|| "failed to render mqtt password")?;
-        }
-
-        Ok(config)
-    }
-}
-
-/// Source of a config file: TOML or JSON.
-#[derive(Debug)]
-pub enum ConfigSource {
-    Toml(PathBuf),
-    Json(PathBuf),
-}
-
-impl std::fmt::Display for ConfigSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ConfigSource::Toml(path) => write!(f, "TOML config at {}", path.display()),
-            ConfigSource::Json(path) => write!(f, "JSON config at {}", path.display()),
-        }
-    }
-}
-
-impl ConfigSource {
-    /// Read the file, deserialize (TOML or JSON), and finalize.
-    pub fn load(self, env: &Environment<'_>) -> Result<Config> {
-        let path = match &self {
-            ConfigSource::Toml(p) | ConfigSource::Json(p) => p,
-        };
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config: {}", path.display()))?;
-        let config: Config = match self {
-            ConfigSource::Toml(_) => toml::from_str(&raw).context("Failed to parse config TOML")?,
-            ConfigSource::Json(_) => {
-                serde_json::from_str(&raw).context("Failed to parse config JSON")?
-            }
-        };
-        Config::finalize(config, env)
     }
 }
 
@@ -328,22 +276,62 @@ pub fn topic_matches(pattern: &str, topic: &str) -> bool {
     }
 }
 
-/// Resolve the config source: CLI JSON flag > CLI TOML flag > env var > default.
-pub fn resolve_config_source(cli: &Cli, env_config_path: Option<String>) -> ConfigSource {
-    if let Some(path) = &cli.config_json_file {
-        return ConfigSource::Json(path.clone());
+/// Load and merge multiple config files in order. Later files override earlier ones.
+/// Format is determined by file extension (.toml or .json).
+pub fn load_config_files(paths: &[PathBuf], env: &Environment<'_>) -> Result<Config> {
+    if paths.is_empty() {
+        bail!("no config files specified");
     }
-    let path = cli
-        .config_file
-        .clone()
-        .or(env_config_path.map(PathBuf::from))
-        .unwrap_or_else(|| {
-            dirs::config_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("mqtt2dbus")
-                .join("config.toml")
-        });
-    ConfigSource::Toml(path)
+
+    let mut merged = Config::default();
+
+    for path in paths {
+        let extension = path.extension().and_then(|e| e.to_str()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "config file '{}' has no file extension; expected .toml or .json",
+                path.display()
+            )
+        })?;
+
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file: {}", path.display()))?;
+
+        let config: Config = match extension {
+            "toml" => toml::from_str(&raw)
+                .with_context(|| format!("failed to parse TOML config '{}': ", path.display()))?,
+            "json" => serde_json::from_str(&raw)
+                .with_context(|| format!("failed to parse JSON config '{}': ", path.display()))?,
+            other => bail!(
+                "unsupported config file extension '.{}' for '{}'; expected .toml or .json",
+                other,
+                path.display()
+            ),
+        };
+
+        let finalized = Config::finalize(config, env)
+            .with_context(|| format!("failed to finalize config '{}'", path.display()))?;
+
+        merged.merge_from(finalized);
+    }
+
+    Ok(merged)
+}
+
+/// Resolve the list of config file paths.
+/// Priority: --config-file flags > MQTT2DBUS_CONFIG env var > default path.
+pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Vec<PathBuf> {
+    if !cli.config_files.is_empty() {
+        return cli.config_files.clone();
+    }
+    if let Some(path) = env_config_path {
+        return vec![PathBuf::from(path)];
+    }
+    vec![
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("mqtt2dbus")
+            .join("config.toml"),
+    ]
 }
 
 #[cfg(test)]
@@ -391,57 +379,41 @@ mod tests {
         assert!(!topic_matches("frigate/events/#", "frigate"));
     }
 
-    // Config source resolution
+    // Path resolution
 
     #[test]
-    fn test_resolve_config_source_json_flag_wins() {
+    fn test_resolve_paths_cli_wins_over_env() {
         let cli = Cli {
-            config_json_file: Some(PathBuf::from("/json/config.json")),
+            config_files: vec![PathBuf::from("/cli/a.toml"), PathBuf::from("/cli/b.json")],
             ..Default::default()
         };
-        assert!(matches!(
-            resolve_config_source(&cli, None),
-            ConfigSource::Json(ref p) if p == &PathBuf::from("/json/config.json")
-        ));
+        let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()));
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/cli/a.toml"), PathBuf::from("/cli/b.json")]
+        );
     }
 
     #[test]
-    fn test_resolve_config_source_cli_toml_flag_wins() {
-        let cli = Cli {
-            config_file: Some(PathBuf::from("/cli/wins.toml")),
-            ..Default::default()
-        };
-        assert!(matches!(
-            resolve_config_source(&cli, Some("/should/not/be/used.toml".into())),
-            ConfigSource::Toml(ref p) if p == &PathBuf::from("/cli/wins.toml")
-        ));
-    }
-
-    #[test]
-    fn test_resolve_config_source_env_var() {
+    fn test_resolve_paths_env_when_no_cli() {
         let cli = Cli::default();
-        assert!(matches!(
-            resolve_config_source(&cli, Some("/from/env.toml".into())),
-            ConfigSource::Toml(ref p) if p == &PathBuf::from("/from/env.toml")
-        ));
+        let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()));
+        assert_eq!(paths, vec![PathBuf::from("/env/config.toml")]);
     }
 
     #[test]
-    fn test_resolve_config_source_default() {
-        // Skip if the platform has no standard config dir.
+    fn test_resolve_paths_default_when_nothing() {
         if dirs::config_dir().is_none() {
             return;
         }
-
         let cli = Cli::default();
-        match resolve_config_source(&cli, None) {
-            ConfigSource::Toml(path) => assert!(
-                path.ends_with("mqtt2dbus/config.toml"),
-                "expected default path to end with mqtt2dbus/config.toml, got: {}",
-                path.display()
-            ),
-            other => panic!("expected ConfigSource::Toml, got: {other:?}"),
-        }
+        let paths = resolve_config_paths(&cli, None);
+        assert_eq!(paths.len(), 1);
+        assert!(
+            paths[0].ends_with("mqtt2dbus/config.toml"),
+            "expected default path to end with mqtt2dbus/config.toml, got: {}",
+            paths[0].display()
+        );
     }
 
     // Topic deserialization
@@ -540,24 +512,37 @@ mod tests {
         msg
     }
 
-    /// Create a uniquely-named temp file with the given contents.
-    /// The `NamedTempFile` is RAII: it's deleted when dropped, so no
-    /// manual cleanup and no collisions between parallel/crashed runs.
+    /// Create a uniquely-named temp file with the given contents and a .toml suffix.
     fn write_temp_config(contents: &str) -> tempfile::NamedTempFile {
-        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp config");
+        let mut builder = tempfile::Builder::new();
+        builder.suffix(".toml");
+        let mut file = builder.tempfile().expect("failed to create temp config");
         use std::io::Write;
         file.write_all(contents.as_bytes())
             .expect("failed to write temp config");
         file
     }
 
+    /// Create a uniquely-named temp file with the given contents and a .json suffix.
+    fn write_temp_json_config(contents: &str) -> tempfile::NamedTempFile {
+        let mut builder = tempfile::Builder::new();
+        builder.suffix(".json");
+        let mut file = builder
+            .tempfile()
+            .expect("failed to create temp json config");
+        use std::io::Write;
+        file.write_all(contents.as_bytes())
+            .expect("failed to write temp json config");
+        file
+    }
+
     #[test]
     fn test_load_valid_config() -> Result<()> {
         let path = write_temp_config(VALID_CONFIG);
-        let config = Config::load(path.path(), &Environment::new())?;
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.broker, "localhost");
-        assert_eq!(config.mqtt.port, 1883); // defaults when unset
+        assert_eq!(config.mqtt.broker.as_deref(), Some("localhost"));
+        assert_eq!(config.mqtt.port, None);
         assert_eq!(
             config.settings.get("camera"),
             Some(&serde_json::json!("front_door"))
@@ -569,17 +554,15 @@ mod tests {
 
     #[test]
     fn test_load_missing_file() -> Result<()> {
-        // Create a temp file then delete it, leaving a unique
-        // non-existent path (a fixed name could exist from other runs).
-        let temp = tempfile::NamedTempFile::new().expect("failed to create temp config");
+        let temp = write_temp_config("");
         let path = temp.path().to_path_buf();
         std::fs::remove_file(&path).expect("failed to remove temp file");
 
-        let err =
-            Config::load(&path, &Environment::new()).expect_err("missing file should fail to load");
+        let err = load_config_files(&[path], &Environment::new())
+            .expect_err("missing file should fail to load");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("Failed to read config"),
+            chain.contains("failed to read config file"),
             "expected a file-read error, got: {chain}"
         );
         Ok(())
@@ -588,11 +571,11 @@ mod tests {
     #[test]
     fn test_load_invalid_toml() -> Result<()> {
         let path = write_temp_config("this is {{{ not valid toml");
-        let err = Config::load(path.path(), &Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("invalid TOML should fail to load");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("Failed to parse config TOML"),
+            chain.contains("failed to parse TOML config"),
             "expected a TOML parse error, got: {chain}"
         );
         Ok(())
@@ -601,21 +584,21 @@ mod tests {
     #[test]
     fn test_load_minimal_config_defaults() -> Result<()> {
         let path = write_temp_config("[settings]\n");
-        let config = Config::load(path.path(), &Environment::new())?;
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         assert!(config.topics.is_empty());
-        assert_eq!(config.mqtt.broker, "");
-        assert_eq!(config.mqtt.port, 1883);
+        assert_eq!(config.mqtt.broker, None);
+        assert_eq!(config.mqtt.port, None);
         Ok(())
     }
 
     #[test]
     fn test_load_mqtt_without_broker_defaults_to_empty() -> Result<()> {
         let path = write_temp_config("[mqtt]\nport = 1883\n");
-        let config = Config::load(path.path(), &Environment::new())?;
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.broker, "");
-        assert_eq!(config.mqtt.port, 1883);
+        assert_eq!(config.mqtt.broker, None);
+        assert_eq!(config.mqtt.port, Some(1883));
         Ok(())
     }
 
@@ -624,11 +607,11 @@ mod tests {
         let path = write_temp_config(
             "[mqtt]\nbroker = \"localhost\"\n\n[[topics]]\nmatch = \"frigate/events\"\nbody = \"hello\"\n",
         );
-        let err = Config::load(path.path(), &Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("topic missing `title` should fail to load");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("Failed to parse config TOML"),
+            chain.contains("failed to parse TOML config"),
             "expected a TOML parse error, got: {chain}"
         );
         assert!(
@@ -709,7 +692,7 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let config = Config::load(path.path(), &Environment::new())?;
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         assert_eq!(config.topics.len(), 1);
         let actions = &config.topics[0].actions;
@@ -756,11 +739,11 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let err = Config::load(path.path(), &Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("an action with both `url` and `command` should be rejected");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("Failed to parse config TOML"),
+            chain.contains("failed to parse TOML config"),
             "expected a TOML parse error, got: {chain}"
         );
         Ok(())
@@ -800,7 +783,7 @@ mod tests {
             "#,
         );
         let env = test_env(&[("API_KEY", "resolved_value")]);
-        let config = Config::load(path.path(), &env)?;
+        let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
         assert_eq!(
             config.settings.get("api_key"),
@@ -829,9 +812,9 @@ mod tests {
             "#,
         );
         let env = test_env(&[("MQTT_HOST", "broker.example.com")]);
-        let config = Config::load(path.path(), &env)?;
+        let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-        assert_eq!(config.mqtt.broker, "broker.example.com");
+        assert_eq!(config.mqtt.broker.as_deref(), Some("broker.example.com"));
         Ok(())
     }
 
@@ -852,7 +835,7 @@ mod tests {
             "#,
         );
         let env = test_env(&[("MQTT_PASS", "s3cret")]);
-        let config = Config::load(path.path(), &env)?;
+        let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
         assert_eq!(config.mqtt.password.as_deref(), Some("s3cret"));
         Ok(())
@@ -938,7 +921,7 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let err = Config::load(path.path(), &Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("pattern with '+' should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
@@ -963,7 +946,7 @@ mod tests {
                 broker = "localhost"
             "##,
         );
-        let err = Config::load(path.path(), &Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("bare '#' pattern should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
@@ -988,7 +971,7 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let err = Config::load(path.path(), &Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("mid-pattern '#' should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
@@ -1061,11 +1044,11 @@ mod tests {
                 brocker = "localhost"
             "#,
         );
-        let err = Config::load(path.path(), &Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("unknown top-level field should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("Failed to parse config TOML"),
+            chain.contains("failed to parse TOML config"),
             "expected a TOML parse error, got: {chain}"
         );
         assert!(
@@ -1091,11 +1074,11 @@ mod tests {
                 keep_alive = 60
             "#,
         );
-        let err = Config::load(path.path(), &Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("unknown mqtt field should be rejected at load time");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("Failed to parse config TOML"),
+            chain.contains("failed to parse TOML config"),
             "expected a TOML parse error, got: {chain}"
         );
         assert!(
@@ -1120,80 +1103,12 @@ mod tests {
                 broker = "localhost"
             "#,
         );
-        let config = Config::load(path.path(), &Environment::new())?;
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
         assert_eq!(config.topics[0].pattern, "frigate/events/#");
         Ok(())
     }
 
-    // Settings JSON file merge
-
-    #[test]
-    fn test_apply_settings_override_merges_and_overrides() -> Result<()> {
-        let mut settings: HashMap<String, serde_json::Value> = HashMap::from([
-            ("existing".to_string(), serde_json::json!("old_value")),
-            ("config_only".to_string(), serde_json::json!("keep_me")),
-        ]);
-
-        let json_file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            json_file.path(),
-            r#"{"existing": "cli_wins", "new_key": 42}"#,
-        )?;
-
-        let cli = Cli {
-            settings_json_file: Some(json_file.path().to_path_buf()),
-            ..Default::default()
-        };
-        cli.apply_settings_override(&mut settings)?;
-
-        assert_eq!(
-            settings.get("existing"),
-            Some(&serde_json::json!("cli_wins"))
-        );
-        assert_eq!(
-            settings.get("config_only"),
-            Some(&serde_json::json!("keep_me"))
-        );
-        assert_eq!(settings.get("new_key"), Some(&serde_json::json!(42)));
-        Ok(())
-    }
-
-    #[test]
-    fn test_apply_settings_override_accepts_non_string_values() -> Result<()> {
-        let json_file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            json_file.path(),
-            r#"{"port": 8080, "enabled": true, "urls": ["http://a.com", "http://b.com"]}"#,
-        )
-        .unwrap();
-
-        let cli = Cli {
-            settings_json_file: Some(json_file.path().to_path_buf()),
-            ..Default::default()
-        };
-        let mut settings: HashMap<String, serde_json::Value> = HashMap::new();
-        cli.apply_settings_override(&mut settings)?;
-
-        assert_eq!(settings.get("port"), Some(&serde_json::json!(8080)));
-        assert_eq!(settings.get("enabled"), Some(&serde_json::json!(true)));
-        assert_eq!(
-            settings.get("urls"),
-            Some(&serde_json::json!(["http://a.com", "http://b.com"]))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_apply_settings_override_noop_when_none() -> Result<()> {
-        let cli = Cli::default();
-        let mut settings: HashMap<String, serde_json::Value> =
-            HashMap::from([("a".into(), serde_json::json!("b"))]);
-        cli.apply_settings_override(&mut settings)?;
-        assert_eq!(settings.len(), 1);
-        Ok(())
-    }
-
-    // JSON config loading via ConfigSource
+    // JSON config loading
 
     const VALID_JSON_CONFIG: &str = r#"{
         "settings": {"camera": "front_door"},
@@ -1207,11 +1122,11 @@ mod tests {
 
     #[test]
     fn test_load_json_valid_config() -> Result<()> {
-        let path = write_temp_config(VALID_JSON_CONFIG);
-        let config = ConfigSource::Json(path.path().to_path_buf()).load(&Environment::new())?;
+        let path = write_temp_json_config(VALID_JSON_CONFIG);
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.broker, "localhost");
-        assert_eq!(config.mqtt.port, 1883);
+        assert_eq!(config.mqtt.broker.as_deref(), Some("localhost"));
+        assert_eq!(config.mqtt.port, None);
         assert_eq!(
             config.settings.get("camera"),
             Some(&serde_json::json!("front_door"))
@@ -1223,10 +1138,10 @@ mod tests {
 
     #[test]
     fn test_load_json_topics_only() -> Result<()> {
-        let path = write_temp_config(TOPICS_ONLY_JSON);
-        let config = ConfigSource::Json(path.path().to_path_buf()).load(&Environment::new())?;
+        let path = write_temp_json_config(TOPICS_ONLY_JSON);
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.broker, "");
+        assert_eq!(config.mqtt.broker, None);
         assert_eq!(config.topics.len(), 1);
         assert_eq!(config.topics[0].pattern, "frigate/events");
         assert!(config.settings.is_empty());
@@ -1235,15 +1150,14 @@ mod tests {
 
     #[test]
     fn test_load_json_rejects_unknown_fields() -> Result<()> {
-        let path = write_temp_config(
+        let path = write_temp_json_config(
             r#"{"topics": [], "mqtt": {"broker": "localhost"}, "unknown_field": 1}"#,
         );
-        let err = ConfigSource::Json(path.path().to_path_buf())
-            .load(&Environment::new())
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
             .expect_err("unknown field should be rejected");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("Failed to parse config JSON"),
+            chain.contains("failed to parse JSON config"),
             "expected a JSON parse error, got: {chain}"
         );
         assert!(
@@ -1255,10 +1169,10 @@ mod tests {
 
     #[test]
     fn test_load_json_action_url() -> Result<()> {
-        let path = write_temp_config(
+        let path = write_temp_json_config(
             r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Open", "url": "https://example.com"}]}], "mqtt": {"broker": "localhost"}}"#,
         );
-        let config = ConfigSource::Json(path.path().to_path_buf()).load(&Environment::new())?;
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         assert_eq!(config.topics[0].actions.len(), 1);
         assert_eq!(config.topics[0].actions[0].label, "Open");
@@ -1271,10 +1185,10 @@ mod tests {
 
     #[test]
     fn test_load_json_action_command() -> Result<()> {
-        let path = write_temp_config(
+        let path = write_temp_json_config(
             r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Run", "command": "/bin/echo", "args": ["hi"]}]}], "mqtt": {"broker": "localhost"}}"#,
         );
-        let config = ConfigSource::Json(path.path().to_path_buf()).load(&Environment::new())?;
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         assert_eq!(config.topics[0].actions.len(), 1);
         assert_eq!(config.topics[0].actions[0].label, "Run");
@@ -1286,5 +1200,179 @@ mod tests {
             other => panic!("expected Action::Command, got: {other:?}"),
         }
         Ok(())
+    }
+
+    // Merge semantics
+
+    #[test]
+    fn test_merge_settings_union_later_wins() -> Result<()> {
+        let file1 = write_temp_config("[settings]\nkey_a = \"first\"\nshared = \"from_first\"\n");
+        let file2 = write_temp_config("[settings]\nkey_b = \"second\"\nshared = \"from_second\"\n");
+
+        let config = load_config_files(
+            &[file1.path().to_path_buf(), file2.path().to_path_buf()],
+            &Environment::new(),
+        )?;
+
+        assert_eq!(
+            config.settings.get("key_a"),
+            Some(&serde_json::json!("first"))
+        );
+        assert_eq!(
+            config.settings.get("key_b"),
+            Some(&serde_json::json!("second"))
+        );
+        assert_eq!(
+            config.settings.get("shared"),
+            Some(&serde_json::json!("from_second"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_topics_append() -> Result<()> {
+        let file1 = write_temp_config("[[topics]]\nmatch = \"a\"\ntitle = \"t1\"\nbody = \"b1\"\n");
+        let file2 = write_temp_config("[[topics]]\nmatch = \"b\"\ntitle = \"t2\"\nbody = \"b2\"\n");
+
+        let config = load_config_files(
+            &[file1.path().to_path_buf(), file2.path().to_path_buf()],
+            &Environment::new(),
+        )?;
+
+        assert_eq!(config.topics.len(), 2);
+        assert_eq!(config.topics[0].pattern, "a");
+        assert_eq!(config.topics[1].pattern, "b");
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_mqtt_per_field_override() -> Result<()> {
+        let file1 = write_temp_config("[mqtt]\nbroker = \"first\"\nport = 1234\n");
+        let file2 = write_temp_config("[mqtt]\nbroker = \"second\"\n");
+
+        let config = load_config_files(
+            &[file1.path().to_path_buf(), file2.path().to_path_buf()],
+            &Environment::new(),
+        )?;
+
+        assert_eq!(config.mqtt.broker.as_deref(), Some("second"));
+        assert_eq!(config.mqtt.port, Some(1234)); // retained from first file
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_config_files_mixed_formats() -> Result<()> {
+        let toml_file = write_temp_config("[settings]\nfrom_toml = \"yes\"\n[mqtt]\nport = 9999\n");
+        let json_file = write_temp_json_config(
+            r#"{"settings": {"from_json": "yes"}, "mqtt": {"broker": "json-broker"}}"#,
+        );
+
+        let config = load_config_files(
+            &[
+                toml_file.path().to_path_buf(),
+                json_file.path().to_path_buf(),
+            ],
+            &Environment::new(),
+        )?;
+
+        assert_eq!(
+            config.settings.get("from_toml"),
+            Some(&serde_json::json!("yes"))
+        );
+        assert_eq!(
+            config.settings.get("from_json"),
+            Some(&serde_json::json!("yes"))
+        );
+        assert_eq!(config.mqtt.broker.as_deref(), Some("json-broker"));
+        assert_eq!(config.mqtt.port, Some(9999));
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_config_files_no_extension() -> Result<()> {
+        let builder = tempfile::Builder::new();
+        // No suffix — the file has no extension
+        let file = builder.tempfile().expect("failed to create temp file");
+        std::fs::write(file.path(), "[mqtt]\nbroker = \"localhost\"\n")?;
+
+        let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
+            .expect_err("no extension should fail");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("has no file extension"),
+            "expected a no-extension error, got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_config_files_unsupported_extension() -> Result<()> {
+        let mut builder = tempfile::Builder::new();
+        builder.suffix(".yaml");
+        let file = builder.tempfile().expect("failed to create temp file");
+        std::fs::write(file.path(), "broker: localhost\n")?;
+
+        let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
+            .expect_err("unsupported extension should fail");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("unsupported config file extension"),
+            "expected an unsupported-extension error, got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_config_files_empty_list() -> Result<()> {
+        let err = load_config_files(&[], &Environment::new()).expect_err("empty list should fail");
+        assert!(err.to_string().contains("no config files specified"));
+        Ok(())
+    }
+
+    // MqttSettings resolve and merge
+
+    #[test]
+    fn test_mqtt_resolve_defaults() {
+        let mqtt = MqttSettings::default();
+        let resolved = mqtt.resolve();
+        assert_eq!(resolved.broker, "");
+        assert_eq!(resolved.port, 1883);
+        assert!(resolved.username.is_none());
+        assert!(resolved.password.is_none());
+    }
+
+    #[test]
+    fn test_mqtt_resolve_preserves_values() {
+        let mqtt = MqttSettings {
+            broker: Some("myhost".into()),
+            port: Some(9999),
+            username: Some("user".into()),
+            password: Some("pass".into()),
+        };
+        let resolved = mqtt.resolve();
+        assert_eq!(resolved.broker, "myhost");
+        assert_eq!(resolved.port, 9999);
+        assert_eq!(resolved.username.as_deref(), Some("user"));
+        assert_eq!(resolved.password.as_deref(), Some("pass"));
+    }
+
+    #[test]
+    fn test_mqtt_merge_from_overrides_present_fields() {
+        let mut base = MqttSettings {
+            broker: Some("base".into()),
+            port: Some(1111),
+            username: None,
+            password: None,
+        };
+        let other = MqttSettings {
+            broker: Some("other".into()),
+            port: None,
+            username: Some("u".into()),
+            password: None,
+        };
+        base.merge_from(other);
+        assert_eq!(base.broker.as_deref(), Some("other"));
+        assert_eq!(base.port, Some(1111)); // retained
+        assert_eq!(base.username.as_deref(), Some("u"));
     }
 }
