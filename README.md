@@ -163,16 +163,31 @@ args    = ["{{ stream_url }}", "--no-video"]
 
 #### `[mqtt]`
 
-| Field      | Required | Default | Description                     |
-| ---------- | -------- | ------- | ------------------------------- |
-| `host`     | yes      | —       | Host (must be non-empty)        |
-| `port`     | no       | `1883`  | Broker port                     |
-| `username` | no       | —       | Optional auth username          |
-| `password` | no       | —       | Optional auth password          |
+| Field      | Required | Default                                              | Description                     |
+| ---------- | -------- | ---------------------------------------------------- | ------------------------------- |
+| `host`     | yes      | —                                                    | Host (must be non-empty)        |
+| `port`     | no       | `1883` (or `8883` when TLS is active and no explicit port set) | Broker port                     |
+| `username` | no       | —                                                    | Optional auth username          |
+| `password` | no       | —                                                    | Optional auth password          |
+| `tls`      | no       | —                                                    | TLS settings (see `[mqtt.tls]`) |
 
 `host`, `username`, and `password` are rendered as minijinja templates at
 config load time, so you can use `{{ env('MQTT_PASSWORD') }}` to pull secrets
 from the environment.
+
+#### `[mqtt.tls]`
+
+| Field             | Required | Description                                                                 |
+| ----------------- | -------- | --------------------------------------------------------------------------- |
+| `ca_cert`         | yes      | Path to CA certificate (PEM). Required when TLS is enabled.                  |
+| `cert`            | no       | Client certificate chain (PEM). **rustls build only.** Must pair with `key`. |
+| `key`             | no       | Client private key (PEM). **rustls build only.** Must pair with `cert`.      |
+| `pkcs12`          | no       | PKCS12 identity file (DER). **native-tls build only.**                        |
+| `pkcs12_password` | no       | Password for the PKCS12 file. **native-tls build only.** Rendered as a minijinja template at load time, so it can use `env()` or `read()`. |
+
+Setting any field under `[mqtt.tls]` activates TLS mode. For client-side
+authentication (mTLS), provide either `cert`+`key` (rustls) or `pkcs12`+
+`pkcs12_password` (native-tls).
 
 ### Template context
 
@@ -240,6 +255,11 @@ nix build .#rustls              # Nix systems
 nix build .#genericLinuxRustls  # non-Nix Linux
 ```
 
+For mTLS, the rustls variant is recommended because most Linux PKI tooling
+(mosquitto, Let's Encrypt) produces separate PEM cert+key files natively.
+The native-tls variant requires converting to a PKCS12 bundle
+(`openssl pkcs12 -export ...`).
+
 ### Cargo
 
 Prerequisites: Rust (see `rust-toolchain.toml`), OpenSSL.
@@ -273,6 +293,11 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 | `--mqtt-username <u>`         | MQTT username (overrides config file)                                             |
 | `--mqtt-password <p>`         | MQTT password (overrides config file)                                             |
 | `--mqtt-password-file <path>` | Path to file containing MQTT password (mutually exclusive with `--mqtt-password`) |
+| `--tls-ca-cert <path>`        | CA certificate PEM path; enables TLS when set (overrides config file)             |
+| `--tls-cert <path>`           | Client certificate PEM path (**rustls build only**)                                |
+| `--tls-key <path>`            | Client private key PEM path (**rustls build only**)                                |
+| `--tls-pkcs12 <path>`         | PKCS12 identity file path (**native-tls build only**)                              |
+| `--tls-pkcs12-password <pw>`  | Password for PKCS12 file (**native-tls build only**)                               |
 
 The MQTT flags are useful when the broker details differ from what's in the
 config file (e.g. overriding a remote broker for local testing).
@@ -292,6 +317,13 @@ Enable the systemd user service via the bundled Home Manager module:
     mqtt = {
       host = "localhost";           # optional; overrides [mqtt].host in config
       port = 1883;                  # optional; overrides [mqtt].port in config
+      tls = {                       # optional; enables TLS when set
+        caCert = "/etc/ssl/certs/ca.pem";
+        cert   = "/etc/ssl/certs/client.pem";    # rustls build only
+        key    = "/etc/ssl/private/client.key";  # rustls build only
+        # pkcs12          = "/etc/ssl/certs/identity.p12";  # native-tls build only
+        # pkcs12Password  = "secret";
+      };
     };
   };
 }
