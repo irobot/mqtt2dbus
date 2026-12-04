@@ -91,7 +91,10 @@
     };
     homeManagerModules.mqtt2dbus = {lib, ...}: {
       imports = [./modules/home.nix];
-      config.services.mqtt2dbus.package = lib.mkDefault defaultPackage;
+      config.services.mqtt2dbus.backendPackages = lib.mkDefault {
+        native-tls = defaultPackage;
+        rustls = rustlsPackage;
+      };
     };
     devShells.${system}.default = pkgs.mkShell {
       packages = with pkgs; [

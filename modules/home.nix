@@ -6,6 +6,10 @@
 }: let
   cfg = config.services.mqtt2dbus;
 
+  effectivePackage =
+    if cfg.package != null then cfg.package
+    else lib.getAttr cfg.tlsBackend cfg.backendPackages;
+
   mqttAssertions = m: [
     {
       msg = "mqtt2dbus: mqtt.password and mqtt.passwordFile are mutually exclusive";
@@ -129,9 +133,29 @@ in {
   options.services.mqtt2dbus = {
     enable = lib.mkEnableOption "mqtt2dbus";
 
+    tlsBackend = lib.mkOption {
+      type = lib.types.enum ["native-tls" "rustls"];
+      default = "rustls";
+      description = ''
+        TLS backend for the MQTT connection.
+
+        - "native-tls": links against OpenSSL (system dependency)
+        - "rustls": pure-Rust TLS, no system dependencies
+
+        Used to select the package from `backendPackages` when `package` is null.
+      '';
+    };
+
     package = lib.mkOption {
-      type = lib.types.package;
-      description = "The mqtt2dbus package.";
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = "The mqtt2dbus package. If null, selected from backendPackages based on tlsBackend.";
+    };
+
+    backendPackages = lib.mkOption {
+      type = lib.types.attrsOf lib.types.package;
+      default = {};
+      description = "Mapping from TLS backend name to package. Populated by the flake's homeManagerModules entry.";
     };
 
     configFile = lib.mkOption {
@@ -172,14 +196,22 @@ in {
 
   config =
     {
-      assertions = mqttAssertions cfg.mqtt ++ topicAssertions cfg.topics;
+      assertions =
+        mqttAssertions cfg.mqtt
+        ++ topicAssertions cfg.topics
+        ++ [
+          {
+            msg = "mqtt2dbus: no package available for tlsBackend '${cfg.tlsBackend}'; set 'package' explicitly or ensure backendPackages contains a '${cfg.tlsBackend}' entry";
+            assertion = !cfg.enable || cfg.package != null || lib.isAttrBy cfg.tlsBackend cfg.backendPackages;
+          }
+        ];
     }
     // lib.mkIf cfg.enable {
       systemd.user.services.mqtt2dbus = {
         Unit.Description = "Relay notification messages from MQTT to D-Bus";
         Service.Type = "simple";
         Service.ExecStart =
-          lib.getExe cfg.package
+          lib.getExe effectivePackage
           + lib.optionalString (cfg.configFile != null) " --config-file ${cfg.configFile}"
           + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
         Install.WantedBy = ["default.target"];

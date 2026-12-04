@@ -329,6 +329,28 @@ Enable the systemd user service via the bundled Home Manager module:
 }
 ```
 
+### TLS backend
+
+The module selects the mqtt2dbus binary based on `services.mqtt2dbus.tlsBackend`:
+
+| Value        | Backend  | System dependency |
+| ------------ | -------- | ----------------- |
+| `"rustls"` (default)   | pure Rust | None              |
+| `"native-tls"`         | OpenSSL | Yes (libssl)      |
+
+```nix
+# Use the OpenSSL-based TLS variant (requires libssl system dependency)
+services.mqtt2dbus.tlsBackend = "native-tls";
+```
+
+Choose **rustls** (the default) when you want to avoid the OpenSSL runtime
+dependency, or when your mTLS certificates are already in PEM form (most Linux
+PKI tooling produces cert+key pairs natively). Choose **native-tls** if your
+broker requires a PKCS12 identity file.
+
+To override with a fully custom package, set `services.mqtt2dbus.package`
+directly — it takes precedence over `tlsBackend`.
+
 ### Defining topics in Nix
 
 Instead of (or in addition to) a TOML config file, topic rules can be defined
