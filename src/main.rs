@@ -1,6 +1,8 @@
 mod config;
 mod dbus;
+mod emit;
 mod image;
+mod path;
 mod render;
 
 use clap::Parser;
@@ -28,6 +30,7 @@ use crate::{
         NotificationSpec, NotificationsProxy, action_invoked_listener, dispatch_notification,
         notification_closed_listener,
     },
+    emit::{EmitDecision, EventStore},
     image::fetch_image_as_dbus_hint,
     render::ExecutableAction,
 };
@@ -51,6 +54,7 @@ struct NotificationContext<'a> {
     topics: &'a [Topic],
     env: &'a Environment<'a>,
     action_data_map: &'a Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
+    dedup: &'a mut EventStore,
 }
 
 /// Output of the pure decision phase: everything needed to dispatch a
@@ -65,17 +69,19 @@ struct PreparedNotification {
     pub actions_map: HashMap<String, ExecutableAction>,
 }
 
-/// Match topic → validate JSON → render templates → build
+/// Match topic → validate JSON → dedup → render templates → build
 /// action structures.
 ///
 /// Returns:
-/// - `Ok(None)` when the message should be silently skipped.
+/// - `Ok(None)` when the message should be silently skipped (no matching
+///   rule, non-object JSON, or suppressed by the event store).
 /// - `Err` for hard failures (malformed JSON, template rendering errors).
 fn render_notification(
     topics: &[Topic],
     env: &Environment<'_>,
     topic: &str,
     payload: &[u8],
+    dedup: &mut EventStore,
 ) -> Result<Option<PreparedNotification>> {
     // 1. Find matching topic rule
     let Some(topic_rule) = topics.iter().find(|t| topic_matches(&t.pattern, topic)) else {
@@ -111,14 +117,34 @@ fn render_notification(
         return Ok(None);
     }
 
-    // 3. Build minijinja context (single parse, no double-decode)
+    // 3. Dedup check: runs on the single event-loop task before any spawn,
+    // so check-then-act on the store is race-free. A suppressed message skips
+    // rendering, image fetch, and D-Bus dispatch entirely.
+    if let Some(dedup_key) = &topic_rule.dedup_key {
+        let decision = dedup.decide(
+            &topic_rule.pattern,
+            dedup_key,
+            &topic_rule.renotify_on,
+            topic_rule.retain_strategy(),
+            &json_value,
+        );
+        if let EmitDecision::Suppress { reason } = &decision {
+            debug!(
+                "suppressed duplicate notification on topic '{topic}' \
+                 (dedup key path {dedup_key:?}): {reason:?}"
+            );
+            return Ok(None);
+        }
+    }
+
+    // 4. Build minijinja context (single parse, no double-decode)
     let template_ctx = minijinja::Value::from(minijinja::value::Serde(json_value));
 
-    // 4. Render templates and validate actions
+    // 5. Render templates and validate actions
     let rendered = topic_rule.render(env, &template_ctx)?;
     tracing::debug!("rendered topic: {:#?}", rendered);
 
-    // 5. Build D-Bus flat action array + action data map simultaneously
+    // 6. Build D-Bus flat action array + action data map simultaneously
     let mut dbus_actions: Vec<String> = Vec::with_capacity(rendered.actions.len() * 2);
     let mut actions_map: HashMap<String, ExecutableAction> =
         HashMap::with_capacity(rendered.actions.len());
@@ -129,7 +155,7 @@ fn render_notification(
         actions_map.insert(key, ra.executable.clone());
     }
 
-    // 6. Build the spec (image_data filled later by I/O task)
+    // 7. Build the spec (image_data filled later by I/O task)
     let spec = NotificationSpec {
         app_name: rendered.app_name,
         title: rendered.title,
@@ -148,7 +174,9 @@ fn render_notification(
 
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
-    let Some(prepared) = render_notification(ctx.topics, ctx.env, ctx.topic, ctx.payload)? else {
+    let Some(prepared) =
+        render_notification(ctx.topics, ctx.env, ctx.topic, ctx.payload, ctx.dedup)?
+    else {
         return Ok(());
     };
 
@@ -448,6 +476,11 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         let action_data_map = action_data_map_clone;
 
+        // Dedup state is confined to this task: payloads are processed
+        // sequentially here, so no Arc/Mutex is needed. State is lost on
+        // restart; persistence is future work.
+        let mut dedup_store = EventStore::default();
+
         let mut needs_resubscribe = false;
         loop {
             match event_loop.poll().await {
@@ -488,6 +521,7 @@ async fn main() -> Result<()> {
                         topics: &topics,
                         env: &env,
                         action_data_map: &action_data_map,
+                        dedup: &mut dedup_store,
                     };
 
                     if let Err(e) = handle_mqtt_payload(ctx).await {
@@ -555,7 +589,13 @@ mod tests {
     #[test]
     fn no_matching_topic_returns_none() {
         let topics: Vec<Topic> = vec![];
-        let result = render_notification(&topics, &test_env(), "some/topic", br#"{"a":1}"#);
+        let result = render_notification(
+            &topics,
+            &test_env(),
+            "some/topic",
+            br#"{"a":1}"#,
+            &mut EventStore::default(),
+        );
         assert!(result.unwrap().is_none());
     }
 
@@ -569,8 +609,17 @@ mod tests {
             actions: vec![],
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         }];
-        let result = render_notification(&topics, &test_env(), "cam/1", b"[1,2,3]");
+        let result = render_notification(
+            &topics,
+            &test_env(),
+            "cam/1",
+            b"[1,2,3]",
+            &mut EventStore::default(),
+        );
         assert!(result.unwrap().is_none());
     }
 
@@ -584,12 +633,16 @@ mod tests {
             actions: vec![],
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         }];
         let result = render_notification(
             &topics,
             &test_env(),
             "cam/1",
             br#"{"name":"front","count":3}"#,
+            &mut EventStore::default(),
         )
         .unwrap()
         .expect("should be Some");
@@ -613,10 +666,19 @@ mod tests {
             }],
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         }];
-        let result = render_notification(&topics, &test_env(), "t", br#"{"id":"42"}"#)
-            .unwrap()
-            .expect("should be Some");
+        let result = render_notification(
+            &topics,
+            &test_env(),
+            "t",
+            br#"{"id":"42"}"#,
+            &mut EventStore::default(),
+        )
+        .unwrap()
+        .expect("should be Some");
         assert_eq!(
             result.spec.actions,
             vec!["action_0".to_string(), "Open".to_string()]
@@ -634,8 +696,45 @@ mod tests {
             actions: vec![],
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         }];
-        let result = render_notification(&topics, &test_env(), "t", b"not json");
+        let result = render_notification(
+            &topics,
+            &test_env(),
+            "t",
+            b"not json",
+            &mut EventStore::default(),
+        );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn dedup_suppresses_repeat_payload() {
+        let topics: Vec<Topic> = vec![Topic {
+            pattern: "frigate/events".into(),
+            title: "{{ after.camera }}".into(),
+            body: "{{ after.severity }}".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+            dedup_key: Some("after.id".into()),
+            renotify_on: Vec::new(),
+            retain: None,
+        }];
+        let payload = br#"{"after":{"id":"abc","camera":"Backyard","severity":"alert"}}"#;
+        let mut store = EventStore::default();
+
+        // First sighting emits.
+        let first =
+            render_notification(&topics, &test_env(), "frigate/events", payload, &mut store);
+        assert!(first.unwrap().is_some());
+
+        // Identical repeat is suppressed before rendering.
+        let repeat =
+            render_notification(&topics, &test_env(), "frigate/events", payload, &mut store);
+        assert!(repeat.unwrap().is_none());
     }
 }

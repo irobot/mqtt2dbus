@@ -137,6 +137,37 @@ base_url = "https://{{ env('DOMAIN') }}"   # rendered at startup
 | `app_name` | no       | App name shown in notification center (Jinja2 template). Defaults to `mqtt2dbus`.            |
 | `icon`     | no       | Notification icon (Jinja2 template). Accepts a freedesktop icon theme name (e.g. `dialog-information`) or a file URI (e.g. `file:///home/user/icons/my-icon.png`). Defaults to `""` (daemon default) when omitted. |
 | `actions`  | no       | List of action buttons (see below)                                                           |
+| `dedup_key` | no     | Dotted JSON path identifying duplicate events (see Deduplication below). Requires valid path syntax. |
+| `renotify_on` | no    | List of dotted JSON paths; a suppressed message re-notifies when any of these changes value. Requires `dedup_key`. |
+| `retain`   | no       | `"first"` or `"last"` (default). Requires `dedup_key`.                                       |
+
+#### Deduplication and renotify
+
+When `dedup_key` is set, the first message for a given key value emits a
+notification; later messages with the same key value are suppressed. If
+`renotify_on` is also set, a suppressed message re-notifies when any listed
+path changes value since the last emitted notification — so `new`/`update`
+messages differing only in timestamps stay silent, while a severity change
+notifies again.
+
+```toml
+[[topics]]
+match = "frigate/reviews"
+title = "{{ after.severity | capitalize }}"
+body  = "{{ after.camera }}"
+dedup_key  = "after.id"
+renotify_on = ["after.severity"]
+retain      = "last"
+```
+
+These fields use dotted JSON path syntax against the raw payload (supporting
+`[N]` array indices, e.g. `after.data.detections[0]`), **not** minijinja
+templates; malformed paths are rejected at config load. If a configured path
+is missing from a payload at runtime, the message is emitted anyway (fail-open)
+and logged. `retain` selects which payload is kept per key: `"last"`
+(overwrite on each emit) or `"first"` (keep the first). Dedup state is
+in-memory only: it is bounded (bounded number of tracked keys) and cleared on
+daemon restart, which may re-notify recent events.
 
 #### `[[topics.actions]]`
 
@@ -381,6 +412,9 @@ services.mqtt2dbus = {
 Each topic supports the same fields as `[[topics]]` in TOML (field names use
 camelCase in Nix, e.g. `appName` instead of `app_name`). Each action has either
 a `url` or a `command` (not both), with optional `args` for commands.
+Dedup fields map to `dedupKey`, `renotifyOn` (list of paths), and `retain`
+(`"first"`/`"last"`); the module asserts that `renotifyOn`/`retain` require
+`dedupKey` at eval time.
 
 ### Settings override
 
