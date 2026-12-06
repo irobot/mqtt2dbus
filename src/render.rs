@@ -411,14 +411,15 @@ mod tests {
             "settings",
             Value::from_pairs([("frigate_base_url", "https://frigate.example.com")]),
         );
-        let ctx = render_ctx(r#"{"after": {"camera": "front_door"}}"#);
+        let ctx =
+            render_ctx(r#"{"after": {"camera": "front_door", "id": "1718987128.947436-g92ztx"}}"#);
 
         let topic = Topic {
             pattern: "frigate/reviews".to_string(),
             title: "Event".to_string(),
             body: "Body".to_string(),
             image: Some(
-                "{{ settings.frigate_base_url }}/api/events/{{ after.camera }}/thumbnail.jpg"
+                "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg"
                     .to_string(),
             ),
             actions: Vec::new(),
@@ -429,7 +430,7 @@ mod tests {
         let rendered = topic.render(&env, &ctx).unwrap();
         assert_eq!(
             rendered.image.as_deref(),
-            Some("https://frigate.example.com/api/events/front_door/thumbnail.jpg")
+            Some("https://frigate.example.com/api/events/1718987128.947436-g92ztx/thumbnail.jpg")
         );
     }
 
