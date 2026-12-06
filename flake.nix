@@ -80,6 +80,40 @@
       enablePatchelf = true;
       tlsBackend = "rustls";
     };
+
+    # Dev shell for a given TLS backend. The default shell (rustls) wraps
+    # `cargo` so compile-invoking subcommands force the rustls feature set,
+    # because Cargo has no environment variable for feature selection; other
+    # subcommands (e.g. `cargo fmt`) pass through unchanged. The native-tls
+    # backend is the crate default, so it needs no wrapper, only the OpenSSL
+    # dependencies for linking.
+    mkDevShell = {tlsBackend ? "rustls"}: let
+      isRustls = tlsBackend == "rustls";
+      cargoRustls = pkgs.writeShellScriptBin "cargo" ''
+        case "''${1-}" in
+          build|run|check|test|clippy|bench|doc)
+            exec ${toolchain}/bin/cargo "$1" --no-default-features --features rustls "''${@:2}"
+            ;;
+          *)
+            exec ${toolchain}/bin/cargo "$@"
+          esac
+      '';
+    in
+      pkgs.mkShell {
+        packages = with pkgs; [toolchain cargo-expand];
+        buildInputs = pkgs.lib.optionals (tlsBackend == "native-tls") [
+          pkgs.openssl
+          pkgs.pkg-config
+        ];
+        env.RUST_LOG = "debug";
+        shellHook =
+          pkgs.lib.optionalString isRustls ''
+            export PATH="${cargoRustls}/bin:$PATH"
+          ''
+          + ''
+            echo "> mqtt2dbus dev shell (${tlsBackend} TLS backend) <"
+          '';
+      };
   in {
     packages.${system} = {
       default = defaultPackage;
@@ -96,21 +130,9 @@
         rustls = rustlsPackage;
       };
     };
-    devShells.${system}.default = pkgs.mkShell {
-      packages = with pkgs; [
-        toolchain
-        cargo-expand
-        openssl
-      ];
-      buildInputs = with pkgs; [
-        pkg-config
-      ];
-      env.RUST_LOG = builtins.concatStringsSep "," [
-        "debug"
-      ];
-      shellHook = ''
-        echo "> mqtt2dbus dev shell <"
-      '';
+    devShells.${system} = {
+      default = mkDevShell {};
+      native-tls = mkDevShell {tlsBackend = "native-tls";};
     };
     checks.x86_64-linux.default = makeRustPackage {} // {doCheck = true;};
     checks.x86_64-linux.rustls = rustlsPackage // {doCheck = true;};
