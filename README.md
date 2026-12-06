@@ -269,7 +269,14 @@ If the file is not readable, `read()` returns an empty string.
 ```sh
 nix build                # → result/bin/mqtt2dbus
 nix run                  # run directly
-nix develop              # enter dev shell
+nix develop              # enter dev shell (rustls TLS backend)
+```
+
+The default dev shell builds with the rustls feature set. For testing against
+the native-tls backend (OpenSSL), use:
+
+```sh
+nix develop .#native-tls
 ```
 
 For non-Nix Linux distributions (where the dynamic linker path differs):
@@ -432,7 +439,8 @@ login.
 ## Development
 
 ```sh
-nix develop              # dev shell with toolchain + dependencies
+nix develop              # dev shell with toolchain + dependencies (rustls)
+nix develop .#native-tls # dev shell using the native-tls (OpenSSL) backend
 cargo test               # run unit tests
 RUST_LOG=debug mqtt2dbus  # verbose logging
 ```
