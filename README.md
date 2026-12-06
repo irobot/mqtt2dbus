@@ -67,7 +67,7 @@ frigate_base_url = "https://frigate.example.com"
 match = "frigate/events"
 title = "{{ after.severity | capitalize }} alert"
 body  = "{{ after.data.objects | join(', ') }} detected on {{ after.camera }}"
-image = "{{ settings.frigate_base_url }}/api/events/{{ after.camera }}/thumbnail.jpg"
+image = "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg"
 
 [[topics.actions]]
 label = "View event"
@@ -368,7 +368,7 @@ services.mqtt2dbus = {
       match = "frigate/events";
       title = "{{ after.severity | capitalize }} alert";
       body = "{{ after.data.objects | join(', ') }} detected on {{ after.camera }}";
-      image = "https://frigate.example.com/api/events/{{ after.camera }}/thumbnail.jpg";
+      image = "https://frigate.example.com/api/events/{{ after.id }}/thumbnail.jpg";
       actions = [
         { label = "View event"; url = "https://frigate.example.com/events/{{ after.id }}"; }
         { label = "Watch live"; command = "mpv"; args = [ "http://localhost:8080/mastcam/stream.m3u8" ]; }
