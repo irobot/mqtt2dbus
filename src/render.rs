@@ -252,6 +252,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -271,6 +274,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         assert!(topic.render(&env, &ctx).is_err());
@@ -367,6 +373,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -397,6 +406,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -425,6 +437,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -447,6 +462,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -466,6 +484,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -486,6 +507,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -511,6 +535,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -536,6 +563,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -561,6 +591,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -634,6 +667,9 @@ mod tests {
             ],
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -741,6 +777,9 @@ mod tests {
             }],
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let result = topic.render(&env, &ctx);
@@ -760,6 +799,9 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
@@ -780,6 +822,9 @@ mod tests {
             actions: Vec::new(),
             app_name: Some("Frigate {{ camera }}".to_string()),
             icon: Some("video-camera".to_string()),
+            dedup_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
