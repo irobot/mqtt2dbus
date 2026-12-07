@@ -252,7 +252,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -274,7 +274,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -373,7 +373,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -406,7 +406,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -437,7 +437,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -462,7 +462,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -484,7 +484,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -507,7 +507,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -535,7 +535,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -563,7 +563,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -591,7 +591,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -667,7 +667,7 @@ mod tests {
             ],
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -777,7 +777,7 @@ mod tests {
             }],
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -799,7 +799,7 @@ mod tests {
             actions: Vec::new(),
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
@@ -822,7 +822,7 @@ mod tests {
             actions: Vec::new(),
             app_name: Some("Frigate {{ camera }}".to_string()),
             icon: Some("video-camera".to_string()),
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };

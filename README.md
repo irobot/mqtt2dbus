@@ -128,46 +128,59 @@ base_url = "https://{{ env('DOMAIN') }}"   # rendered at startup
 
 #### `[[topics]]`
 
-| Field      | Required | Description                                                                                  |
-| ---------- | -------- | -------------------------------------------------------------------------------------------- |
-| `match`    | yes      | MQTT topic pattern (exact or trailing `/#`)                                                  |
-| `title`    | yes      | Notification title (Jinja2 template)                                                         |
-| `body`     | yes      | Notification body (Jinja2 template)                                                          |
-| `image`    | no       | Image URL to fetch as thumbnail (Jinja2 template). Omitted if it renders to an empty string. |
-| `app_name` | no       | App name shown in notification center (Jinja2 template). Defaults to `mqtt2dbus`.            |
-| `icon`     | no       | Notification icon (Jinja2 template). Accepts a freedesktop icon theme name (e.g. `dialog-information`) or a file URI (e.g. `file:///home/user/icons/my-icon.png`). Defaults to `""` (daemon default) when omitted. |
-| `actions`  | no       | List of action buttons (see below)                                                           |
-| `dedup_key` | no     | Dotted JSON path identifying duplicate events (see Deduplication below). Requires valid path syntax. |
-| `renotify_on` | no    | List of dotted JSON paths; a suppressed message re-notifies when any of these changes value. Requires `dedup_key`. |
-| `retain`   | no       | `"first"` or `"last"` (default). Requires `dedup_key`.                                       |
+| Field         | Required | Description                                                                                                                                                                                                        |
+| ------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `match`       | yes      | MQTT topic pattern (exact or trailing `/#`)                                                                                                                                                                        |
+| `title`       | yes      | Notification title (Jinja2 template)                                                                                                                                                                               |
+| `body`        | yes      | Notification body (Jinja2 template)                                                                                                                                                                                |
+| `image`       | no       | Image URL to fetch as thumbnail (Jinja2 template). Omitted if it renders to an empty string.                                                                                                                       |
+| `app_name`    | no       | App name shown in notification center (Jinja2 template). Defaults to `mqtt2dbus`.                                                                                                                                  |
+| `icon`        | no       | Notification icon (Jinja2 template). Accepts a freedesktop icon theme name (e.g. `dialog-information`) or a file URI (e.g. `file:///home/user/icons/my-icon.png`). Defaults to `""` (daemon default) when omitted. |
+| `actions`     | no       | List of action buttons (see below)                                                                                                                                                                                 |
+| `event_key`   | no       | Dotted JSON path identifying duplicate events (see Deduplication below). Requires valid path syntax.                                                                                                               |
+| `renotify_on` | no       | List of dotted JSON paths; a suppressed message re-notifies when any of these changes value. Requires `event_key`.                                                                                                 |
+| `retain`      | no       | `"first"` or `"last"` (default). Requires `event_key`.                                                                                                                                                             |
+
+Every field of a topic rule reads from the message payload —
+`title`/`body`/`image` templates, action URLs and args, and dedup keys alike —
+so every message a `match` pattern receives must share one payload schema. A
+broad pattern like `frigate/#` spanning heterogeneous sub-topics (reviews,
+events, status) delivers messages of different types: templates render empty or
+undefined output and actions can end up wrong or broken. If you need several
+payload types, declare multiple narrowly-targeted `[[topics]]` entries.
 
 #### Deduplication and renotify
 
-When `dedup_key` is set, the first message for a given key value emits a
+When `event_key` is set, the first message for a given key value emits a
 notification; later messages with the same key value are suppressed. If
-`renotify_on` is also set, a suppressed message re-notifies when any listed
-path changes value since the last emitted notification — so `new`/`update`
-messages differing only in timestamps stay silent, while a severity change
-notifies again.
+`renotify_on` is also set, a suppressed message re-notifies when any listed path
+changes value since the last emitted notification — so `new`/`update` messages
+differing only in timestamps stay silent, while a severity change notifies
+again.
 
 ```toml
 [[topics]]
 match = "frigate/reviews"
 title = "{{ after.severity | capitalize }}"
 body  = "{{ after.camera }}"
-dedup_key  = "after.id"
+event_key  = "after.id"
 renotify_on = ["after.severity"]
 retain      = "last"
 ```
 
 These fields use dotted JSON path syntax against the raw payload (supporting
 `[N]` array indices, e.g. `after.data.detections[0]`), **not** minijinja
-templates; malformed paths are rejected at config load. If a configured path
-is missing from a payload at runtime, the message is emitted anyway (fail-open)
-and logged. `retain` selects which payload is kept per key: `"last"`
-(overwrite on each emit) or `"first"` (keep the first). Dedup state is
-in-memory only: it is bounded (bounded number of tracked keys) and cleared on
-daemon restart, which may re-notify recent events.
+templates; malformed paths are rejected at config load. If a configured path is
+missing from a payload at runtime, the message is emitted anyway (fail-open) and
+logged. `retain` selects which payload is kept per key: `"last"` (overwrite on
+each emit) or `"first"` (keep the first). Dedup state is in-memory only: it is
+bounded (bounded number of tracked keys) and cleared on daemon restart, which
+may re-notify recent events.
+
+`event_key` is a path into the payload, so on a topic that matches mixed
+schemas, messages whose key does not resolve are still emitted (no dedup
+applies) and extracted keys mix meaning (see the schema note under
+`[[topics]]`).
 
 #### `[[topics.actions]]`
 
@@ -194,26 +207,26 @@ args    = ["{{ stream_url }}", "--no-video"]
 
 #### `[mqtt]`
 
-| Field      | Required | Default                                              | Description                     |
-| ---------- | -------- | ---------------------------------------------------- | ------------------------------- |
-| `host`     | yes      | —                                                    | Host (must be non-empty)        |
+| Field      | Required | Default                                                        | Description                     |
+| ---------- | -------- | -------------------------------------------------------------- | ------------------------------- |
+| `host`     | yes      | —                                                              | Host (must be non-empty)        |
 | `port`     | no       | `1883` (or `8883` when TLS is active and no explicit port set) | Broker port                     |
-| `username` | no       | —                                                    | Optional auth username          |
-| `password` | no       | —                                                    | Optional auth password          |
-| `tls`      | no       | —                                                    | TLS settings (see `[mqtt.tls]`) |
+| `username` | no       | —                                                              | Optional auth username          |
+| `password` | no       | —                                                              | Optional auth password          |
+| `tls`      | no       | —                                                              | TLS settings (see `[mqtt.tls]`) |
 
-`host`, `username`, and `password` are rendered as minijinja templates at
-config load time, so you can use `{{ env('MQTT_PASSWORD') }}` to pull secrets
-from the environment.
+`host`, `username`, and `password` are rendered as minijinja templates at config
+load time, so you can use `{{ env('MQTT_PASSWORD') }}` to pull secrets from the
+environment.
 
 #### `[mqtt.tls]`
 
-| Field             | Required | Description                                                                 |
-| ----------------- | -------- | --------------------------------------------------------------------------- |
-| `ca_cert`         | yes      | Path to CA certificate (PEM). Required when TLS is enabled.                  |
-| `cert`            | no       | Client certificate chain (PEM). **rustls build only.** Must pair with `key`. |
-| `key`             | no       | Client private key (PEM). **rustls build only.** Must pair with `cert`.      |
-| `pkcs12`          | no       | PKCS12 identity file (DER). **native-tls build only.**                        |
+| Field             | Required | Description                                                                                                                                |
+| ----------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ca_cert`         | yes      | Path to CA certificate (PEM). Required when TLS is enabled.                                                                                |
+| `cert`            | no       | Client certificate chain (PEM). **rustls build only.** Must pair with `key`.                                                               |
+| `key`             | no       | Client private key (PEM). **rustls build only.** Must pair with `cert`.                                                                    |
+| `pkcs12`          | no       | PKCS12 identity file (DER). **native-tls build only.**                                                                                     |
 | `pkcs12_password` | no       | Password for the PKCS12 file. **native-tls build only.** Rendered as a minijinja template at load time, so it can use `env()` or `read()`. |
 
 Setting any field under `[mqtt.tls]` activates TLS mode. For client-side
@@ -252,8 +265,8 @@ If the file is not readable, `read()` returns an empty string.
 > time with the MQTT payload as template context. If you interpolate a payload
 > field into the path (e.g. `{{ read('/base/' + after.camera) }}`), a
 > compromised publisher controls which file is read and its contents appear in
-> the notification. Prefer static literal paths; use templated paths only if
-> you trust your broker and its publishers.
+> the notification. Prefer static literal paths; use templated paths only if you
+> trust your broker and its publishers.
 
 ### Topic matching
 
@@ -294,8 +307,8 @@ nix build .#genericLinuxRustls  # non-Nix Linux
 ```
 
 For mTLS, the rustls variant is recommended because most Linux PKI tooling
-(mosquitto, Let's Encrypt) produces separate PEM cert+key files natively.
-The native-tls variant requires converting to a PKCS12 bundle
+(mosquitto, Let's Encrypt) produces separate PEM cert+key files natively. The
+native-tls variant requires converting to a PKCS12 bundle
 (`openssl pkcs12 -export ...`).
 
 ### Cargo
@@ -323,19 +336,19 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 
 ### CLI arguments
 
-| Flag                          | Description                                                                       |
-| ----------------------------- | --------------------------------------------------------------------------------- |
+| Flag                          | Description                                                                                                 |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `--config-file <path>`        | Path to a config file (TOML or JSON, detected by extension). Repeatable; later files override earlier ones. |
-| `--mqtt-host <host>`          | MQTT broker host (overrides config file)                                          |
-| `--mqtt-port <port>`          | MQTT broker port (overrides config file)                                          |
-| `--mqtt-username <u>`         | MQTT username (overrides config file)                                             |
-| `--mqtt-password <p>`         | MQTT password (overrides config file)                                             |
-| `--mqtt-password-file <path>` | Path to file containing MQTT password (mutually exclusive with `--mqtt-password`) |
-| `--tls-ca-cert <path>`        | CA certificate PEM path; enables TLS when set (overrides config file)             |
-| `--tls-cert <path>`           | Client certificate PEM path (**rustls build only**)                                |
-| `--tls-key <path>`            | Client private key PEM path (**rustls build only**)                                |
-| `--tls-pkcs12 <path>`         | PKCS12 identity file path (**native-tls build only**)                              |
-| `--tls-pkcs12-password <pw>`  | Password for PKCS12 file (**native-tls build only**)                               |
+| `--mqtt-host <host>`          | MQTT broker host (overrides config file)                                                                    |
+| `--mqtt-port <port>`          | MQTT broker port (overrides config file)                                                                    |
+| `--mqtt-username <u>`         | MQTT username (overrides config file)                                                                       |
+| `--mqtt-password <p>`         | MQTT password (overrides config file)                                                                       |
+| `--mqtt-password-file <path>` | Path to file containing MQTT password (mutually exclusive with `--mqtt-password`)                           |
+| `--tls-ca-cert <path>`        | CA certificate PEM path; enables TLS when set (overrides config file)                                       |
+| `--tls-cert <path>`           | Client certificate PEM path (**rustls build only**)                                                         |
+| `--tls-key <path>`            | Client private key PEM path (**rustls build only**)                                                         |
+| `--tls-pkcs12 <path>`         | PKCS12 identity file path (**native-tls build only**)                                                       |
+| `--tls-pkcs12-password <pw>`  | Password for PKCS12 file (**native-tls build only**)                                                        |
 
 The MQTT flags are useful when the broker details differ from what's in the
 config file (e.g. overriding a remote broker for local testing).
@@ -369,12 +382,13 @@ Enable the systemd user service via the bundled Home Manager module:
 
 ### TLS backend
 
-The module selects the mqtt2dbus binary based on `services.mqtt2dbus.tlsBackend`:
+The module selects the mqtt2dbus binary based on
+`services.mqtt2dbus.tlsBackend`:
 
-| Value        | Backend  | System dependency |
-| ------------ | -------- | ----------------- |
-| `"rustls"` (default)   | pure Rust | None              |
-| `"native-tls"`         | OpenSSL | Yes (libssl)      |
+| Value                | Backend   | System dependency |
+| -------------------- | --------- | ----------------- |
+| `"rustls"` (default) | pure Rust | None              |
+| `"native-tls"`       | OpenSSL   | Yes (libssl)      |
 
 ```nix
 # Use the OpenSSL-based TLS variant (requires libssl system dependency)
@@ -418,10 +432,10 @@ services.mqtt2dbus = {
 
 Each topic supports the same fields as `[[topics]]` in TOML (field names use
 camelCase in Nix, e.g. `appName` instead of `app_name`). Each action has either
-a `url` or a `command` (not both), with optional `args` for commands.
-Dedup fields map to `dedupKey`, `renotifyOn` (list of paths), and `retain`
+a `url` or a `command` (not both), with optional `args` for commands. Dedup
+fields map to `eventKey`, `renotifyOn` (list of paths), and `retain`
 (`"first"`/`"last"`); the module asserts that `renotifyOn`/`retain` require
-`dedupKey` at eval time.
+`eventKey` at eval time.
 
 ### Settings override
 
