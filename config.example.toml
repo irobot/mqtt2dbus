@@ -8,6 +8,14 @@ frigate_base_url = "{{ env(FRIGATE_BASE_URL) }}"
 # direct address for go2rtc RTSP
 go2rtc_rtsp_url = "{{ env(GO2RTC_RTSP_URL) }}"
 
+# Each [[topics]] rule assumes every payload its `match` pattern receives
+# shares one schema: title/body/image templates, action URLs/args, and dedup
+# keys are all paths into the payload. A broad pattern spanning heterogeneous
+# sub-topics (e.g. "frigate/#" covering reviews, events, and status) means
+# messages whose payload has a different shape render empty or undefined and
+# can produce wrong or broken actions. For multiple payload types, declare multiple
+# narrowly-targeted [[topics]] entries.
+
 # Frigate events
 [[topics]]
 match = "frigate/reviews"
@@ -15,15 +23,17 @@ title = "{{ after.severity | capitalize }}"
 body  = "A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"
 image = "{{ settings.frigate_base_url }}/api/events/{{ after.data.detections[0] }}/thumbnail.jpg"
 
-# Dedup/renotify policy: the first message for a given dedup key (here,
+# Dedup/renotify policy: the first message for a given event key (here,
 # the Frigate event id) notifies; identical repeats are suppressed. A
 # suppressed message re-notifies only when one of the renotify_on paths
 # changes value since the last notification. `retain` governs the stored
 # per-key payload ("last" overwrites it on each emit, "first" keeps the
 # first). Paths are dotted JSON paths evaluated against the payload
 # (supporting [N] array indices) — not minijinja templates. Dedup state
-# is in-memory and cleared on daemon restart.
-dedup_key  = "after.id"
+# is in-memory and cleared on daemon restart. Like the other fields above,
+# the key is a path into the payload: on a topic matching mixed schemas,
+# messages whose key does not resolve are still emitted (no dedup applies).
+event_key  = "after.id"
 renotify_on = ["after.severity"]
 retain      = "last"
 

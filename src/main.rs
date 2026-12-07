@@ -41,20 +41,31 @@ use crate::{
 /// against a malicious or buggy publisher.
 const MAX_MQTT_PACKET_SIZE: usize = 1024 * 1024;
 
+/// A configured topic rule paired with its own runtime event store, built
+/// once at startup from the loaded config (in `topics` order). The pairing
+/// makes each rule's event store explicit instead of relying on index
+/// alignment between parallel arrays.
+struct TopicRuntime {
+    rule: Topic,
+    store: EventStore,
+}
+
 /// Helper struct for [`handle_mqtt_payload`].
 ///
 /// Bundles the shared dependencies (D-Bus connection, HTTP client, template
-/// environment, topic rules) with the per-message data (topic, payload)
-/// needed to handle a single MQTT publish.
+/// environment, the selected topic rule with its event store) with the
+/// per-message data (topic, payload) needed to handle a single MQTT publish.
 struct NotificationContext<'a> {
     bus: &'a Arc<Connection>,
+    /// The actual topic on which the message was published.
+    /// In contrast, `runtime.rule.pattern` could be a broad match pattern
+    /// such as `frigate/#`.
     topic: &'a str,
     payload: &'a [u8],
     http: &'a Client,
-    topics: &'a [Topic],
+    runtime: &'a mut TopicRuntime,
     env: &'a Environment<'a>,
     action_data_map: &'a Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
-    dedup: &'a mut EventStore,
 }
 
 /// Output of the pure decision phase: everything needed to dispatch a
@@ -69,27 +80,33 @@ struct PreparedNotification {
     pub actions_map: HashMap<String, ExecutableAction>,
 }
 
-/// Match topic → validate JSON → dedup → render templates → build
-/// action structures.
+/// Select the rule that handles a message on the given topic. The first
+/// matching rule in config order wins.
+fn select_rule<'a>(runtimes: &'a mut [TopicRuntime], topic: &str) -> Option<&'a mut TopicRuntime> {
+    runtimes
+        .iter_mut()
+        .find(|rt| topic_matches(&rt.rule.pattern, topic))
+}
+
+/// Validate JSON → dedup → render templates → build action structures for a
+/// single, already-selected rule.
 ///
 /// Returns:
-/// - `Ok(None)` when the message should be silently skipped (no matching
-///   rule, non-object JSON, or suppressed by the event store).
+/// - `Ok(None)` when the message should be silently skipped (non-object JSON,
+///   or suppressed by the event store).
 /// - `Err` for hard failures (malformed JSON, template rendering errors).
 fn render_notification(
-    topics: &[Topic],
+    runtime: &mut TopicRuntime,
     env: &Environment<'_>,
     topic: &str,
     payload: &[u8],
-    dedup: &mut EventStore,
 ) -> Result<Option<PreparedNotification>> {
-    // 1. Find matching topic rule
-    let Some(topic_rule) = topics.iter().find(|t| topic_matches(&t.pattern, topic)) else {
-        debug!("No rule matched topic: {}", topic);
-        return Ok(None);
-    };
+    let TopicRuntime {
+        rule: topic_rule,
+        store,
+    } = runtime;
 
-    // 2. Parse and validate JSON payload
+    // Parse and validate JSON payload
     let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
         let preview: String = std::str::from_utf8(payload)
             .unwrap_or("<invalid utf-8>")
@@ -98,7 +115,7 @@ fn render_notification(
             .collect();
         format!(
             "failed to parse JSON on topic {}. json (truncated): {}",
-            topic_rule.pattern, preview
+            topic, preview
         )
     })?;
 
@@ -117,13 +134,12 @@ fn render_notification(
         return Ok(None);
     }
 
-    // 3. Dedup check: runs on the single event-loop task before any spawn,
+    // Dedup check: runs on the single event-loop task before any spawn,
     // so check-then-act on the store is race-free. A suppressed message skips
     // rendering, image fetch, and D-Bus dispatch entirely.
-    if let Some(dedup_key) = &topic_rule.dedup_key {
-        let decision = dedup.decide(
-            &topic_rule.pattern,
-            dedup_key,
+    if let Some(event_key) = &topic_rule.event_key {
+        let decision = store.decide(
+            event_key,
             &topic_rule.renotify_on,
             topic_rule.retain_strategy(),
             &json_value,
@@ -131,20 +147,20 @@ fn render_notification(
         if let EmitDecision::Suppress { reason } = &decision {
             debug!(
                 "suppressed duplicate notification on topic '{topic}' \
-                 (dedup key path {dedup_key:?}): {reason:?}"
+                 (event key path {event_key:?}): {reason:?}"
             );
             return Ok(None);
         }
     }
 
-    // 4. Build minijinja context (single parse, no double-decode)
+    // Build minijinja context (single parse, no double-decode)
     let template_ctx = minijinja::Value::from(minijinja::value::Serde(json_value));
 
-    // 5. Render templates and validate actions
+    // Render templates and validate actions
     let rendered = topic_rule.render(env, &template_ctx)?;
     tracing::debug!("rendered topic: {:#?}", rendered);
 
-    // 6. Build D-Bus flat action array + action data map simultaneously
+    // Build D-Bus flat action array + action data map simultaneously
     let mut dbus_actions: Vec<String> = Vec::with_capacity(rendered.actions.len() * 2);
     let mut actions_map: HashMap<String, ExecutableAction> =
         HashMap::with_capacity(rendered.actions.len());
@@ -155,7 +171,7 @@ fn render_notification(
         actions_map.insert(key, ra.executable.clone());
     }
 
-    // 7. Build the spec (image_data filled later by I/O task)
+    // Build the spec (image_data filled later by I/O task)
     let spec = NotificationSpec {
         app_name: rendered.app_name,
         title: rendered.title,
@@ -174,9 +190,7 @@ fn render_notification(
 
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
-    let Some(prepared) =
-        render_notification(ctx.topics, ctx.env, ctx.topic, ctx.payload, ctx.dedup)?
-    else {
+    let Some(prepared) = render_notification(ctx.runtime, ctx.env, ctx.topic, ctx.payload)? else {
         return Ok(());
     };
 
@@ -297,7 +311,11 @@ fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> 
 /// Subscribes with QoS 0 (AtMostOnce): messages published during a disconnect
 /// are lost. This is deliberate — for a notification bridge, stale
 /// notifications are worse than no notification at all.
-async fn setup_mqtt(mqtt: &ResolvedMqtt, topics: &[Topic]) -> Result<(AsyncClient, EventLoop)> {
+async fn setup_mqtt(
+    mqtt: &ResolvedMqtt,
+    patterns: impl IntoIterator<Item = &'_ str>,
+) -> Result<(AsyncClient, EventLoop)> {
+    let patterns: Vec<&str> = patterns.into_iter().collect();
     let client_id = format!("mqtt2dbus-{}", std::process::id());
     let mut mqtt_opts = MqttOptions::new(client_id, mqtt.host.clone(), mqtt.port);
     mqtt_opts.set_keep_alive(Duration::from_secs(60));
@@ -317,9 +335,9 @@ async fn setup_mqtt(mqtt: &ResolvedMqtt, topics: &[Topic]) -> Result<(AsyncClien
 
     let (client, mut event_loop) = AsyncClient::new(mqtt_opts, 1024);
 
-    for topic in topics {
-        client.subscribe(&topic.pattern, QoS::AtMostOnce).await?;
-        info!("Subscribed to: {}", topic.pattern);
+    for pattern in &patterns {
+        client.subscribe(*pattern, QoS::AtMostOnce).await?;
+        info!("Subscribed to: {}", pattern);
     }
 
     let transport_str = if mqtt.tls.is_some() { "TLS" } else { "TCP" };
@@ -328,11 +346,7 @@ async fn setup_mqtt(mqtt: &ResolvedMqtt, topics: &[Topic]) -> Result<(AsyncClien
         mqtt.host,
         mqtt.port,
         transport_str,
-        topics
-            .iter()
-            .map(|t| t.pattern.clone())
-            .collect::<Vec<_>>()
-            .join(",")
+        patterns.join(",")
     );
 
     // Connect and subscribe
@@ -452,8 +466,21 @@ async fn main() -> Result<()> {
             .context("Failed to connect to D-Bus session bus")?,
     );
 
+    // Pair each topic rule with its own event store, in config order.
+    let mut topic_runtimes: Vec<TopicRuntime> = topics
+        .into_iter()
+        .map(|rule| TopicRuntime {
+            rule,
+            store: EventStore::default(),
+        })
+        .collect();
+
     // Set up MQTT
-    let (client, mut event_loop) = setup_mqtt(&mqtt, &topics).await?;
+    let (client, mut event_loop) = setup_mqtt(
+        &mqtt,
+        topic_runtimes.iter().map(|rt| rt.rule.pattern.as_str()),
+    )
+    .await?;
 
     // Create an HTTP client for fetching images
     let http = Client::builder()
@@ -478,9 +505,8 @@ async fn main() -> Result<()> {
 
         // Dedup state is confined to this task: payloads are processed
         // sequentially here, so no Arc/Mutex is needed. State is lost on
-        // restart; persistence is future work.
-        let mut dedup_store = EventStore::default();
-
+        // restart; persistence is future work. Each topic rule carries its
+        // own event store, keeping event keys scoped per rule.
         let mut needs_resubscribe = false;
         loop {
             match event_loop.poll().await {
@@ -490,19 +516,22 @@ async fn main() -> Result<()> {
                     // which drops subscriptions on reconnect
                     if needs_resubscribe {
                         let mut all_ok = true;
-                        for topic in &topics {
+                        for rt in &topic_runtimes {
                             // QoS 0 (AtMostOnce): deliberate — stale notifications
                             // are worse than no notification after a reconnect.
-                            match mqtt_client.subscribe(&topic.pattern, QoS::AtMostOnce).await {
+                            match mqtt_client
+                                .subscribe(&rt.rule.pattern, QoS::AtMostOnce)
+                                .await
+                            {
                                 Err(e) => {
                                     error!(
                                         "Failed to re-subscribe to topic {}: {e}",
-                                        topic.pattern
+                                        rt.rule.pattern
                                     );
                                     all_ok = false;
                                 }
                                 Ok(_) => {
-                                    info!("Re-subscribed to {}", topic.pattern)
+                                    info!("Re-subscribed to {}", rt.rule.pattern)
                                 }
                             }
                         }
@@ -513,15 +542,25 @@ async fn main() -> Result<()> {
                         continue;
                     };
 
+                    // First matching rule in config order handles the
+                    // message; when none matches there is nothing to render,
+                    // so skip it entirely.
+                    let Some(runtime) = select_rule(&mut topic_runtimes, &publish.topic) else {
+                        // To receive a message, it must have been published on a topic that we
+                        // have subscribed to - one of the topic_runtimes' topics.
+                        // Why are we receiving a message for a topic we're not subscribed to?!
+                        warn!("No rule matched topic: {}", publish.topic);
+                        continue;
+                    };
+
                     let ctx = NotificationContext {
                         bus: &bus_for_event_loop,
                         topic: &publish.topic,
                         payload: &publish.payload,
                         http: &http,
-                        topics: &topics,
+                        runtime,
                         env: &env,
                         action_data_map: &action_data_map,
-                        dedup: &mut dedup_store,
                     };
 
                     if let Err(e) = handle_mqtt_payload(ctx).await {
@@ -586,22 +625,47 @@ mod tests {
         env
     }
 
+    fn runtime(rule: Topic) -> TopicRuntime {
+        TopicRuntime {
+            rule,
+            store: EventStore::default(),
+        }
+    }
+
     #[test]
-    fn no_matching_topic_returns_none() {
-        let topics: Vec<Topic> = vec![];
-        let result = render_notification(
-            &topics,
-            &test_env(),
-            "some/topic",
-            br#"{"a":1}"#,
-            &mut EventStore::default(),
-        );
-        assert!(result.unwrap().is_none());
+    fn select_rule_returns_none_when_no_rule_matches() {
+        let mut runtimes: Vec<TopicRuntime> = vec![];
+        assert!(select_rule(&mut runtimes, "some/topic").is_none());
+    }
+
+    #[test]
+    fn select_rule_picks_first_match_in_config_order() {
+        let make_topic = |pattern: &str| Topic {
+            pattern: pattern.into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+            event_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
+        };
+        let mut runtimes: Vec<TopicRuntime> = vec![
+            runtime(make_topic("cam/#")),
+            runtime(make_topic("cam/1")),
+            runtime(make_topic("other/#")),
+        ];
+        // Both "cam/#" and "cam/1" match "cam/1"; the first in config order
+        // wins.
+        let selected = select_rule(&mut runtimes, "cam/1").expect("should match");
+        assert_eq!(selected.rule.pattern, "cam/#");
     }
 
     #[test]
     fn non_object_payload_returns_none() {
-        let topics: Vec<Topic> = vec![Topic {
+        let mut rt = runtime(Topic {
             pattern: "cam/#".into(),
             title: "T".into(),
             body: "B".into(),
@@ -609,23 +673,17 @@ mod tests {
             actions: vec![],
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
-        }];
-        let result = render_notification(
-            &topics,
-            &test_env(),
-            "cam/1",
-            b"[1,2,3]",
-            &mut EventStore::default(),
-        );
+        });
+        let result = render_notification(&mut rt, &test_env(), "cam/1", b"[1,2,3]");
         assert!(result.unwrap().is_none());
     }
 
     #[test]
     fn valid_payload_produces_prepared() {
-        let topics: Vec<Topic> = vec![Topic {
+        let mut rt = runtime(Topic {
             pattern: "cam/#".into(),
             title: "{{ name }}".into(),
             body: "detected {{ count }}".into(),
@@ -633,16 +691,15 @@ mod tests {
             actions: vec![],
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
-        }];
+        });
         let result = render_notification(
-            &topics,
+            &mut rt,
             &test_env(),
             "cam/1",
             br#"{"name":"front","count":3}"#,
-            &mut EventStore::default(),
         )
         .unwrap()
         .expect("should be Some");
@@ -653,7 +710,7 @@ mod tests {
 
     #[test]
     fn actions_are_mapped_correctly() {
-        let topics: Vec<Topic> = vec![Topic {
+        let mut rt = runtime(Topic {
             pattern: "t".into(),
             title: "T".into(),
             body: "B".into(),
@@ -666,19 +723,13 @@ mod tests {
             }],
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
-        }];
-        let result = render_notification(
-            &topics,
-            &test_env(),
-            "t",
-            br#"{"id":"42"}"#,
-            &mut EventStore::default(),
-        )
-        .unwrap()
-        .expect("should be Some");
+        });
+        let result = render_notification(&mut rt, &test_env(), "t", br#"{"id":"42"}"#)
+            .unwrap()
+            .expect("should be Some");
         assert_eq!(
             result.spec.actions,
             vec!["action_0".to_string(), "Open".to_string()]
@@ -688,7 +739,7 @@ mod tests {
 
     #[test]
     fn invalid_json_returns_err() {
-        let topics: Vec<Topic> = vec![Topic {
+        let mut rt = runtime(Topic {
             pattern: "t".into(),
             title: "T".into(),
             body: "B".into(),
@@ -696,23 +747,17 @@ mod tests {
             actions: vec![],
             app_name: None,
             icon: None,
-            dedup_key: None,
+            event_key: None,
             renotify_on: Vec::new(),
             retain: None,
-        }];
-        let result = render_notification(
-            &topics,
-            &test_env(),
-            "t",
-            b"not json",
-            &mut EventStore::default(),
-        );
+        });
+        let result = render_notification(&mut rt, &test_env(), "t", b"not json");
         assert!(result.is_err());
     }
 
     #[test]
     fn dedup_suppresses_repeat_payload() {
-        let topics: Vec<Topic> = vec![Topic {
+        let mut rt = runtime(Topic {
             pattern: "frigate/events".into(),
             title: "{{ after.camera }}".into(),
             body: "{{ after.severity }}".into(),
@@ -720,21 +765,59 @@ mod tests {
             actions: vec![],
             app_name: None,
             icon: None,
-            dedup_key: Some("after.id".into()),
+            event_key: Some("after.id".into()),
             renotify_on: Vec::new(),
             retain: None,
-        }];
+        });
         let payload = br#"{"after":{"id":"abc","camera":"Backyard","severity":"alert"}}"#;
-        let mut store = EventStore::default();
 
         // First sighting emits.
-        let first =
-            render_notification(&topics, &test_env(), "frigate/events", payload, &mut store);
+        let first = render_notification(&mut rt, &test_env(), "frigate/events", payload);
         assert!(first.unwrap().is_some());
 
         // Identical repeat is suppressed before rendering.
-        let repeat =
-            render_notification(&topics, &test_env(), "frigate/events", payload, &mut store);
+        let repeat = render_notification(&mut rt, &test_env(), "frigate/events", payload);
         assert!(repeat.unwrap().is_none());
+    }
+
+    #[test]
+    fn event_stores_are_per_topic_rule() {
+        let make_topic = |pattern: &str| Topic {
+            pattern: pattern.into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+            event_key: Some("after.id".into()),
+            renotify_on: Vec::new(),
+            retain: None,
+        };
+        let mut runtimes: Vec<TopicRuntime> =
+            vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
+        // Same event key value under both rules; each rule's store must
+        // decide independently.
+        let payload = br#"{"after":{"id":"shared-id","camera":"Backyard"}}"#;
+
+        // First sighting under rule A emits.
+        let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        let first = render_notification(rt, &test_env(), "cam/a", payload);
+        assert!(first.unwrap().is_some());
+
+        // Repeat under rule A is suppressed by rule A's store.
+        let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        let repeat_a = render_notification(rt, &test_env(), "cam/a", payload);
+        assert!(repeat_a.unwrap().is_none());
+
+        // Same key value under rule B emits: rule B's store has not seen it.
+        let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+        let first_b = render_notification(rt, &test_env(), "cam/b", payload);
+        assert!(first_b.unwrap().is_some());
+
+        // Repeat under rule B is suppressed by rule B's store.
+        let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+        let repeat_b = render_notification(rt, &test_env(), "cam/b", payload);
+        assert!(repeat_b.unwrap().is_none());
     }
 }

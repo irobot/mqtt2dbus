@@ -233,10 +233,10 @@ impl Config {
     }
 
     fn finalize(mut config: Self, env: &Environment<'_>) -> Result<Self> {
-        // Validate topic patterns and dedup configuration at load time.
+        // Validate topic patterns and event key/renotify/retain fields at load time.
         for topic in &config.topics {
             validate_topic_pattern(&topic.pattern)?;
-            validate_topic_dedup(topic)?;
+            validate_topic_event_fields(topic)?;
         }
 
         // Render settings values through minijinja (resolves {{ env('VAR') }}).
@@ -328,7 +328,13 @@ pub struct CommandAction {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Topic {
-    /// MQTT topic pattern (exact or trailing # wildcard)
+    /// MQTT topic pattern (exact or trailing # wildcard).
+    ///
+    /// Every field of a topic rule reads from the message payload, so every
+    /// message this pattern receives must share one payload schema. A broad
+    /// pattern spanning heterogeneous sub-topics delivers messages whose
+    /// payload has a different shape: templates render empty or undefined
+    /// output and actions can end up wrong or broken. Use narrowly-targeted topics per payload type.
     #[serde(rename = "match")]
     pub pattern: String,
     pub title: String,
@@ -348,15 +354,20 @@ pub struct Topic {
     /// Dotted path (e.g. `after.id`) identifying the event within the topic.
     /// When set, repeat messages for an already-notified key are suppressed
     /// unless a `renotify_on` value changed since the last emit.
+    ///
+    /// Like the other payload paths in a topic rule, this key assumes the
+    /// schema noted on [`pattern`](Self::pattern); on a topic matching mixed
+    /// schemas, messages whose key does not resolve are still emitted
+    /// (no dedup applies).
     #[serde(default)]
-    pub dedup_key: Option<String>,
+    pub event_key: Option<String>,
     /// Dotted paths whose values trigger a re-notification when they differ
-    /// from their values at the last emit for the same dedup key.
-    /// Requires `dedup_key`.
+    /// from their values at the last emit for the same event key.
+    /// Requires `event_key`.
     #[serde(default)]
     pub renotify_on: Vec<String>,
     /// Payload retention policy for the per-key registry. Defaults to `last`.
-    /// Requires `dedup_key`.
+    /// Requires `event_key`.
     #[serde(default)]
     pub retain: Option<RetainStrategy>,
 }
@@ -380,33 +391,33 @@ impl Topic {
     }
 }
 
-/// Validate a topic's `dedup_key`, `renotify_on`, and `retain` fields.
-/// `renotify_on` and `retain` require `dedup_key`; all paths must be
+/// Validate a topic's `event_key`, `renotify_on`, and `retain` fields.
+/// `renotify_on` and `retain` require `event_key`; all paths must be
 /// supported by [`crate::path::extract_path`] so bad configuration fails
 /// at load time instead of failing open at runtime.
-fn validate_topic_dedup(topic: &Topic) -> Result<()> {
-    if topic.dedup_key.is_none() {
+fn validate_topic_event_fields(topic: &Topic) -> Result<()> {
+    if topic.event_key.is_none() {
         if !topic.renotify_on.is_empty() {
             bail!(
-                "topic '{}': 'renotify_on' requires 'dedup_key'",
+                "topic '{}': 'renotify_on' requires 'event_key'",
                 topic.pattern
             );
         }
         if topic.retain.is_some() {
-            bail!("topic '{}': 'retain' requires 'dedup_key'", topic.pattern);
+            bail!("topic '{}': 'retain' requires 'event_key'", topic.pattern);
         }
         return Ok(());
     }
-    if let Some(key) = &topic.dedup_key {
-        validate_dedup_path(key, &topic.pattern, "dedup_key")?;
+    if let Some(key) = &topic.event_key {
+        validate_event_field_path(key, &topic.pattern, "event_key")?;
     }
     for path in &topic.renotify_on {
-        validate_dedup_path(path, &topic.pattern, "renotify_on")?;
+        validate_event_field_path(path, &topic.pattern, "renotify_on")?;
     }
     Ok(())
 }
 
-fn validate_dedup_path(path: &str, pattern: &str, field: &str) -> Result<()> {
+fn validate_event_field_path(path: &str, pattern: &str, field: &str) -> Result<()> {
     if crate::path::validate_path(path).is_err() {
         bail!(
             "topic '{}': '{}' path {:?} is not a supported path \
@@ -735,20 +746,20 @@ mod tests {
         );
     }
 
-    // Dedup / renotify / retain fields
+    // Event key / renotify / retain fields
     #[test]
-    fn test_topic_dedup_fields_parse() {
+    fn test_topic_event_fields_parse() {
         let raw = r#"
         match = "frigate/events"
         title = "t"
         body = "b"
-        dedup_key = "after.id"
+        event_key = "after.id"
         renotify_on = ["after.severity"]
         retain = "first"
         "#;
         let topic: Topic = toml::from_str(raw).unwrap();
 
-        assert_eq!(topic.dedup_key.as_deref(), Some("after.id"));
+        assert_eq!(topic.event_key.as_deref(), Some("after.id"));
         assert_eq!(topic.renotify_on, vec!["after.severity".to_string()]);
         assert_eq!(topic.retain, Some(RetainStrategy::First));
         assert_eq!(topic.retain_strategy(), RetainStrategy::First);
@@ -757,7 +768,7 @@ mod tests {
         match = "frigate/events"
         title = "t"
         body = "b"
-        dedup_key = "after.id"
+        event_key = "after.id"
         retain = "last"
         "#;
         let topic: Topic = toml::from_str(raw_last).unwrap();
@@ -766,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn test_topic_dedup_fields_default() {
+    fn test_topic_event_fields_default() {
         let raw = r#"
         match = "a"
         title = "t"
@@ -774,7 +785,7 @@ mod tests {
         "#;
         let topic: Topic = toml::from_str(raw).unwrap();
 
-        assert_eq!(topic.dedup_key, None);
+        assert_eq!(topic.event_key, None);
         assert!(topic.renotify_on.is_empty());
         assert_eq!(topic.retain, None);
         assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
@@ -788,7 +799,7 @@ mod tests {
         match = "a"
         title = "t"
         body = "b"
-        dedup_key = "after.id"
+        event_key = "after.id"
         retain = "merge"
         "#;
         let err =
@@ -800,68 +811,68 @@ mod tests {
     }
 
     #[test]
-    fn test_topic_dedup_field_typo_rejected() {
+    fn test_topic_event_field_typo_rejected() {
         let raw = r#"
         match = "a"
         title = "t"
         body = "b"
-        dedupkey = "after.id"
+        eventkey = "after.id"
         "#;
         let err = toml::from_str::<Topic>(raw)
             .expect_err("typo'd field should be rejected by deny_unknown_fields");
         assert!(
-            err.to_string().contains("dedupkey"),
+            err.to_string().contains("eventkey"),
             "error should mention the unknown field name, got: {err}"
         );
     }
 
     #[test]
-    fn test_renotify_on_without_dedup_key_rejected_at_load() -> Result<()> {
+    fn test_renotify_on_without_event_key_rejected_at_load() -> Result<()> {
         let path = write_temp_config(
             "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nrenotify_on = [\"after.severity\"]\n",
         );
         let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("renotify_on without dedup_key should fail to load");
+            .expect_err("renotify_on without event_key should fail to load");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("renotify_on") && chain.contains("dedup_key"),
+            chain.contains("renotify_on") && chain.contains("event_key"),
             "error should mention both fields, got: {chain}"
         );
         Ok(())
     }
 
     #[test]
-    fn test_retain_without_dedup_key_rejected_at_load() -> Result<()> {
+    fn test_retain_without_event_key_rejected_at_load() -> Result<()> {
         let path = write_temp_config(
             "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nretain = \"first\"\n",
         );
         let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("retain without dedup_key should fail to load");
+            .expect_err("retain without event_key should fail to load");
         let chain = err_chain(&err);
         assert!(
-            chain.contains("retain") && chain.contains("dedup_key"),
+            chain.contains("retain") && chain.contains("event_key"),
             "error should mention both fields, got: {chain}"
         );
         Ok(())
     }
 
     #[test]
-    fn test_invalid_dedup_paths_rejected_at_load() -> Result<()> {
+    fn test_invalid_event_paths_rejected_at_load() -> Result<()> {
         for bad_path in ["", "a..b", "a[x]", "a[0][1]"] {
             let topic_toml = format!(
-                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\ndedup_key = {bad_path:?}\n"
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = {bad_path:?}\n"
             );
             let path = write_temp_config(&topic_toml);
             let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-                .expect_err("invalid dedup_key path should fail to load");
+                .expect_err("invalid event_key path should fail to load");
             let chain = err_chain(&err);
             assert!(
-                chain.contains("dedup_key"),
+                chain.contains("event_key"),
                 "error should mention the offending field, got: {chain}"
             );
 
             let topic_toml = format!(
-                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\ndedup_key = \"after.id\"\nrenotify_on = [{bad_path:?}]\n"
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = \"after.id\"\nrenotify_on = [{bad_path:?}]\n"
             );
             let path = write_temp_config(&topic_toml);
             let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
@@ -876,14 +887,14 @@ mod tests {
     }
 
     #[test]
-    fn test_valid_dedup_fields_load() -> Result<()> {
+    fn test_valid_event_fields_load() -> Result<()> {
         let path = write_temp_config(
-            "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\ndedup_key = \"after.data.detections[0]\"\nrenotify_on = [\"after.severity\", \"after.end_time\"]\nretain = \"last\"\n",
+            "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = \"after.data.detections[0]\"\nrenotify_on = [\"after.severity\", \"after.end_time\"]\nretain = \"last\"\n",
         );
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         let topic = &config.topics[0];
-        assert_eq!(topic.dedup_key.as_deref(), Some("after.data.detections[0]"));
+        assert_eq!(topic.event_key.as_deref(), Some("after.data.detections[0]"));
         assert_eq!(
             topic.renotify_on,
             vec!["after.severity".to_string(), "after.end_time".to_string()]

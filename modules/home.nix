@@ -57,12 +57,12 @@
     && ((t.appName or null) == null || lib.isString t.appName)
     && ((t.icon or null) == null || lib.isString t.icon)
     && lib.isList (t.actions or [])
-    && ((t.dedupKey or null) == null || lib.isString t.dedupKey)
+    && ((t.eventKey or null) == null || lib.isString t.eventKey)
     && lib.isList (t.renotifyOn or [])
     && lib.all lib.isString (t.renotifyOn or [])
     && ((t.retain or null) == null || lib.elem t.retain ["first" "last"])
-    && ((t.renotifyOn or []) == [] || (t.dedupKey or null) != null)
-    && ((t.retain or null) == null || (t.dedupKey or null) != null);
+    && ((t.renotifyOn or []) == [] || (t.eventKey or null) != null)
+    && ((t.retain or null) == null || (t.eventKey or null) != null);
 
   assertAction = a:
     lib.isString (a.label or null)
@@ -72,7 +72,7 @@
 
   topicAssertions = topics: [
     {
-      msg = "mqtt2dbus: each topic must have string 'match', 'title', 'body'; optional 'image'/'appName'/'icon'/'dedupKey' are string or null; 'renotifyOn' is a list of strings; 'retain' is 'first' or 'last'; 'actions' is a list; 'renotifyOn' and 'retain' require 'dedupKey'";
+      msg = "mqtt2dbus: each topic must have string 'match', 'title', 'body'; optional 'image'/'appName'/'icon'/'eventKey' are string or null; 'renotifyOn' is a list of strings; 'retain' is 'first' or 'last'; 'actions' is a list; 'renotifyOn' and 'retain' require 'eventKey'";
       assertion = lib.all assertTopic topics;
     }
     {
@@ -103,7 +103,7 @@
     (lib.optionalAttrs ((topic.image or null) != null) {image = topic.image;})
     // (lib.optionalAttrs ((topic.appName or null) != null) {app_name = topic.appName;})
     // (lib.optionalAttrs ((topic.icon or null) != null) {icon = topic.icon;})
-    // (lib.optionalAttrs ((topic.dedupKey or null) != null) {dedup_key = topic.dedupKey;})
+    // (lib.optionalAttrs ((topic.eventKey or null) != null) {event_key = topic.eventKey;})
     // (lib.optionalAttrs ((topic.renotifyOn or []) != []) {renotify_on = topic.renotifyOn;})
     // (lib.optionalAttrs ((topic.retain or null) != null) {retain = topic.retain;})
     // {
@@ -193,12 +193,12 @@ in {
         - appName (string or null, optional): App name in notification center
         - icon (string or null, optional): Icon name or file URI
         - actions (list, optional): List of action attrsets with label, url/command, args
-        - dedupKey (string or null, optional): Dotted JSON path identifying duplicate
+        - eventKey (string or null, optional): Dotted JSON path identifying duplicate
           events; the first message per key value notifies, identical repeats are suppressed
         - renotifyOn (list of strings, optional): Dotted JSON paths; a suppressed message
-          re-notifies when any of these changes value. Requires dedupKey
+          re-notifies when any of these changes value. Requires eventKey
         - retain (string, optional): "first" or "last" (last); selects which payload is
-          kept per dedup key. Requires dedupKey
+          kept per event key. Requires eventKey
       '';
     };
 
