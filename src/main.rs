@@ -32,6 +32,7 @@ use crate::{
     },
     emit::{EmitDecision, EventStore},
     image::fetch_image_as_dbus_hint,
+    path::key_at,
     render::ExecutableAction,
 };
 
@@ -138,13 +139,16 @@ fn render_notification(
     // so check-then-act on the store is race-free. A suppressed message skips
     // rendering, image fetch, and D-Bus dispatch entirely.
     if let Some(event_key) = &topic_rule.event_key {
+        let resolved_key = key_at(&json_value, event_key);
         let decision = store.decide(
-            event_key,
+            resolved_key.as_deref(),
             &topic_rule.renotify_on,
             topic_rule.retain_strategy(),
             &json_value,
         );
-        if let EmitDecision::Suppress { reason } = &decision {
+        // Commit at decision time; not gated on dispatch success.
+        store.commit(&decision, &topic_rule.renotify_on, &json_value);
+        if let EmitDecision::Suppress { reason, .. } = &decision {
             debug!(
                 "suppressed duplicate notification on topic '{topic}' \
                  (event key path {event_key:?}): {reason:?}"
@@ -213,6 +217,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             None
         };
 
+        // fixme(rename): Is `NotificationSpec` <=> dbus notification payload?
         let mut spec = prepared.spec;
         spec.image_data = image_data;
 

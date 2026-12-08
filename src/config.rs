@@ -291,6 +291,7 @@ impl Config {
 #[derive(Debug, Deserialize)]
 pub struct LabeledAction {
     pub label: String,
+    // fixme(rename): Is this a config, an action or a configuration/templates for the action?
     #[serde(flatten)]
     pub config: Action,
 }
@@ -393,7 +394,7 @@ impl Topic {
 
 /// Validate a topic's `event_key`, `renotify_on`, and `retain` fields.
 /// `renotify_on` and `retain` require `event_key`; all paths must be
-/// supported by [`crate::path::extract_path`] so bad configuration fails
+/// supported by [`crate::path::value_at`] so bad configuration fails
 /// at load time instead of failing open at runtime.
 fn validate_topic_event_fields(topic: &Topic) -> Result<()> {
     if topic.event_key.is_none() {

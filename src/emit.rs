@@ -2,8 +2,11 @@
 //!
 //! [`EventStore`] decides whether a notification for an event key should be
 //! emitted and retains per-key state (last notified values plus a retained
-//! payload). Instances live on the MQTT event-loop task only; payloads are
-//! processed sequentially there, so no locking is required.
+//! payload). The decision phase ([`EventStore::decide`]) is read-only; the
+//! caller applies the resulting state changes via [`EventStore::commit`]
+//! ([`EventStore::forget`] supports rollback). Instances live on the MQTT
+//! event-loop task only; payloads are processed sequentially there, so no
+//! locking is required.
 //!
 //! The retained payload is not yet consumed by any reader; it is exposed in
 //! a `debug!` log on suppression and is the intended input for click-time
@@ -12,10 +15,10 @@
 use std::{collections::HashMap, time::Instant};
 
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::debug;
 
 pub use crate::config::RetainStrategy;
-use crate::path::extract_path;
+use crate::path::value_at;
 
 /// Maximum number of event keys tracked simultaneously. Insertions past this
 /// cap evict the entry with the oldest `seen_at`.
@@ -42,11 +45,24 @@ pub enum SuppressReason {
     ValuesUnchanged,
 }
 
+/// State change a [`EmitDecision::Emit`] carries for [`EventStore::commit`].
+#[derive(Debug)]
+pub enum EmitCommit {
+    /// First sighting of the key: insert a new entry (evicting the oldest
+    /// entry when the tracking cap is reached).
+    Insert { key: String },
+    /// Re-emit after a `renotify_on` value change: refresh `last_values`
+    /// and, only under [`RetainStrategy::Last`], the retained payload.
+    Refresh { key: String, refresh_payload: bool },
+    /// The event key did not resolve: emit without dedup, no state change.
+    Unresolved,
+}
+
 /// Outcome of [`EventStore::decide`].
 #[derive(Debug)]
 pub enum EmitDecision {
-    Emit,
-    Suppress { reason: SuppressReason },
+    Emit { commit: EmitCommit },
+    Suppress { key: String, reason: SuppressReason },
 }
 
 #[derive(Default)]
@@ -55,47 +71,48 @@ pub struct EventStore {
 }
 
 impl EventStore {
-    /// Decide whether a payload for `event_key` should be emitted.
+    /// Decide whether a payload for `event_key` should be emitted. Pure with
+    /// respect to the store: no entry is inserted or modified, and `seen_at`
+    /// is not touched. The caller applies the state changes described by the
+    /// returned [`EmitDecision`] via [`EventStore::commit`].
     ///
     /// Each configured topic gets its own `EventStore`, so keys are scoped
     /// per topic rule by construction.
     ///
+    /// `event_key` is the resolved event key, obtained by the caller via
+    /// [`crate::path::key_at`].
+    ///
     /// Semantics:
-    /// - If the key path does not resolve, the message is emitted anyway
-    ///   (no dedup, no entry created), so a misconfigured path cannot
-    ///   silently swallow notifications.
-    /// - First sighting of a key emits and creates an entry.
+    /// - `event_key` is `None` (the key path did not resolve, or resolved to
+    ///   a non-scalar value): the message is emitted anyway (no dedup, no
+    ///   entry created), so a misconfigured path cannot silently swallow
+    ///   notifications.
+    /// - First sighting of a key emits with [`EmitCommit::Insert`].
     /// - A known key emits only when some `renotify_on` path's extracted value
     ///   differs from the value recorded at the last emit; extracted values
-    ///   are compared individually, never whole payloads.
-    /// - On emit, `last_values` and `payload` are refreshed (per `retain`)
-    ///   and `seen_at` is updated. On suppression, only `seen_at` is updated.
+    ///   are compared individually, never whole payloads. The emit carries
+    ///   [`EmitCommit::Refresh`], whose `refresh_payload` flag reflects
+    ///   `retain`.
     pub fn decide(
-        &mut self,
-        event_key: &str,
+        &self,
+        event_key: Option<&str>,
         renotify_on: &[String],
         retain: RetainStrategy,
         payload: &Value,
     ) -> EmitDecision {
-        let key = match extract_path(payload, event_key) {
-            Some(Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
-            None => {
-                warn!(
-                    "event key path {event_key:?} did not resolve in payload; \
-                     emitting without dedup"
-                );
-                return EmitDecision::Emit;
-            }
+        let Some(key) = event_key else {
+            return EmitDecision::Emit {
+                commit: EmitCommit::Unresolved,
+            };
         };
 
-        match self.entries.get_mut(&key) {
-            None => {
-                self.insert_entry(&key, renotify_on, payload);
-                EmitDecision::Emit
-            }
+        match self.entries.get(key) {
+            None => EmitDecision::Emit {
+                commit: EmitCommit::Insert {
+                    key: key.to_string(),
+                },
+            },
             Some(entry) => {
-                entry.seen_at = Instant::now();
                 if renotify_on.is_empty() {
                     debug!(
                         key = %key,
@@ -103,31 +120,22 @@ impl EventStore {
                         "suppressed duplicate notification"
                     );
                     return EmitDecision::Suppress {
+                        key: key.to_string(),
                         reason: SuppressReason::NoRenotifyPaths,
                     };
                 }
                 let changed = renotify_on.iter().any(|path| {
-                    let current = extract_path(payload, path).unwrap_or(&Value::Null);
+                    let current = value_at(payload, path).unwrap_or(&Value::Null);
                     let stored = entry.last_values.get(path).unwrap_or(&Value::Null);
                     current != stored
                 });
                 if changed {
-                    entry.last_values = renotify_on
-                        .iter()
-                        .map(|path| {
-                            (
-                                path.clone(),
-                                extract_path(payload, path).cloned().unwrap_or(Value::Null),
-                            )
-                        })
-                        .collect();
-                    match retain {
-                        // The entry already carries the payload from the first
-                        // sighting; nothing to update.
-                        RetainStrategy::First => {}
-                        RetainStrategy::Last => entry.payload = payload.clone(),
+                    EmitDecision::Emit {
+                        commit: EmitCommit::Refresh {
+                            key: key.to_string(),
+                            refresh_payload: retain == RetainStrategy::Last,
+                        },
                     }
-                    EmitDecision::Emit
                 } else {
                     debug!(
                         key = %key,
@@ -135,11 +143,69 @@ impl EventStore {
                         "suppressed duplicate notification (renotify values unchanged)"
                     );
                     EmitDecision::Suppress {
+                        key: key.to_string(),
                         reason: SuppressReason::ValuesUnchanged,
                     }
                 }
             }
         }
+    }
+
+    /// Apply the state changes described by `decision`: insert an entry on
+    /// first sighting, refresh `last_values`/`payload` on a re-emit, and
+    /// update `seen_at` on both emits and suppressions (the suppression
+    /// `seen_at` update keeps eviction ordering aligned with observation
+    /// order).
+    ///
+    /// Called by the caller at decision time; not gated on dispatch success.
+    pub fn commit(&mut self, decision: &EmitDecision, renotify_on: &[String], payload: &Value) {
+        match decision {
+            EmitDecision::Emit {
+                commit: EmitCommit::Insert { key },
+            } => {
+                self.insert_entry(key, renotify_on, payload);
+            }
+            EmitDecision::Emit {
+                commit:
+                    EmitCommit::Refresh {
+                        key,
+                        refresh_payload,
+                    },
+            } => {
+                if let Some(entry) = self.entries.get_mut(key) {
+                    entry.seen_at = Instant::now();
+                    entry.last_values = renotify_on
+                        .iter()
+                        .map(|path| {
+                            (
+                                path.clone(),
+                                value_at(payload, path).cloned().unwrap_or(Value::Null),
+                            )
+                        })
+                        .collect();
+                    if *refresh_payload {
+                        entry.payload = payload.clone();
+                    }
+                }
+            }
+            EmitDecision::Emit {
+                commit: EmitCommit::Unresolved,
+            } => {}
+            EmitDecision::Suppress { key, .. } => {
+                if let Some(entry) = self.entries.get_mut(key) {
+                    entry.seen_at = Instant::now();
+                }
+            }
+        }
+    }
+
+    /// Remove the entry for `event_key`, if present. Intended for rollback
+    /// when a dispatch that was already committed later fails. Currently
+    /// unwired: dispatch failures surface on a spawned task that has no
+    /// channel back to the event-loop task owning the store.
+    #[allow(dead_code)]
+    pub fn forget(&mut self, event_key: &str) {
+        self.entries.remove(event_key);
     }
 
     fn insert_entry(&mut self, key: &str, renotify_on: &[String], payload: &Value) {
@@ -158,7 +224,7 @@ impl EventStore {
             .map(|path| {
                 (
                     path.clone(),
-                    extract_path(payload, path).cloned().unwrap_or(Value::Null),
+                    value_at(payload, path).cloned().unwrap_or(Value::Null),
                 )
             })
             .collect();
@@ -176,6 +242,7 @@ impl EventStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path::key_at;
     use serde_json::json;
 
     fn paths(list: &[&str]) -> Vec<String> {
@@ -198,14 +265,29 @@ mod tests {
         })
     }
 
+    /// The full caller sequence: resolve the key via `key_at`, decide, then
+    /// commit the decision's state changes.
+    fn decide_and_commit(
+        store: &mut EventStore,
+        event_key: &str,
+        renotify: &[String],
+        retain: RetainStrategy,
+        payload: &Value,
+    ) -> EmitDecision {
+        let key = key_at(payload, event_key);
+        let decision = store.decide(key.as_deref(), renotify, retain, payload);
+        store.commit(&decision, renotify, payload);
+        decision
+    }
+
     fn is_emit(decision: &EmitDecision) -> bool {
-        matches!(decision, EmitDecision::Emit)
+        matches!(decision, EmitDecision::Emit { .. })
     }
 
     fn reason_of(decision: &EmitDecision) -> Option<SuppressReason> {
         match decision {
-            EmitDecision::Emit => None,
-            EmitDecision::Suppress { reason } => Some(match reason {
+            EmitDecision::Emit { .. } => None,
+            EmitDecision::Suppress { reason, .. } => Some(match reason {
                 SuppressReason::NoRenotifyPaths => SuppressReason::NoRenotifyPaths,
                 SuppressReason::ValuesUnchanged => SuppressReason::ValuesUnchanged,
             }),
@@ -218,19 +300,27 @@ mod tests {
         let payload = frigate_event("event-a", "new", "detection", json!(null));
         let renotify: Vec<String> = Vec::new();
 
-        assert!(is_emit(&store.decide(
+        assert!(is_emit(&decide_and_commit(
+            &mut store,
             "after.id",
             &renotify,
             RetainStrategy::default(),
             &payload
         )));
         assert!(matches!(
-            reason_of(&store.decide("after.id", &renotify, RetainStrategy::default(), &payload)),
+            reason_of(&decide_and_commit(
+                &mut store,
+                "after.id",
+                &renotify,
+                RetainStrategy::default(),
+                &payload
+            )),
             Some(SuppressReason::NoRenotifyPaths)
         ));
 
         let other = frigate_event("event-b", "new", "detection", json!(null));
-        assert!(is_emit(&store.decide(
+        assert!(is_emit(&decide_and_commit(
+            &mut store,
             "after.id",
             &renotify,
             RetainStrategy::default(),
@@ -244,7 +334,8 @@ mod tests {
         let mut store = EventStore::default();
         let renotify = paths(&["after.severity"]);
         let new_event = frigate_event("event-a", "new", "detection", json!(null));
-        assert!(is_emit(&store.decide(
+        assert!(is_emit(&decide_and_commit(
+            &mut store,
             "after.id",
             &renotify,
             RetainStrategy::default(),
@@ -263,7 +354,8 @@ mod tests {
             },
         });
         assert!(matches!(
-            reason_of(&store.decide(
+            reason_of(&decide_and_commit(
+                &mut store,
                 "after.id",
                 &renotify,
                 RetainStrategy::default(),
@@ -274,7 +366,8 @@ mod tests {
 
         // Escalated severity: emit.
         let escalated = frigate_event("event-a", "update", "alert", json!(null));
-        assert!(is_emit(&store.decide(
+        assert!(is_emit(&decide_and_commit(
+            &mut store,
             "after.id",
             &renotify,
             RetainStrategy::default(),
@@ -293,7 +386,8 @@ mod tests {
 
         // end_time missing at first sighting: stored as Null.
         let new_event = frigate_event("event-a", "new", "detection", json!(null));
-        assert!(is_emit(&store.decide(
+        assert!(is_emit(&decide_and_commit(
+            &mut store,
             "after.id",
             &renotify,
             RetainStrategy::default(),
@@ -302,7 +396,8 @@ mod tests {
 
         // end_time now present: value -> differs from Null -> emit.
         let with_end = frigate_event("event-a", "update", "detection", json!(1792172909.0));
-        assert!(is_emit(&store.decide(
+        assert!(is_emit(&decide_and_commit(
+            &mut store,
             "after.id",
             &renotify,
             RetainStrategy::default(),
@@ -311,7 +406,8 @@ mod tests {
 
         // end_time back to missing: value -> missing -> emit.
         let end_removed = frigate_event("event-a", "update", "detection", json!(null));
-        assert!(is_emit(&store.decide(
+        assert!(is_emit(&decide_and_commit(
+            &mut store,
             "after.id",
             &renotify,
             RetainStrategy::default(),
@@ -320,7 +416,8 @@ mod tests {
 
         // Repeating the missing state: suppress.
         assert!(matches!(
-            reason_of(&store.decide(
+            reason_of(&decide_and_commit(
+                &mut store,
                 "after.id",
                 &renotify,
                 RetainStrategy::default(),
@@ -335,9 +432,16 @@ mod tests {
         let mut store = EventStore::default();
         let renotify = paths(&["after.severity"]);
         let first = frigate_event("event-a", "new", "detection", json!(null));
-        store.decide("after.id", &renotify, RetainStrategy::First, &first);
+        decide_and_commit(
+            &mut store,
+            "after.id",
+            &renotify,
+            RetainStrategy::First,
+            &first,
+        );
         let second = frigate_event("event-a", "update", "alert", json!(null));
-        assert!(is_emit(&store.decide(
+        assert!(is_emit(&decide_and_commit(
+            &mut store,
             "after.id",
             &renotify,
             RetainStrategy::First,
@@ -354,9 +458,21 @@ mod tests {
         let mut store = EventStore::default();
         let renotify = paths(&["after.severity"]);
         let first = frigate_event("event-a", "new", "detection", json!(null));
-        store.decide("after.id", &renotify, RetainStrategy::Last, &first);
+        decide_and_commit(
+            &mut store,
+            "after.id",
+            &renotify,
+            RetainStrategy::Last,
+            &first,
+        );
         let second = frigate_event("event-a", "update", "alert", json!(null));
-        store.decide("after.id", &renotify, RetainStrategy::Last, &second);
+        decide_and_commit(
+            &mut store,
+            "after.id",
+            &renotify,
+            RetainStrategy::Last,
+            &second,
+        );
         assert_eq!(
             store.entries["event-a"].payload["after"]["severity"],
             json!("alert")
@@ -368,13 +484,25 @@ mod tests {
         let mut store = EventStore::default();
         let renotify = paths(&["after.severity"]);
         let first = frigate_event("event-a", "new", "detection", json!(null));
-        store.decide("after.id", &renotify, RetainStrategy::Last, &first);
+        decide_and_commit(
+            &mut store,
+            "after.id",
+            &renotify,
+            RetainStrategy::Last,
+            &first,
+        );
         // Same severity, different camera field: suppressed; last_values must
         // still describe the last *notified* state.
         let suppressed = frigate_event("event-a", "update", "detection", json!(1792172909.0));
         assert!(
-            reason_of(&store.decide("after.id", &renotify, RetainStrategy::Last, &suppressed))
-                .is_some()
+            reason_of(&decide_and_commit(
+                &mut store,
+                "after.id",
+                &renotify,
+                RetainStrategy::Last,
+                &suppressed
+            ))
+            .is_some()
         );
         assert_eq!(
             store.entries["event-a"].payload["after"]["severity"],
@@ -383,16 +511,104 @@ mod tests {
     }
 
     #[test]
+    fn decide_does_not_mutate_store() {
+        let mut store = EventStore::default();
+        let renotify = paths(&["after.severity"]);
+        let payload = frigate_event("event-a", "new", "detection", json!(null));
+        let key = key_at(&payload, "after.id");
+
+        // decide on an empty store changes nothing.
+        let decision = store.decide(key.as_deref(), &renotify, RetainStrategy::Last, &payload);
+        assert!(is_emit(&decision));
+        assert!(store.entries.is_empty());
+
+        store.commit(&decision, &renotify, &payload);
+
+        // A re-emit decision (severity changed) must not refresh stored state
+        // until commit runs.
+        let escalated = frigate_event("event-a", "update", "alert", json!(null));
+        let key = key_at(&escalated, "after.id");
+        let decision = store.decide(key.as_deref(), &renotify, RetainStrategy::Last, &escalated);
+        assert!(is_emit(&decision));
+        assert_eq!(
+            store.entries["event-a"].last_values["after.severity"],
+            json!("detection")
+        );
+        assert_eq!(
+            store.entries["event-a"].payload["after"]["severity"],
+            json!("detection")
+        );
+
+        store.commit(&decision, &renotify, &escalated);
+        assert_eq!(
+            store.entries["event-a"].last_values["after.severity"],
+            json!("alert")
+        );
+        assert_eq!(
+            store.entries["event-a"].payload["after"]["severity"],
+            json!("alert")
+        );
+    }
+
+    #[test]
+    fn commit_on_unresolved_key_changes_nothing() {
+        let mut store = EventStore::default();
+        let payload = frigate_event("event-a", "new", "detection", json!(null));
+        let decision = store.decide(None, &paths(&[]), RetainStrategy::Last, &payload);
+        assert!(matches!(
+            &decision,
+            EmitDecision::Emit {
+                commit: EmitCommit::Unresolved
+            }
+        ));
+        store.commit(&decision, &paths(&[]), &payload);
+        assert!(store.entries.is_empty());
+    }
+
+    #[test]
+    fn forget_removes_entry() {
+        let mut store = EventStore::default();
+        let renotify: Vec<String> = Vec::new();
+        let payload = frigate_event("event-a", "new", "detection", json!(null));
+        decide_and_commit(
+            &mut store,
+            "after.id",
+            &renotify,
+            RetainStrategy::Last,
+            &payload,
+        );
+        assert!(store.entries.contains_key("event-a"));
+
+        store.forget("event-a");
+        assert!(!store.entries.contains_key("event-a"));
+
+        // Unknown keys are a no-op.
+        store.forget("does-not-exist");
+
+        // After forgetting, the next sighting counts as a first sighting.
+        let decision = store.decide(Some("event-a"), &renotify, RetainStrategy::Last, &payload);
+        assert!(matches!(
+            &decision,
+            EmitDecision::Emit {
+                commit: EmitCommit::Insert { .. }
+            }
+        ));
+    }
+
+    #[test]
     fn missing_event_key_path_fails_open_without_entry() {
         let mut store = EventStore::default();
         let payload = frigate_event("event-a", "new", "detection", json!(null));
+        let key = key_at(&payload, "after.nonexistent");
+        assert!(key.is_none());
         let decision = store.decide(
-            "after.nonexistent",
+            key.as_deref(),
             &paths(&[]),
             RetainStrategy::default(),
             &payload,
         );
         assert!(is_emit(&decision));
+        store.commit(&decision, &paths(&[]), &payload);
         assert!(store.entries.is_empty());
     }
 
@@ -402,13 +618,25 @@ mod tests {
         let renotify: Vec<String> = Vec::new();
         for i in 0..MAX_TRACKED_KEYS {
             let payload = frigate_event(&format!("event-{i:05}"), "new", "detection", json!(null));
-            store.decide("after.id", &renotify, RetainStrategy::default(), &payload);
+            decide_and_commit(
+                &mut store,
+                "after.id",
+                &renotify,
+                RetainStrategy::default(),
+                &payload,
+            );
         }
         assert_eq!(store.entries.len(), MAX_TRACKED_KEYS);
         assert!(store.entries.contains_key("event-00000"));
 
         let overflow = frigate_event("event-overflow", "new", "detection", json!(null));
-        store.decide("after.id", &renotify, RetainStrategy::default(), &overflow);
+        decide_and_commit(
+            &mut store,
+            "after.id",
+            &renotify,
+            RetainStrategy::default(),
+            &overflow,
+        );
         assert_eq!(store.entries.len(), MAX_TRACKED_KEYS);
         assert!(!store.entries.contains_key("event-00000"));
         assert!(store.entries.contains_key("event-overflow"));
@@ -430,7 +658,7 @@ mod tests {
         ];
         let outcomes: Vec<EmitDecision> = events
             .iter()
-            .map(|payload| store.decide(key, &renotify, retain, payload))
+            .map(|payload| decide_and_commit(&mut store, key, &renotify, retain, payload))
             .collect();
         let emitted: Vec<bool> = outcomes.iter().map(is_emit).collect();
         assert_eq!(emitted, vec![true, false, true, false, true]);

@@ -3,6 +3,7 @@
 //! lookups.
 
 use serde_json::Value;
+use tracing::warn;
 
 /// One segment of a dotted path.
 #[derive(Debug)]
@@ -49,11 +50,11 @@ pub fn validate_path(path: &str) -> Result<(), String> {
         .ok_or_else(|| format!("invalid path: {path:?}"))
 }
 
-/// Extract the value at a dotted path from a JSON payload.
+/// Return a reference to the value at a dotted path in a JSON payload.
 ///
 /// Returns `None` for malformed paths, missing intermediates, missing leaves,
 /// and non-object/non-array steps.
-pub fn extract_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+pub fn value_at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     let segments = parse_path(path)?;
     let mut current = value;
     for segment in &segments {
@@ -65,6 +66,44 @@ pub fn extract_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     Some(current)
 }
 
+/// Resolve a dotted path and coerce the value at it to a string key.
+///
+/// Coercion rules:
+/// - String values are used as-is.
+/// - Numbers and booleans are stringified (e.g. `42` → `"42"`,
+///   `true` → `"true"`).
+/// - Objects, arrays, and `null` values return `None` and log a `warn!`.
+///   An object-valued (or array-valued) event key is a configuration error;
+///   silently stringifying it caused silent dedup failure, so it is rejected
+///   instead.
+///
+/// A path that does not resolve (or is malformed) also returns `None` and
+/// logs a `warn!`.
+pub fn key_at(value: &Value, path: &str) -> Option<String> {
+    match value_at(value, path) {
+        None => {
+            warn!("event key path {path:?} did not resolve in payload");
+            None
+        }
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::Bool(b)) => Some(b.to_string()),
+        Some(other) => {
+            let kind = match other {
+                Value::Object(_) => "object",
+                Value::Array(_) => "array",
+                Value::Null => "null",
+                _ => unreachable!("scalar variants handled above"),
+            };
+            warn!(
+                "event key path {path:?} resolved to a non-scalar JSON value \
+                 ({kind}); it cannot be used as a dedup key"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,7 +113,7 @@ mod tests {
     fn extract_simple_path() {
         let value = json!({ "after": { "id": "1792172898.843291-4hxi8f" } });
         assert_eq!(
-            extract_path(&value, "after.id"),
+            value_at(&value, "after.id"),
             Some(&json!("1792172898.843291-4hxi8f"))
         );
     }
@@ -83,7 +122,7 @@ mod tests {
     fn extract_nested_path() {
         let value = json!({ "after": { "data": { "objects": ["bird"] } } });
         assert_eq!(
-            extract_path(&value, "after.data.objects"),
+            value_at(&value, "after.data.objects"),
             Some(&json!(["bird"]))
         );
     }
@@ -98,7 +137,7 @@ mod tests {
             },
         });
         assert_eq!(
-            extract_path(&value, "after.data.detections[0]"),
+            value_at(&value, "after.data.detections[0]"),
             Some(&json!("1792172898.045754-qydnh4"))
         );
     }
@@ -106,33 +145,68 @@ mod tests {
     #[test]
     fn extract_missing_intermediate() {
         let value = json!({ "after": {} });
-        assert_eq!(extract_path(&value, "after.nope.id"), None);
+        assert_eq!(value_at(&value, "after.nope.id"), None);
     }
 
     #[test]
     fn extract_missing_leaf() {
         let value = json!({ "after": { "id": "abc" } });
-        assert_eq!(extract_path(&value, "after.severity"), None);
+        assert_eq!(value_at(&value, "after.severity"), None);
     }
 
     #[test]
     fn extract_non_object_or_array_step() {
-        assert_eq!(extract_path(&json!("plain string"), "a"), None);
-        assert_eq!(extract_path(&json!({ "a": {} }), "a[0]"), None);
-        assert_eq!(extract_path(&json!({ "a": [1] }), "a[0].b"), None);
+        assert_eq!(value_at(&json!("plain string"), "a"), None);
+        assert_eq!(value_at(&json!({ "a": {} }), "a[0]"), None);
+        assert_eq!(value_at(&json!({ "a": [1] }), "a[0].b"), None);
     }
 
     #[test]
     fn extract_rejects_malformed_paths() {
         let value = json!({ "a": { "b": [1, 2] } });
-        assert_eq!(extract_path(&value, ""), None);
-        assert_eq!(extract_path(&value, "a..b"), None);
-        assert_eq!(extract_path(&value, "a[b]"), None);
-        assert_eq!(extract_path(&value, "a[1"), None);
-        assert_eq!(extract_path(&value, "a[]"), None);
-        assert_eq!(extract_path(&value, "a[-1]"), None);
-        assert_eq!(extract_path(&value, "a[0][1]"), None);
-        assert_eq!(extract_path(&value, "[0]"), None);
+        assert_eq!(value_at(&value, ""), None);
+        assert_eq!(value_at(&value, "a..b"), None);
+        assert_eq!(value_at(&value, "a[b]"), None);
+        assert_eq!(value_at(&value, "a[1"), None);
+        assert_eq!(value_at(&value, "a[]"), None);
+        assert_eq!(value_at(&value, "a[-1]"), None);
+        assert_eq!(value_at(&value, "a[0][1]"), None);
+        assert_eq!(value_at(&value, "[0]"), None);
+    }
+
+    #[test]
+    fn key_at_coerces_scalars() {
+        let value = json!({
+            "s": "abc",
+            "i": 42,
+            "f": 1792172900.5,
+            "t": true,
+            "falsy": false,
+        });
+        assert_eq!(key_at(&value, "s").as_deref(), Some("abc"));
+        assert_eq!(key_at(&value, "i").as_deref(), Some("42"));
+        assert_eq!(key_at(&value, "f").as_deref(), Some("1792172900.5"));
+        assert_eq!(key_at(&value, "t").as_deref(), Some("true"));
+        assert_eq!(key_at(&value, "falsy").as_deref(), Some("false"));
+    }
+
+    #[test]
+    fn key_at_rejects_composite_and_null_values() {
+        let value = json!({
+            "obj": { "id": "1" },
+            "arr": [1, 2],
+            "nil": null,
+        });
+        assert_eq!(key_at(&value, "obj"), None);
+        assert_eq!(key_at(&value, "arr"), None);
+        assert_eq!(key_at(&value, "nil"), None);
+    }
+
+    #[test]
+    fn key_at_returns_none_for_unresolvable_paths() {
+        let value = json!({ "after": { "id": "abc" } });
+        assert_eq!(key_at(&value, "after.missing"), None);
+        assert_eq!(key_at(&value, "a..b"), None);
     }
 
     #[test]
