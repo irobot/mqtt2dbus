@@ -128,6 +128,11 @@ base_url = "https://{{ env('DOMAIN') }}"   # rendered at startup
 
 #### `[[topics]]`
 
+The same fields are available in the Home Manager module as
+`services.mqtt2dbus.topics` (camelCase names, e.g. `appName` for `app_name`),
+where they are type-checked at eval time — see
+[Defining topics in Nix](#defining-topics-in-nix).
+
 | Field         | Required | Description                                                                                                                                                                                                        |
 | ------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `match`       | yes      | MQTT topic pattern (exact or trailing `/#`)                                                                                                                                                                        |
@@ -207,6 +212,11 @@ args    = ["{{ stream_url }}", "--no-video"]
 
 #### `[mqtt]`
 
+The same fields are available in the Home Manager module as
+`services.mqtt2dbus.mqtt` (camelCase names for `[mqtt.tls]` fields, e.g.
+`caCert` for `ca_cert`), plus a Nix-only `passwordFile` — see
+[Defining topics in Nix](#defining-topics-in-nix).
+
 | Field      | Required | Default                                                        | Description                     |
 | ---------- | -------- | -------------------------------------------------------------- | ------------------------------- |
 | `host`     | yes      | —                                                              | Host (must be non-empty)        |
@@ -249,7 +259,7 @@ config load time) to read environment variables:
 ```
 
 If the variable is not set, `env()` returns undefined (renders as an empty
-string), so the `default` filter works naturally.
+string), so the `default` filter works as expected.
 
 A `read()` function is available to read file contents from disk (trailing
 newline trimmed). Useful for referencing secrets exposed as files by sops,
@@ -368,6 +378,7 @@ Enable the systemd user service via the bundled Home Manager module:
     mqtt = {
       host = "localhost";           # optional; overrides [mqtt].host in config
       port = 1883;                  # optional; overrides [mqtt].port in config
+      # passwordFile = "/run/secrets/mqtt_pass";  # Nix-only; serialized as a read() template
       tls = {                       # optional; enables TLS when set
         caCert = "/etc/ssl/certs/ca.pem";
         cert   = "/etc/ssl/certs/client.pem";    # rustls build only
@@ -431,11 +442,18 @@ services.mqtt2dbus = {
 ```
 
 Each topic supports the same fields as `[[topics]]` in TOML (field names use
-camelCase in Nix, e.g. `appName` instead of `app_name`). Each action has either
-a `url` or a `command` (not both), with optional `args` for commands. Dedup
-fields map to `eventKey`, `renotifyOn` (list of paths), and `retain`
-(`"first"`/`"last"`); the module asserts that `renotifyOn`/`retain` require
-`eventKey` at eval time.
+camelCase in Nix, e.g. `appName` instead of `app_name`); the per-option
+descriptions mirror the TOML field tables above. Topics and actions are typed
+submodules: field types and defaults are checked at eval time and unknown
+fields are rejected. Each action must have exactly one of `url` or `command`
+(`args` is only allowed with `command`), and `renotifyOn`/`retain` require
+`eventKey`.
+
+The `mqtt` option is likewise a typed submodule mirroring `[mqtt]` and
+`[mqtt.tls]` (camelCase names), plus the Nix-only `passwordFile`, which is
+serialized into the generated config as a `read()` template. `null` values are
+omitted from the generated config, leaving the corresponding daemon defaults
+in effect.
 
 ### Settings override
 

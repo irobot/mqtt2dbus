@@ -6,133 +6,298 @@
 }: let
   cfg = config.services.mqtt2dbus;
 
+  # The submodules below declare no freeformType, so unknown attributes are
+  # rejected at eval time, matching the daemon's deny_unknown_fields schemas.
+
+  # Action button: `label` plus exactly one of the untagged Action variants
+  # (`url` or `command`).
+  actionModule = lib.types.submodule {
+    options = {
+      label = lib.mkOption {
+        type = lib.types.str;
+        description = "Button label (minijinja template rendered per message).";
+      };
+      url = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          URL opened via xdg-open (minijinja template). Must use the http or
+          https scheme (enforced by the daemon at runtime). Mutually
+          exclusive with command.
+        '';
+      };
+      command = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Program spawned without a shell. Static string, never rendered
+          through templates. Mutually exclusive with url.
+        '';
+      };
+      args = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Command arguments (each entry a minijinja template). Only allowed with command.";
+      };
+    };
+  };
+
+  # Topic rule; mirrors the Rust Topic schema.
+  topicModule = lib.types.submodule {
+    options = {
+      match = lib.mkOption {
+        type = lib.types.str;
+        description = "MQTT topic pattern: exact match or trailing '/#' wildcard.";
+      };
+      title = lib.mkOption {
+        type = lib.types.str;
+        description = "Notification title (minijinja template).";
+      };
+      body = lib.mkOption {
+        type = lib.types.str;
+        description = "Notification body (minijinja template).";
+      };
+      image = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Image URL fetched as thumbnail (minijinja template). null omits it from the generated config.";
+      };
+      appName = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "App name shown in the notification center. null uses the daemon default (\"mqtt2dbus\").";
+      };
+      icon = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Freedesktop icon theme name or file URI. null uses the daemon default.";
+      };
+      eventKey = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Dotted JSON path identifying duplicate events (not a template). null disables deduplication.";
+      };
+      renotifyOn = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Dotted JSON paths; a suppressed message re-notifies when any of these changes value. Requires eventKey.";
+      };
+      retain = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum ["first" "last"]);
+        default = null;
+        description = "Payload retained per event key: \"first\" or \"last\". null means the daemon default (\"last\"). Requires eventKey.";
+      };
+      actions = lib.mkOption {
+        type = lib.types.listOf actionModule;
+        default = [];
+        description = "Action buttons.";
+      };
+    };
+  };
+
+  # Mirrors the Rust TlsSettings schema. cert/key exist only in rustls builds
+  # and pkcs12/pkcs12Password only in native-tls builds, but all fields are
+  # accepted here because `package` may override `tlsBackend`; a
+  # backend-mismatched field is rejected by the daemon at config load.
+  mqttTlsModule = lib.types.submodule {
+    options = {
+      caCert = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Path to a CA certificate (PEM). Required when any other TLS field is set.";
+      };
+      cert = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Client certificate chain (PEM); rustls backend only. Must pair with key.";
+      };
+      key = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Client private key (PEM); rustls backend only. Must pair with cert.";
+      };
+      pkcs12 = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "PKCS12 identity file (DER); native-tls backend only. Mutually exclusive with cert/key.";
+      };
+      pkcs12Password = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Password for the PKCS12 file; native-tls backend only. Required when pkcs12 is set.";
+      };
+    };
+  };
+
+  # Mirrors the Rust MqttSettings schema, plus the Nix-only passwordFile
+  # (serialized as a minijinja read() template).
+  mqttModule = lib.types.submodule {
+    options = {
+      host = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "MQTT broker host. Rendered as a minijinja template at config load. null omits it.";
+      };
+      port = lib.mkOption {
+        type = lib.types.nullOr lib.types.port;
+        default = null;
+        description = "Broker port; defaults to 1883, or 8883 when TLS is active. null omits it.";
+      };
+      username = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Auth username. Rendered as a minijinja template at config load. null omits it.";
+      };
+      password = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Auth password. Rendered as a minijinja template at config load. Mutually exclusive with passwordFile.";
+      };
+      passwordFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Path to a file containing the password; serialized into the
+          generated config as a minijinja read() template, read by the daemon
+          at startup on the host running the service. Must be an absolute
+          path and must not contain a single quote. Mutually exclusive with
+          password. Existence is not checked at evaluation time: the file
+          lives on the service host, not necessarily on the eval host, and
+          pathExists is unreliable for out-of-store paths under the pure
+          evaluation flake commands enforce.
+        '';
+      };
+      tls = lib.mkOption {
+        type = lib.types.nullOr mqttTlsModule;
+        default = null;
+        description = "TLS settings. Setting any field enables TLS mode in the daemon.";
+      };
+    };
+  };
+
+  # `assertions` is declared only at the root of a module system; submodules
+  # are separate module systems and cannot define it. Cross-field checks for
+  # submodule values therefore live in these helpers, called from the
+  # top-level `config.assertions` below.
+  actionAssertions = action: [
+    {
+      message = "mqtt2dbus: each action must have exactly one of 'url' or 'command'";
+      assertion = (action.url != null) != (action.command != null);
+    }
+    {
+      message = "mqtt2dbus: action 'args' is only allowed with 'command'";
+      assertion = action.command != null || action.args == [];
+    }
+  ];
+
+  topicAssertions = topic: [
+    {
+      message = "mqtt2dbus: topic 'renotifyOn' requires 'eventKey'";
+      assertion = topic.renotifyOn == [] || topic.eventKey != null;
+    }
+    {
+      message = "mqtt2dbus: topic 'retain' requires 'eventKey'";
+      assertion = topic.retain == null || topic.eventKey != null;
+    }
+  ];
+
+  mqttTlsAssertions = tls: [
+    {
+      # An entirely empty tls attrset is allowed and omitted from the
+      # generated config; caCert is required as soon as any field is set.
+      message = "mqtt2dbus: mqtt.tls.caCert is required when any TLS field is set";
+      assertion =
+        tls.caCert
+        != null
+        || lib.all (v: v == null) [tls.cert tls.key tls.pkcs12 tls.pkcs12Password];
+    }
+    {
+      message = "mqtt2dbus: mqtt.tls.cert and mqtt.tls.key must both be set or both absent";
+      assertion = (tls.cert != null) == (tls.key != null);
+    }
+    {
+      message = "mqtt2dbus: mqtt.tls.pkcs12 is mutually exclusive with cert/key";
+      assertion = tls.pkcs12 == null || (tls.cert == null && tls.key == null);
+    }
+    {
+      message = "mqtt2dbus: mqtt.tls.pkcs12Password is required when pkcs12 is set";
+      assertion = tls.pkcs12 == null || tls.pkcs12Password != null;
+    }
+  ];
+
+  # passwordFile is deliberately not checked for existence: it is read at
+  # daemon startup on the service host, and pathExists returns false for
+  # out-of-store paths under the pure evaluation flake commands enforce.
+  # Only string properties are verified here, which hold under any purity.
+  mqttAssertions = m:
+    [
+      {
+        message = "mqtt2dbus: mqtt.password and mqtt.passwordFile are mutually exclusive";
+        assertion = m.password == null || m.passwordFile == null;
+      }
+      {
+        message = "mqtt2dbus: mqtt.passwordFile must be an absolute path";
+        assertion = m.passwordFile == null || lib.hasPrefix "/" m.passwordFile;
+      }
+      {
+        message = "mqtt2dbus: mqtt.passwordFile must not contain a single quote (it is interpolated into a minijinja template)";
+        assertion = m.passwordFile == null || !lib.strings.hasInfix "'" m.passwordFile;
+      }
+    ]
+    ++ lib.optionals (m.tls != null) (mqttTlsAssertions m.tls);
+
   effectivePackage =
-    if cfg.package != null then cfg.package
+    if cfg.package != null
+    then cfg.package
     else lib.getAttr cfg.tlsBackend cfg.backendPackages;
 
-  mqttAssertions = m: [
-    {
-      msg = "mqtt2dbus: mqtt.password and mqtt.passwordFile are mutually exclusive";
-      assertion = !(m ? password && m ? passwordFile);
-    }
-    {
-      msg = "mqtt2dbus: mqtt.passwordFile does not exist on the build host";
-      assertion = !(m ? passwordFile) || (lib.isString m.passwordFile && builtins.pathExists m.passwordFile);
-    }
-    {
-      msg = "mqtt2dbus: mqtt.passwordFile must not contain a single quote (it is interpolated into a minijinja template)";
-      assertion = !(m ? passwordFile) || (lib.isString m.passwordFile && !lib.strings.hasInfix "'" m.passwordFile);
-    }
-    {
-      msg = "mqtt2dbus: mqtt.port must be an integer";
-      assertion = !(m ? port) || lib.isInt m.port;
-    }
-    {
-      msg = "mqtt2dbus: mqtt fields must not be null; omit the field instead";
-      assertion = lib.all (_: v: v != null) (lib.attrValues m);
-    }
-    {
-      msg = "mqtt2dbus: mqtt.tls.caCert is required when any other TLS field is set";
-      assertion = !(m ? tls) || (m.tls == {}) || m.tls.caCert != null;
-    }
-    {
-      msg = "mqtt2dbus: mqtt.tls.cert and mqtt.tls.key must both be set or both absent";
-      assertion = !(m ? tls) || ((m.tls.cert or null) == null) == ((m.tls.key or null) == null);
-    }
-    {
-      msg = "mqtt2dbus: mqtt.tls.pkcs12 is mutually exclusive with cert/key";
-      assertion = !(m ? tls) || (m.tls.pkcs12 or null) == null || ((m.tls.cert or null) == null && (m.tls.key or null) == null);
-    }
-    {
-      msg = "mqtt2dbus: mqtt.tls.pkcs12Password is required when pkcs12 is set";
-      assertion = !(m ? tls) || (m.tls.pkcs12 or null) == null || m.tls.pkcs12Password != null;
-    }
-  ];
-
-  assertTopic = t:
-    lib.isString (t.match or null)
-    && lib.isString (t.title or null)
-    && lib.isString (t.body or null)
-    && ((t.image or null) == null || lib.isString t.image)
-    && ((t.appName or null) == null || lib.isString t.appName)
-    && ((t.icon or null) == null || lib.isString t.icon)
-    && lib.isList (t.actions or [])
-    && ((t.eventKey or null) == null || lib.isString t.eventKey)
-    && lib.isList (t.renotifyOn or [])
-    && lib.all lib.isString (t.renotifyOn or [])
-    && ((t.retain or null) == null || lib.elem t.retain ["first" "last"])
-    && ((t.renotifyOn or []) == [] || (t.eventKey or null) != null)
-    && ((t.retain or null) == null || (t.eventKey or null) != null);
-
-  assertAction = a:
-    lib.isString (a.label or null)
-    && ((a.url or null) == null || lib.isString a.url)
-    && ((a.command or null) == null || lib.isString a.command)
-    && lib.isList (a.args or []);
-
-  topicAssertions = topics: [
-    {
-      msg = "mqtt2dbus: each topic must have string 'match', 'title', 'body'; optional 'image'/'appName'/'icon'/'eventKey' are string or null; 'renotifyOn' is a list of strings; 'retain' is 'first' or 'last'; 'actions' is a list; 'renotifyOn' and 'retain' require 'eventKey'";
-      assertion = lib.all assertTopic topics;
-    }
-    {
-      msg = "mqtt2dbus: each action must have string 'label'; 'url'/'command' are string or null; 'args' is a list";
-      assertion = lib.all (t: lib.all assertAction (t.actions or [])) topics;
-    }
-    {
-      msg = "mqtt2dbus: each action must have exactly one of 'url' or 'command'; 'args' is only allowed with 'command'";
-      assertion = lib.all (topic:
-        lib.all (
-          action: let
-            hasUrl = (action.url or null) != null;
-            hasCmd = (action.command or null) != null;
-          in
-            (hasUrl != hasCmd) && (!hasUrl || (action.args or []) == [])
-        ) (topic.actions or []))
-      topics;
-    }
-  ];
-
+  # Option defaults guarantee every key exists; null values and empty lists
+  # are omitted so the generated JSON matches the daemon's serde defaults.
   serializeAction = action:
-    (lib.optionalAttrs ((action.url or null) != null) {url = action.url;})
-    // (lib.optionalAttrs ((action.command or null) != null) {command = action.command;})
-    // (lib.optionalAttrs ((action.args or []) != []) {args = action.args;})
+    (lib.optionalAttrs (action.url != null) {url = action.url;})
+    // (lib.optionalAttrs (action.command != null) {command = action.command;})
+    // (lib.optionalAttrs (action.args != []) {args = action.args;})
     // {label = action.label;};
 
   serializeTopic = topic:
-    (lib.optionalAttrs ((topic.image or null) != null) {image = topic.image;})
-    // (lib.optionalAttrs ((topic.appName or null) != null) {app_name = topic.appName;})
-    // (lib.optionalAttrs ((topic.icon or null) != null) {icon = topic.icon;})
-    // (lib.optionalAttrs ((topic.eventKey or null) != null) {event_key = topic.eventKey;})
-    // (lib.optionalAttrs ((topic.renotifyOn or []) != []) {renotify_on = topic.renotifyOn;})
-    // (lib.optionalAttrs ((topic.retain or null) != null) {retain = topic.retain;})
+    (lib.optionalAttrs (topic.image != null) {image = topic.image;})
+    // (lib.optionalAttrs (topic.appName != null) {app_name = topic.appName;})
+    // (lib.optionalAttrs (topic.icon != null) {icon = topic.icon;})
+    // (lib.optionalAttrs (topic.eventKey != null) {event_key = topic.eventKey;})
+    // (lib.optionalAttrs (topic.renotifyOn != []) {renotify_on = topic.renotifyOn;})
+    // (lib.optionalAttrs (topic.retain != null) {retain = topic.retain;})
     // {
       match = topic.match;
       title = topic.title;
       body = topic.body;
-      actions = map serializeAction (topic.actions or []);
+      actions = map serializeAction topic.actions;
     };
 
   # Map Nix option names to config field names. passwordFile uses the
   # minijinja read() template since MqttSettings.password is rendered at load time.
-  serializeMqtt = m:
+  serializeMqtt = m: let
+    tlsJson =
+      if m.tls == null
+      then {}
+      else
+        lib.filterAttrs (_: v: v != null) {
+          ca_cert = m.tls.caCert;
+          cert = m.tls.cert;
+          key = m.tls.key;
+          pkcs12 = m.tls.pkcs12;
+          pkcs12_password = m.tls.pkcs12Password;
+        };
+  in
     (lib.filterAttrs (_: v: v != null) {
-      host = m.host or null;
-      port = m.port or null;
-      username = m.username or null;
-      password = m.password or null;
+      host = m.host;
+      port = m.port;
+      username = m.username;
+      password =
+        if m.passwordFile != null
+        then "{{ read('${m.passwordFile}') }}"
+        else m.password;
     })
-    // (lib.optionalAttrs (m ? passwordFile)
-      {password = "{{ read('${m.passwordFile}') }}";})
-    // (lib.optionalAttrs (m ? tls && m.tls != {}) {
-      tls = lib.filterAttrs (_: v: v != null) {
-        ca_cert         = m.tls.caCert or null;
-        cert            = m.tls.cert or null;
-        key             = m.tls.key or null;
-        pkcs12          = m.tls.pkcs12 or null;
-        pkcs12_password = m.tls.pkcs12Password or null;
-      };
-    });
+    // (lib.optionalAttrs (tlsJson != {}) {tls = tlsJson;});
 
   generatedConfig =
     (lib.optionalAttrs (cfg.topics != []) {topics = map serializeTopic cfg.topics;})
@@ -174,31 +339,24 @@ in {
     };
 
     mqtt = lib.mkOption {
-      type = lib.types.attrs;
+      type = mqttModule;
       default = {};
-      description = "MQTT connection settings. Fields: host, port, username, password, passwordFile, tls (attrset with caCert, cert, key, pkcs12, pkcs12Password).";
+      description = ''
+        MQTT connection settings, serialized into the generated JSON config.
+        Fields mirror the [mqtt] and [mqtt.tls] config-file sections (camelCase
+        names), plus the Nix-only passwordFile; unknown fields are rejected at
+        eval time. null values are omitted from the generated config.
+      '';
     };
 
     topics = lib.mkOption {
-      type = lib.types.listOf lib.types.attrs;
+      type = lib.types.listOf topicModule;
       default = [];
       description = ''
         Topic rules. When non-empty, included in the generated JSON config.
-
-        Each topic is an attrset with:
-        - match (string, required): MQTT topic pattern
-        - title (string, required): Minijinja template
-        - body (string, required): Minijinja template
-        - image (string or null, optional): Minijinja template for image URL
-        - appName (string or null, optional): App name in notification center
-        - icon (string or null, optional): Icon name or file URI
-        - actions (list, optional): List of action attrsets with label, url/command, args
-        - eventKey (string or null, optional): Dotted JSON path identifying duplicate
-          events; the first message per key value notifies, identical repeats are suppressed
-        - renotifyOn (list of strings, optional): Dotted JSON paths; a suppressed message
-          re-notifies when any of these changes value. Requires eventKey
-        - retain (string, optional): "first" or "last" (last); selects which payload is
-          kept per event key. Requires eventKey
+        Fields mirror the [[topics]] and [[topics.actions]] config-file
+        sections (camelCase names, e.g. appName for app_name); unknown fields
+        are rejected at eval time. See each option's description for details.
       '';
     };
 
@@ -209,27 +367,28 @@ in {
     };
   };
 
-  config =
-    {
-      assertions =
-        mqttAssertions cfg.mqtt
-        ++ topicAssertions cfg.topics
-        ++ [
-          {
-            msg = "mqtt2dbus: no package available for tlsBackend '${cfg.tlsBackend}'; set 'package' explicitly or ensure backendPackages contains a '${cfg.tlsBackend}' entry";
-            assertion = !cfg.enable || cfg.package != null || lib.isAttrBy cfg.tlsBackend cfg.backendPackages;
-          }
-        ];
-    }
-    // lib.mkIf cfg.enable {
-      systemd.user.services.mqtt2dbus = {
-        Unit.Description = "Relay notification messages from MQTT to D-Bus";
-        Service.Type = "simple";
-        Service.ExecStart =
-          lib.getExe effectivePackage
-          + lib.optionalString (cfg.configFile != null) " --config-file ${cfg.configFile}"
-          + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
-        Install.WantedBy = ["default.target"];
-      };
+  config = {
+    assertions =
+      mqttAssertions cfg.mqtt
+      ++ lib.concatMap (
+        topic: topicAssertions topic ++ lib.concatMap actionAssertions topic.actions
+      )
+      cfg.topics
+      ++ [
+        {
+          message = "mqtt2dbus: no package available for tlsBackend '${cfg.tlsBackend}'; set 'package' explicitly or ensure backendPackages contains a '${cfg.tlsBackend}' entry";
+          assertion = !cfg.enable || cfg.package != null || (lib.hasAttr cfg.tlsBackend cfg.backendPackages);
+        }
+      ];
+
+    systemd.user.services.mqtt2dbus = lib.mkIf cfg.enable {
+      Unit.Description = "Relay notification messages from MQTT to D-Bus";
+      Service.Type = "simple";
+      Service.ExecStart =
+        lib.getExe effectivePackage
+        + lib.optionalString (cfg.configFile != null) " --config-file ${cfg.configFile}"
+        + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
+      Install.WantedBy = ["default.target"];
     };
+  };
 }
