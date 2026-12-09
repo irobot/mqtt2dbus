@@ -1,3 +1,4 @@
+mod active;
 mod config;
 mod dbus;
 mod emit;
@@ -7,11 +8,7 @@ mod render;
 
 use clap::Parser;
 use config::Cli;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use minijinja::{Environment, Value};
@@ -22,9 +19,10 @@ use tracing::{debug, error, info, warn};
 use zbus::Connection;
 
 use crate::{
+    active::{ActiveEvent, ActiveEvents},
     config::{
-        Config, ResolvedMqtt, ResolvedTls, Topic, load_config_files, resolve_config_paths,
-        topic_matches, validate_tls,
+        Action, Config, ResolvedMqtt, ResolvedTls, RetainStrategy, Topic, load_config_files,
+        resolve_config_paths, topic_matches, validate_tls,
     },
     dbus::{
         NotificationSpec, NotificationsProxy, action_invoked_listener, dispatch_notification,
@@ -33,7 +31,7 @@ use crate::{
     emit::{EmitDecision, EventStore},
     image::fetch_image_as_dbus_hint,
     path::key_at,
-    render::{ExecutableAction, build_environment},
+    render::build_environment,
 };
 
 /// Maximum MQTT packet size in bytes (1 MB), applied to both incoming and
@@ -66,7 +64,7 @@ struct NotificationContext<'a> {
     http: &'a Client,
     runtime: &'a mut TopicRuntime,
     env: &'a Environment<'a>,
-    action_data_map: &'a Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
+    active: &'a Arc<ActiveEvents>,
 }
 
 /// Output of the pure decision phase: everything needed to dispatch a
@@ -77,8 +75,12 @@ struct PreparedNotification {
     pub spec: NotificationSpec,
     /// Rendered image URL to fetch (if the topic rule has one).
     pub image_url: Option<String>,
-    /// Action key → executable mapping for the ActionInvoked handler.
-    pub actions_map: HashMap<String, ExecutableAction>,
+    /// Raw (unrendered) actions keyed by D-Bus action key (`action_{i}`).
+    /// Rendered and validated at click time.
+    pub actions: HashMap<String, Action>,
+    /// Resolved event key, filled in by the caller after key resolution.
+    pub event_key: Option<String>,
+    pub retain: RetainStrategy,
 }
 
 /// Select the rule that handles a message on the given topic. The first
@@ -89,23 +91,22 @@ fn select_rule<'a>(runtimes: &'a mut [TopicRuntime], topic: &str) -> Option<&'a 
         .find(|rt| topic_matches(&rt.rule.pattern, topic))
 }
 
-/// Validate JSON → dedup → render templates → build action structures for a
-/// single, already-selected rule.
+/// Caller-side input handling for a single, already-selected rule: parse,
+/// object check, event-key resolution, dedup, and the observation record
+/// for click-time rendering.
 ///
 /// Returns:
 /// - `Ok(None)` when the message should be silently skipped (non-object JSON,
 ///   or suppressed by the event store).
-/// - `Err` for hard failures (malformed JSON, template rendering errors).
-fn render_notification(
+/// - `Ok(Some((payload, resolved_key)))` to proceed to rendering.
+/// - `Err` for malformed JSON.
+fn handle_payload_input(
     runtime: &mut TopicRuntime,
-    env: &Environment<'_>,
+    active: &ActiveEvents,
     topic: &str,
     payload: &[u8],
-) -> Result<Option<PreparedNotification>> {
-    let TopicRuntime {
-        rule: topic_rule,
-        store,
-    } = runtime;
+) -> Result<Option<(serde_json::Value, Option<String>)>> {
+    let TopicRuntime { rule, store } = runtime;
 
     // Parse and validate JSON payload
     let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
@@ -114,10 +115,7 @@ fn render_notification(
             .chars()
             .take(256)
             .collect();
-        format!(
-            "failed to parse JSON on topic {}. json (truncated): {}",
-            topic, preview
-        )
+        format!("failed to parse JSON on topic {topic}. json (truncated): {preview}")
     })?;
 
     if !json_value.is_object() {
@@ -135,44 +133,63 @@ fn render_notification(
         return Ok(None);
     }
 
+    let resolved_key = rule
+        .event_key
+        .as_ref()
+        .and_then(|path| key_at(&json_value, path));
+
     // Dedup check: runs on the single event-loop task before any spawn,
     // so check-then-act on the store is race-free. A suppressed message skips
     // rendering, image fetch, and D-Bus dispatch entirely.
-    if let Some(event_key) = &topic_rule.event_key {
-        let resolved_key = key_at(&json_value, event_key);
-        let decision = store.decide(
-            resolved_key.as_deref(),
-            &topic_rule.renotify_on,
-            topic_rule.retain_strategy(),
-            &json_value,
-        );
+    if rule.event_key.is_some() {
+        let decision = store.decide(resolved_key.as_deref(), &rule.renotify_on, &json_value);
         // Commit at decision time; not gated on dispatch success.
-        store.commit(&decision, &topic_rule.renotify_on, &json_value);
+        store.commit(&decision, &rule.renotify_on, &json_value);
         if let EmitDecision::Suppress { reason, .. } = &decision {
             debug!(
                 "suppressed duplicate notification on topic '{topic}' \
-                 (event key path {event_key:?}): {reason:?}"
+                 (event key path {:?}): {reason:?}",
+                rule.event_key
             );
             return Ok(None);
         }
     }
 
-    // Build minijinja context (single parse, no double-decode)
-    let template_ctx = minijinja::Value::from(minijinja::value::Serde(json_value));
+    // Record the observation for click-time rendering (`Last` retention
+    // resolves clicks against the newest observed payload). Skipped for
+    // rules without actions: nothing can ever read the recorded payload.
+    if !rule.actions.is_empty()
+        && let Some(key) = &resolved_key
+    {
+        active.record_observation(key, &json_value);
+    }
 
-    // Render templates and validate actions
-    let rendered = topic_rule.render(env, &template_ctx)?;
+    Ok(Some((json_value, resolved_key)))
+}
+
+/// Render templates for an already-validated JSON object and build the
+/// D-Bus spec plus the raw action map. Input handling (parsing, object
+/// check, dedup, key resolution) happens in [`handle_payload_input`].
+fn render_notification(
+    rule: &Topic,
+    env: &Environment<'_>,
+    payload: &serde_json::Value,
+) -> Result<PreparedNotification> {
+    // Build minijinja context (single parse, no double-decode)
+    let template_ctx = minijinja::Value::from(minijinja::value::Serde(payload));
+
+    // Render templates; action payloads stay raw for click time
+    let rendered = rule.render(env, &template_ctx)?;
     tracing::debug!("rendered topic: {:#?}", rendered);
 
-    // Build D-Bus flat action array + action data map simultaneously
+    // Build D-Bus flat action array + raw action map simultaneously
     let mut dbus_actions: Vec<String> = Vec::with_capacity(rendered.actions.len() * 2);
-    let mut actions_map: HashMap<String, ExecutableAction> =
-        HashMap::with_capacity(rendered.actions.len());
+    let mut actions: HashMap<String, Action> = HashMap::with_capacity(rendered.actions.len());
 
     for (i, ra) in rendered.actions.iter().enumerate() {
         let key = format!("action_{i}");
         dbus_actions.extend([key.clone(), ra.label.clone()]);
-        actions_map.insert(key, ra.executable.clone());
+        actions.insert(key, ra.action.clone());
     }
 
     // Build the spec (image_data filled later by I/O task)
@@ -185,23 +202,31 @@ fn render_notification(
         actions: dbus_actions,
     };
 
-    Ok(Some(PreparedNotification {
+    Ok(PreparedNotification {
         spec,
         image_url: rendered.image,
-        actions_map,
-    }))
+        actions,
+        // event_key is resolved by the caller (handle_payload_input).
+        event_key: None,
+        retain: rule.retain_strategy(),
+    })
 }
 
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
-    let Some(prepared) = render_notification(ctx.runtime, ctx.env, ctx.topic, ctx.payload)? else {
+    let Some((json_value, resolved_key)) =
+        handle_payload_input(ctx.runtime, ctx.active, ctx.topic, ctx.payload)?
+    else {
         return Ok(());
     };
+
+    let mut prepared = render_notification(&ctx.runtime.rule, ctx.env, &json_value)?;
+    prepared.event_key = resolved_key;
 
     // fetch image + dispatch D-Bus notification
     let bus = Arc::clone(ctx.bus);
     let http = (*ctx.http).clone();
-    let action_data_map = Arc::clone(ctx.action_data_map);
+    let active = Arc::clone(ctx.active);
     tokio::spawn(async move {
         let Ok(proxy) = NotificationsProxy::new(&bus).await else {
             error!("failed to create D-Bus proxy");
@@ -228,15 +253,20 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             return;
         };
         info!("dbus notification sent, id={id}");
-        action_data_map
-            .lock()
-            .map(|mut guard| guard.insert(id, prepared.actions_map))
-            .inspect_err(|e| {
-                warn!(
-                    "action data map is poisoned; dropping action registration for notification id={id}: {e}"
-                );
-            })
-            .ok();
+        // Register actions only for notifications that have them; topics
+        // without actions drop the payload snapshot here. The dispatch
+        // payload is moved, never cloned, into the registry.
+        if !prepared.actions.is_empty() {
+            active.insert(
+                id,
+                ActiveEvent {
+                    event_key: prepared.event_key,
+                    payload: json_value,
+                    actions: prepared.actions,
+                    retain: prepared.retain,
+                },
+            );
+        }
     });
 
     Ok(())
@@ -434,7 +464,8 @@ async fn main() -> Result<()> {
         anyhow::bail!("config contains no topic rules; add at least one [[topics]] entry");
     }
 
-    env.add_global("settings", Value::from(minijinja::value::Serde(settings)));
+    let settings_value = Value::from(minijinja::value::Serde(settings.clone()));
+    env.add_global("settings", settings_value.clone());
 
     // Connect to the D-Bus session bus
     info!("Connecting to D-Bus session bus...");
@@ -466,10 +497,8 @@ async fn main() -> Result<()> {
         .redirect(Policy::none())
         .build()?;
 
-    let action_data_map = Arc::new(Mutex::new(
-        HashMap::<u32, HashMap<String, ExecutableAction>>::new(),
-    ));
-    let action_data_map_clone = action_data_map.clone();
+    let active = Arc::new(ActiveEvents::default());
+    let active_for_event_loop = Arc::clone(&active);
 
     // Clone client to be able to resubscribe on reconnect.
     let mqtt_client = client.clone();
@@ -479,7 +508,7 @@ async fn main() -> Result<()> {
 
     // Spawn the MQTT event loop in a background task
     tokio::spawn(async move {
-        let action_data_map = action_data_map_clone;
+        let active = active_for_event_loop;
 
         // Dedup state is confined to this task: payloads are processed
         // sequentially here, so no Arc/Mutex is needed. State is lost on
@@ -538,7 +567,7 @@ async fn main() -> Result<()> {
                         http: &http,
                         runtime,
                         env: &env,
-                        action_data_map: &action_data_map,
+                        active: &active,
                     };
 
                     if let Err(e) = handle_mqtt_payload(ctx).await {
@@ -561,19 +590,27 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Click-time rendering gets its own environment from the shared factory;
+    // env()/read() results can differ between dispatch and click by design.
+    let click_env = {
+        let mut click_env = build_environment();
+        click_env.add_global("settings", settings_value);
+        click_env
+    };
+
     // Spawn D-Bus signal listener tasks
     {
         let bus = bus.clone();
-        let action_data_map = action_data_map.clone();
+        let active = Arc::clone(&active);
         tokio::spawn(async move {
-            match action_invoked_listener(bus, action_data_map).await {
+            match action_invoked_listener(bus, active, click_env).await {
                 Ok(()) => info!("action_invoked_listener exited (stream ended)"),
                 Err(e) => error!("action_invoked_listener exited: {e:#}"),
             }
         });
     }
     tokio::spawn(async move {
-        match notification_closed_listener(bus, action_data_map).await {
+        match notification_closed_listener(bus, active).await {
             Ok(()) => info!("notification_closed_listener exited (stream ended)"),
             Err(e) => error!("notification_closed_listener exited: {e:#}"),
         }
@@ -593,14 +630,19 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use minijinja::Environment;
+    use serde_json::json;
 
     fn test_env() -> Environment<'static> {
-        let mut env = Environment::new();
+        let mut env = build_environment();
         env.add_global(
             "settings",
             minijinja::Value::from_pairs([("host", "10.0.0.1")]),
         );
         env
+    }
+
+    fn to_bytes(value: &serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(value).expect("value should serialize")
     }
 
     fn runtime(rule: Topic) -> TopicRuntime {
@@ -655,64 +697,9 @@ mod tests {
             renotify_on: Vec::new(),
             retain: None,
         });
-        let result = render_notification(&mut rt, &test_env(), "cam/1", b"[1,2,3]");
+        let active = ActiveEvents::default();
+        let result = handle_payload_input(&mut rt, &active, "cam/1", b"[1,2,3]");
         assert!(result.unwrap().is_none());
-    }
-
-    #[test]
-    fn valid_payload_produces_prepared() {
-        let mut rt = runtime(Topic {
-            pattern: "cam/#".into(),
-            title: "{{ name }}".into(),
-            body: "detected {{ count }}".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let result = render_notification(
-            &mut rt,
-            &test_env(),
-            "cam/1",
-            br#"{"name":"front","count":3}"#,
-        )
-        .unwrap()
-        .expect("should be Some");
-        assert_eq!(result.spec.title, "front");
-        assert_eq!(result.spec.body, "detected 3");
-        assert!(result.image_url.is_none());
-    }
-
-    #[test]
-    fn actions_are_mapped_correctly() {
-        let mut rt = runtime(Topic {
-            pattern: "t".into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![config::LabeledAction {
-                label: "Open".into(),
-                config: config::Action::Url(config::UrlAction {
-                    url: "https://example.com/{{ id }}".into(),
-                }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let result = render_notification(&mut rt, &test_env(), "t", br#"{"id":"42"}"#)
-            .unwrap()
-            .expect("should be Some");
-        assert_eq!(
-            result.spec.actions,
-            vec!["action_0".to_string(), "Open".to_string()]
-        );
-        assert!(result.actions_map.contains_key("action_0"));
     }
 
     #[test]
@@ -729,8 +716,137 @@ mod tests {
             renotify_on: Vec::new(),
             retain: None,
         });
-        let result = render_notification(&mut rt, &test_env(), "t", b"not json");
+        let active = ActiveEvents::default();
+        let result = handle_payload_input(&mut rt, &active, "t", b"not json");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn valid_payload_produces_prepared() {
+        let rt = runtime(Topic {
+            pattern: "cam/#".into(),
+            title: "{{ name }}".into(),
+            body: "detected {{ count }}".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+            event_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
+        });
+        let payload = json!({"name": "front", "count": 3});
+        let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
+        assert_eq!(prepared.spec.title, "front");
+        assert_eq!(prepared.spec.body, "detected 3");
+        assert!(prepared.image_url.is_none());
+    }
+
+    #[test]
+    fn actions_are_mapped_correctly() {
+        let rt = runtime(Topic {
+            pattern: "t".into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![config::LabeledAction {
+                label: "Open".into(),
+                config: Action::Url(config::UrlAction {
+                    url: "https://example.com/{{ id }}".into(),
+                }),
+            }],
+            app_name: None,
+            icon: None,
+            event_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
+        });
+        let payload = json!({"id": "42"});
+        let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
+        assert_eq!(
+            prepared.spec.actions,
+            vec!["action_0".to_string(), "Open".to_string()]
+        );
+        // The raw template is retained for click-time rendering.
+        match &prepared.actions["action_0"] {
+            Action::Url(url_action) => {
+                assert_eq!(url_action.url, "https://example.com/{{ id }}")
+            }
+            other => panic!("expected Action::Url, got: {other:?}"),
+        }
+        assert!(prepared.event_key.is_none());
+        assert_eq!(prepared.retain, RetainStrategy::Last);
+    }
+
+    #[test]
+    fn broken_action_template_still_produces_prepared() {
+        // Action payload templates are not evaluated at dispatch time; a
+        // broken template only surfaces at click time.
+        let rt = runtime(Topic {
+            pattern: "t".into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![config::LabeledAction {
+                label: "Open".into(),
+                config: Action::Url(config::UrlAction {
+                    url: "https://example.com/{{ unclosed".into(),
+                }),
+            }],
+            app_name: None,
+            icon: None,
+            event_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
+        });
+        let payload = json!({});
+        let prepared = render_notification(&rt.rule, &test_env(), &payload)
+            .expect("dispatch-time rendering should not fail on action templates");
+        assert!(prepared.actions.contains_key("action_0"));
+    }
+
+    #[test]
+    fn event_key_resolved_and_observation_recorded() {
+        let mut rt = runtime(Topic {
+            pattern: "t".into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![config::LabeledAction {
+                label: "Open".into(),
+                config: Action::Url(config::UrlAction {
+                    url: "https://example.com".into(),
+                }),
+            }],
+            app_name: None,
+            icon: None,
+            event_key: Some("after.id".into()),
+            renotify_on: Vec::new(),
+            retain: None,
+        });
+        let active = ActiveEvents::default();
+        let payload = json!({"after": {"id": "abc", "severity": "alert"}});
+
+        // decide → commit → record sequence: the key resolves and the
+        // observation lands in the registry.
+        let (_, resolved_key) = handle_payload_input(&mut rt, &active, "t", &to_bytes(&payload))
+            .unwrap()
+            .expect("first sighting should proceed");
+        assert_eq!(resolved_key.as_deref(), Some("abc"));
+
+        // A Last-retention entry with a stale snapshot resolves to the
+        // recorded observation at take() time.
+        active.insert(
+            1,
+            ActiveEvent {
+                event_key: Some("abc".into()),
+                payload: json!({"stale": true}),
+                actions: HashMap::new(),
+                retain: RetainStrategy::Last,
+            },
+        );
+        let taken = active.take(1).expect("entry should exist");
+        assert_eq!(taken.payload, payload);
     }
 
     #[test]
@@ -747,14 +863,16 @@ mod tests {
             renotify_on: Vec::new(),
             retain: None,
         });
-        let payload = br#"{"after":{"id":"abc","camera":"Backyard","severity":"alert"}}"#;
+        let payload =
+            to_bytes(&json!({"after":{"id":"abc","camera":"Backyard","severity":"alert"}}));
+        let active = ActiveEvents::default();
 
         // First sighting emits.
-        let first = render_notification(&mut rt, &test_env(), "frigate/events", payload);
+        let first = handle_payload_input(&mut rt, &active, "frigate/events", &payload);
         assert!(first.unwrap().is_some());
 
         // Identical repeat is suppressed before rendering.
-        let repeat = render_notification(&mut rt, &test_env(), "frigate/events", payload);
+        let repeat = handle_payload_input(&mut rt, &active, "frigate/events", &payload);
         assert!(repeat.unwrap().is_none());
     }
 
@@ -776,26 +894,27 @@ mod tests {
             vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
         // Same event key value under both rules; each rule's store must
         // decide independently.
-        let payload = br#"{"after":{"id":"shared-id","camera":"Backyard"}}"#;
+        let payload = to_bytes(&json!({"after":{"id":"shared-id","camera":"Backyard"}}));
+        let active = ActiveEvents::default();
 
         // First sighting under rule A emits.
         let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        let first = render_notification(rt, &test_env(), "cam/a", payload);
+        let first = handle_payload_input(rt, &active, "cam/a", &payload);
         assert!(first.unwrap().is_some());
 
         // Repeat under rule A is suppressed by rule A's store.
         let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        let repeat_a = render_notification(rt, &test_env(), "cam/a", payload);
+        let repeat_a = handle_payload_input(rt, &active, "cam/a", &payload);
         assert!(repeat_a.unwrap().is_none());
 
         // Same key value under rule B emits: rule B's store has not seen it.
         let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-        let first_b = render_notification(rt, &test_env(), "cam/b", payload);
+        let first_b = handle_payload_input(rt, &active, "cam/b", &payload);
         assert!(first_b.unwrap().is_some());
 
         // Repeat under rule B is suppressed by rule B's store.
         let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-        let repeat_b = render_notification(rt, &test_env(), "cam/b", payload);
+        let repeat_b = handle_payload_input(rt, &active, "cam/b", &payload);
         assert!(repeat_b.unwrap().is_none());
     }
 }
