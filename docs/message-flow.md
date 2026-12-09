@@ -1,0 +1,116 @@
+# Message Flow
+
+Diagrams of the mqtt2dbus data flow, based on the current code (click-time
+action rendering, per-topic `EventStore`, dedup rollback channel).
+
+## Main Pipeline (MQTT publish → desktop notification)
+
+```mermaid
+flowchart TD
+    broker["MQTT broker publish"] --> poll["event_loop.poll()<br/>(MQTT event-loop task)"]
+    poll -->|"Ok(event)"| drain["drain_rollbacks()<br/>(non-blocking)"]
+    drain --> resub{"needs_resubscribe?<br/>(after reconnect)"}
+    resub -->|"yes"| resub_ok["Re-subscribe all<br/>topic patterns (QoS 0)"]
+    resub -->|"no"| select
+    resub_ok --> select["select_rule(topic)<br/>first match in config order"]
+    select -->|"no match"| drop_msg["warn + drop message"]
+    select -->|"TopicRuntime (rule + EventStore)"| input["handle_payload_input()"]
+
+    input --> parse{"Parse JSON +<br/>object check"}
+    parse -->|"invalid JSON"| err["Err → error!-logged"]
+    parse -->|"non-object"| skip["Ok(None) → skip"]
+    parse -->|"object"| key["key_at(payload, event_key path)<br/>→ resolved_key"]
+    key --> dedup{"rule has event_key?"}
+    dedup -->|"yes"| decide["store.decide() — read-only<br/>store.commit() — apply state"]
+    decide --> suppressed{"EmitDecision::Suppress?"}
+    suppressed -->|"yes"| skip
+    suppressed -->|"no"| observe
+    dedup -->|"no"| observe["active.record_observation(key, payload)<br/>(rules with actions only)"]
+    observe --> render
+
+    render["render_notification()<br/>Topic::render() — title, body,<br/>image URL, action labels<br/>(action payloads stay raw)"] --> spawn["tokio::spawn — I/O task"]
+
+    spawn --> proxy{"NotificationsProxy::new()"}
+    proxy -->|"error"| rb["request_rollback(topic, key)<br/>→ rollback channel"]
+    proxy -->|"ok"| img{"image_url set?"}
+    img -->|"yes"| fetch["fetch_image_as_dbus_hint()<br/>(fetch → decode → resize → RGBA)"]
+    img -->|"no"| dispatch
+    fetch --> dispatch["dispatch_notification()"]
+    dispatch -->|"error"| rb
+    dispatch -->|"ok (id)"| insert["ActiveEvents::insert(id, ActiveEvent)<br/>(rules with actions only):<br/>entries[id] = payload snapshot + raw actions + retain"]
+    rb -.->|"bounded channel (256)"| drain
+```
+
+## Registry Insert Semantics
+
+`ActiveEvents` (in `src/active.rs`) holds two maps, both mutex-protected:
+
+- `entries`: keyed by **D-Bus notification id** (`u32`). Each `ActiveEvent`
+  carries the dispatch-time payload snapshot, the raw (unrendered) actions
+  keyed `action_{i}`, and the topic's retain strategy. Under `First`
+  retention with a resolved event key, `insert()` replaces the snapshot with
+  a clone of an earlier live entry's payload for the same key.
+- `latest_payloads`: keyed by **resolved event key** (string), holding the
+  newest observed payload with a monotonic sequence stamp; FIFO-evicted at
+  4096 records. Written by `record_observation()` for every observation
+  (emits *and* suppressions).
+
+## Click Path (ActionInvoked / NotificationClosed)
+
+```mermaid
+flowchart TD
+    clicked["D-Bus ActionInvoked signal<br/>(id, action_key)"] --> take["ActiveEvents::take(id)"]
+    take --> entry["Retain-aware payload resolution:<br/>Last → newest observed payload from<br/>latest_payloads (snapshot fallback)<br/>First → first-sighting snapshot"]
+    entry -->|"no entry"| warn_drop["warn + ignore"]
+    entry --> lookup{"action_key in<br/>entry.actions?"}
+    lookup -->|"missing"| warn_drop
+    lookup -->|"found"| render_click["to_executable(): render raw action<br/>template against payload<br/>(click-time env; command binary<br/>is never rendered)"]
+    render_click --> validate["Validate:<br/>URL — http/https scheme only<br/>Command — no null bytes, ≤ 4096 bytes"]
+    validate -->|"error"| warn_drop
+    validate --> url{"Action kind"}
+    url -->|"Url"| open["xdg-open (open crate)"]
+    url -->|"Command"| spawn_proc["std::process::Command::spawn()<br/>(no shell)"]
+
+    closed["D-Bus NotificationClosed signal<br/>(id)"] --> delay["spawn: sleep 2 s"]
+    delay --> take2["ActiveEvents::take(id)<br/>fallback cleanup if no action fired"]
+```
+
+## Dedup Rollback (Dispatch Failure)
+
+```mermaid
+flowchart LR
+    fail["Proxy creation or dispatch failure<br/>(spawned I/O task)"] --> send["request_rollback()<br/>try_send(topic, event_key)"]
+    send -->|"channel full / no key"| best["warn + drop<br/>(best-effort)"]
+    send -->|"ok"| rx["rollback channel<br/>(bounded, capacity 256)"]
+    rx -->|"drained on next event-loop iteration"| forget["EventStore::forget(key)<br/>on the arriving rule's store<br/>→ key may re-emit"]
+```
+
+## Legend & Notes
+
+- **EventStore vs ActiveEvents**: each `TopicRuntime` (rule) owns one
+  `EventStore`, living exclusively on the MQTT event-loop task (no locking;
+  sequential processing). The store tracks dedup state only — per-key values
+  recorded at the last emit. Payloads retained for click-time rendering live
+  in `ActiveEvents`, which is shared across tasks via `Arc` and internally
+  mutex-guarded. Spawned dispatch tasks reach the task-local stores only
+  through the rollback channel.
+- **decide/commit split**: `decide()` is read-only; `commit()` is called
+  immediately after, *not* gated on dispatch success — dispatch failure is
+  undone later via the rollback channel (`forget`).
+- **retain semantics** (`retain` in the topic config) control *which payload
+  a click renders against*: `last` (default) resolves against the newest
+  observed payload for the event key, including payloads whose own
+  notification was suppressed; `first` renders against the first-sighting
+  snapshot, shared across live entries for the same key.
+- **renotify vs retain are orthogonal**: `renotify_on` (with the event store)
+  controls *whether* a repeated event key emits a new notification at all
+  (emit only when a renotify path value changes); `retain` controls *what
+  data* a click on the resulting notification sees. A topic can suppress all
+  repeats yet still use `last` retention, or emit freely with `first`
+  retention.
+- **Unresolved event key** (`None` from `key_at`): the message always emits
+  (no dedup), no observation is recorded, and the entry keeps its
+  dispatch-time snapshot.
+- **Best-effort latency**: rollbacks apply on the next MQTT event;
+  `latest_payloads` is never rolled back (an observed-but-not-dispatched
+  payload still counts as an observation). Both are acceptable under QoS 0.
