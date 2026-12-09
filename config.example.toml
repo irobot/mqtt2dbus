@@ -23,16 +23,19 @@ title = "{{ after.severity | capitalize }}"
 body  = "A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"
 image = "{{ settings.frigate_base_url }}/api/events/{{ after.data.detections[0] }}/thumbnail.jpg"
 
-# Dedup/renotify policy: the first message for a given event key (here,
-# the Frigate event id) notifies; identical repeats are suppressed. A
+# Dedup/renotify/retain policy: the first message for a given event key
+# (here, the Frigate event id) notifies; identical repeats are suppressed. A
 # suppressed message re-notifies only when one of the renotify_on paths
-# changes value since the last notification. `retain` governs the stored
-# per-key payload ("last" overwrites it on each emit, "first" keeps the
-# first). Paths are dotted JSON paths evaluated against the payload
-# (supporting [N] array indices) — not minijinja templates. Dedup state
-# is in-memory and cleared on daemon restart. Like the other fields above,
-# the key is a path into the payload: on a topic matching mixed schemas,
-# messages whose key does not resolve are still emitted (no dedup applies).
+# changes value since the last notification. `retain` is orthogonal to
+# renotify_on and affects only click-time action rendering: "last" (default)
+# renders action URLs/args against the newest observed payload for the key
+# (suppressed observations included), "first" renders against the
+# first-sighting payload. Paths are dotted JSON paths evaluated against the
+# payload (supporting [N] array indices) — not minijinja templates. Dedup
+# state is in-memory and cleared on daemon restart. Like the other fields
+# above, the key is a path into the payload: on a topic matching mixed
+# schemas, messages whose key does not resolve are still emitted (no dedup
+# applies).
 event_key  = "after.id"
 renotify_on = ["after.severity"]
 retain      = "last"

@@ -14,9 +14,10 @@ the bridge is source-agnostic.
 1. Connects to an MQTT broker and subscribes to configured topic patterns.
 2. For each incoming message, matches it against your topic rules.
 3. Renders the notification **title**, **body**, **image URL**, and **action
-   labels/args** using
+   labels** using
    [Jinja2-style templates](https://docs.rs/minijinja/latest/minijinja/) with
-   the JSON payload as context.
+   the JSON payload as context. Action **URLs and command args** are kept as
+   raw templates and rendered when the button is clicked.
 4. Sends a desktop notification over the D-Bus session bus, optionally with a
    thumbnail and action buttons.
 
@@ -144,7 +145,7 @@ where they are type-checked at eval time — see
 | `actions`     | no       | List of action buttons (see below)                                                                                                                                                                                 |
 | `event_key`   | no       | Dotted JSON path identifying duplicate events (see Deduplication below). Requires valid path syntax.                                                                                                               |
 | `renotify_on` | no       | List of dotted JSON paths; a suppressed message re-notifies when any of these changes value. Requires `event_key`.                                                                                                 |
-| `retain`      | no       | `"first"` or `"last"` (default). Requires `event_key`.                                                                                                                                                             |
+| `retain`      | no       | `"first"` or `"last"` (default): which observed payload click-time action rendering uses for a live notification. Orthogonal to `renotify_on`. Requires `event_key`.                                                |
 
 Every field of a topic rule reads from the message payload —
 `title`/`body`/`image` templates, action URLs and args, and dedup keys alike —
@@ -177,10 +178,16 @@ These fields use dotted JSON path syntax against the raw payload (supporting
 `[N]` array indices, e.g. `after.data.detections[0]`), **not** minijinja
 templates; malformed paths are rejected at config load. If a configured path is
 missing from a payload at runtime, the message is emitted anyway (fail-open) and
-logged. `retain` selects which payload is kept per key: `"last"` (overwrite on
-each emit) or `"first"` (keep the first). Dedup state is in-memory only: it is
-bounded (bounded number of tracked keys) and cleared on daemon restart, which
-may re-notify recent events.
+logged. `retain` is orthogonal to `renotify_on` and affects only click-time
+action rendering, never when notifications appear: with `"last"` (default),
+action URLs/args on a live notification render against the newest **observed**
+payload for the key — including payloads whose own notification was
+suppressed; with `"first"`, they render against the first-sighting payload,
+which may differ from the on-screen notification. On topics without
+`event_key`, retention is irrelevant: each notification renders against its
+own dispatch payload. Dedup state is in-memory only: it is bounded (bounded
+number of tracked keys) and cleared on daemon restart, which may re-notify
+recent events.
 
 `event_key` is a path into the payload, so on a topic that matches mixed
 schemas, messages whose key does not resolve are still emitted (no dedup
@@ -204,11 +211,20 @@ command = "mpv"
 args    = ["{{ stream_url }}", "--no-video"]
 ```
 
-- `label` — rendered as a template.
-- `url` — rendered as a template.
+- `label` — rendered as a template at dispatch time (shown on the button).
+- `url` — rendered as a template **at click time**, against the payload
+  selected by `retain` (see [Deduplication and renotify](#deduplication-and-renotify)),
+  then validated to an `http`/`https` URL before `xdg-open` runs.
 - `command` — **static string, never rendered.** Must be the literal binary name
   (e.g. `mpv`, `ffplay`).
-- `args` — each entry rendered as a template.
+- `args` — each entry rendered as a template **at click time** (same payload
+  as `url`) and validated (no null bytes, max 4096 bytes) before spawning.
+
+Action URLs and args are validated at click time, not at dispatch: a template
+that fails to render, a non-`http`/`https` URL, or an invalid command is
+logged and the click dropped when the button is pressed. Because `env()` and
+`read()` are available in templates, values they read are resolved at click
+time and can differ from their values at dispatch.
 
 #### `[mqtt]`
 
@@ -447,7 +463,9 @@ descriptions mirror the TOML field tables above. Topics and actions are typed
 submodules: field types and defaults are checked at eval time and unknown
 fields are rejected. Each action must have exactly one of `url` or `command`
 (`args` is only allowed with `command`), and `renotifyOn`/`retain` require
-`eventKey`.
+`eventKey`. As in TOML, `retain` governs which observed payload click-time
+action rendering uses per live notification; it is orthogonal to
+`renotifyOn`.
 
 The `mqtt` option is likewise a typed submodule mirroring `[mqtt]` and
 `[mqtt.tls]` (camelCase names), plus the Nix-only `passwordFile`, which is
