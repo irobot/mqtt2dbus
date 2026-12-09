@@ -179,11 +179,10 @@ impl EventStore {
         }
     }
 
-    /// Remove the entry for `event_key`, if present. Intended for rollback
-    /// when a dispatch that was already committed later fails. Currently
-    /// unwired: dispatch failures surface on a spawned task that has no
-    /// channel back to the event-loop task owning the store.
-    #[allow(dead_code)]
+    /// Remove the entry for `event_key`, if present. Used to roll back a
+    /// dedup commit when the dispatch it authorized later fails: the
+    /// spawned dispatch task sends the resolved event key over the
+    /// rollback channel and the event-loop task applies this.
     pub fn forget(&mut self, event_key: &str) {
         self.entries.remove(event_key);
     }

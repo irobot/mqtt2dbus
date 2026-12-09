@@ -40,6 +40,18 @@ use crate::{
 /// against a malicious or buggy publisher.
 const MAX_MQTT_PACKET_SIZE: usize = 1024 * 1024;
 
+/// Capacity of the dedup-rollback channel (spawned dispatch task → event
+/// loop). Bounded and best-effort: dispatch failures arrive sparsely, so
+/// a full channel means something is already wrong; the send then warns
+/// and drops.
+const ROLLBACK_CHANNEL_CAPACITY: usize = 256;
+
+/// One dedup-state rollback request: the MQTT topic the message arrived on
+/// (which deterministically selects the rule — and thus the event store —
+/// to roll back, even when several rules share a pattern) and the resolved
+/// event key.
+type RollbackRequest = (String, String);
+
 /// A configured topic rule paired with its own runtime event store, built
 /// once at startup from the loaded config (in `topics` order). The pairing
 /// makes each rule's event store explicit instead of relying on index
@@ -65,6 +77,11 @@ struct NotificationContext<'a> {
     runtime: &'a mut TopicRuntime,
     env: &'a Environment<'a>,
     active: &'a Arc<ActiveEvents>,
+    /// Bounded rollback channel back to the event-loop task, which owns
+    /// the task-local lock-free per-rule event stores. The spawned dispatch
+    /// task cannot touch those directly, so dispatch failures hand the
+    /// resolved event key back through this channel.
+    rollback_tx: &'a tokio::sync::mpsc::Sender<RollbackRequest>,
 }
 
 /// Output of the pure decision phase: everything needed to dispatch a
@@ -80,7 +97,49 @@ struct PreparedNotification {
     pub actions: HashMap<String, Action>,
     /// Resolved event key, filled in by the caller after key resolution.
     pub event_key: Option<String>,
+    /// Resolved event key for dedup-state rollback. On dispatch failure
+    /// the spawned task sends this over the rollback channel so the
+    /// event-loop task can apply [`EventStore::forget`].
+    pub rollback: Option<String>,
     pub retain: RetainStrategy,
+}
+
+/// Best-effort dedup-state rollback request: the event-loop task drains
+/// these and applies [`EventStore::forget`]. `latest_payloads` is not
+/// rolled back — an observed-but-not-dispatched payload still counts as an
+/// observation, and the next observation refreshes it. Acceptable under
+/// QoS 0.
+fn request_rollback(
+    tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
+    topic: &str,
+    event_key: Option<&str>,
+) {
+    let Some(event_key) = event_key else {
+        return;
+    };
+    if let Err(e) = tx.try_send((topic.to_string(), event_key.to_string())) {
+        warn!("dedup rollback send failed ({e}); event key '{event_key}' will not be rolled back");
+    }
+}
+
+/// Drain pending rollback requests (non-blocking) and apply
+/// [`EventStore::forget`] on the store of the rule that owns the topic.
+/// Called on every event-loop iteration; a rollback therefore applies on
+/// the next MQTT event — prompt application would require restructuring
+/// the poll loop with `tokio::select!`, not worth it under QoS 0.
+fn drain_rollbacks(
+    rx: &mut tokio::sync::mpsc::Receiver<RollbackRequest>,
+    runtimes: &mut [TopicRuntime],
+) {
+    while let Ok((topic, event_key)) = rx.try_recv() {
+        match select_rule(runtimes, &topic) {
+            Some(rt) => {
+                rt.store.forget(&event_key);
+                debug!("rolled back dedup state for event key '{event_key}' on topic '{topic}'");
+            }
+            None => warn!("rollback for unmatched topic '{topic}'; dropped"),
+        }
+    }
 }
 
 /// Select the rule that handles a message on the given topic. The first
@@ -206,8 +265,9 @@ fn render_notification(
         spec,
         image_url: rendered.image,
         actions,
-        // event_key is resolved by the caller (handle_payload_input).
+        // event_key/rollback are resolved by the caller (handle_payload_input).
         event_key: None,
+        rollback: None,
         retain: rule.retain_strategy(),
     })
 }
@@ -221,15 +281,22 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     };
 
     let mut prepared = render_notification(&ctx.runtime.rule, ctx.env, &json_value)?;
-    prepared.event_key = resolved_key;
+    prepared.event_key = resolved_key.clone();
+    prepared.rollback = resolved_key;
 
     // fetch image + dispatch D-Bus notification
     let bus = Arc::clone(ctx.bus);
     let http = (*ctx.http).clone();
     let active = Arc::clone(ctx.active);
+    let rollback_tx = ctx.rollback_tx.clone();
+    let topic = ctx.topic.to_string();
     tokio::spawn(async move {
-        let Ok(proxy) = NotificationsProxy::new(&bus).await else {
-            error!("failed to create D-Bus proxy");
+        let Ok(proxy) = NotificationsProxy::new(&bus).await.inspect_err(|e| {
+            error!("failed to create D-Bus proxy: {e}");
+            // The dedup commit stands for a notification that was never
+            // dispatched; roll it back like a dispatch failure.
+            request_rollback(&rollback_tx, &topic, prepared.rollback.as_deref());
+        }) else {
             return;
         };
 
@@ -246,10 +313,10 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         let mut spec = prepared.spec;
         spec.image_data = image_data;
 
-        let Ok(id) = dispatch_notification(&proxy, spec)
-            .await
-            .inspect_err(|e| error!("notification dispatch failed: {e}"))
-        else {
+        let Ok(id) = dispatch_notification(&proxy, spec).await.inspect_err(|e| {
+            error!("notification dispatch failed: {e}");
+            request_rollback(&rollback_tx, &topic, prepared.rollback.as_deref());
+        }) else {
             return;
         };
         info!("dbus notification sent, id={id}");
@@ -514,10 +581,18 @@ async fn main() -> Result<()> {
         // sequentially here, so no Arc/Mutex is needed. State is lost on
         // restart; persistence is future work. Each topic rule carries its
         // own event store, keeping event keys scoped per rule.
+        //
+        // Rollback channel: spawned dispatch tasks report failed dispatches
+        // here (they cannot touch the task-local stores directly); drained
+        // non-blocking on every iteration, so a rollback applies on the
+        // next MQTT event.
+        let (rollback_tx, mut rollback_rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
         let mut needs_resubscribe = false;
         loop {
             match event_loop.poll().await {
                 Ok(event) => {
+                    drain_rollbacks(&mut rollback_rx, &mut topic_runtimes);
+
                     // Resubscribe after reconnect.
                     // Default MqttOptions::clean_session = true
                     // which drops subscriptions on reconnect
@@ -568,6 +643,7 @@ async fn main() -> Result<()> {
                         runtime,
                         env: &env,
                         active: &active,
+                        rollback_tx: &rollback_tx,
                     };
 
                     if let Err(e) = handle_mqtt_payload(ctx).await {
@@ -576,6 +652,7 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => {
                     error!("MQTT error: {e}");
+                    drain_rollbacks(&mut rollback_rx, &mut topic_runtimes);
                     // Auto-reconnect relies on poll() retrying on the next
                     // iteration; it re-establishes the connection itself.
                     // Re-subscription is manual (clean_session = true drops
@@ -874,6 +951,93 @@ mod tests {
         // Identical repeat is suppressed before rendering.
         let repeat = handle_payload_input(&mut rt, &active, "frigate/events", &payload);
         assert!(repeat.unwrap().is_none());
+    }
+
+    #[test]
+    fn rollback_drain_forgets_key_on_the_arriving_rules_store() {
+        let make_topic = |pattern: &str| Topic {
+            pattern: pattern.into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+            event_key: Some("after.id".into()),
+            renotify_on: Vec::new(),
+            retain: None,
+        };
+        let mut runtimes = vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
+        let payload = to_bytes(&json!({"after":{"id":"shared-id"}}));
+        let active = ActiveEvents::default();
+
+        // Both rules commit the same event key value; each store sees it.
+        let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        assert!(
+            handle_payload_input(rt, &active, "cam/a", &payload)
+                .unwrap()
+                .is_some()
+        );
+        let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+        assert!(
+            handle_payload_input(rt, &active, "cam/b", &payload)
+                .unwrap()
+                .is_some()
+        );
+
+        // A failed dispatch on cam/a rolls back only cam/a's store, even
+        // though rule B holds an entry for the same event key value.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
+        request_rollback(&tx, "cam/a", Some("shared-id"));
+        drop(tx);
+        drain_rollbacks(&mut rx, &mut runtimes);
+
+        let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        assert!(
+            handle_payload_input(rt, &active, "cam/a", &payload)
+                .unwrap()
+                .is_some(),
+            "cam/a should re-emit after rollback"
+        );
+        let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+        assert!(
+            handle_payload_input(rt, &active, "cam/b", &payload)
+                .unwrap()
+                .is_none(),
+            "cam/b should stay suppressed"
+        );
+    }
+
+    #[test]
+    fn rollback_drain_drops_requests_for_unmatched_topics() {
+        let mut runtimes: Vec<TopicRuntime> = vec![runtime(Topic {
+            pattern: "cam/a".into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+            event_key: Some("after.id".into()),
+            renotify_on: Vec::new(),
+            retain: None,
+        })];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
+        request_rollback(&tx, "gone/topic", Some("shared-id"));
+        drop(tx);
+        // Unknown topic: warn + drop, no panic, store untouched.
+        drain_rollbacks(&mut rx, &mut runtimes);
+    }
+
+    #[test]
+    fn request_rollback_is_best_effort_when_channel_is_full() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(("t".to_string(), "other".to_string()))
+            .expect("first send should fit");
+        // Channel full: warn + drop, no panic.
+        request_rollback(&tx, "t", Some("shared-id"));
+        // No resolved key (rule without event_key): no-op.
+        request_rollback(&tx, "t", None);
     }
 
     #[test]
