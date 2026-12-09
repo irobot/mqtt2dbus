@@ -33,7 +33,7 @@ use crate::{
     emit::{EmitDecision, EventStore},
     image::fetch_image_as_dbus_hint,
     path::key_at,
-    render::ExecutableAction,
+    render::{ExecutableAction, build_environment},
 };
 
 /// Maximum MQTT packet size in bytes (1 MB), applied to both incoming and
@@ -381,34 +381,7 @@ async fn main() -> Result<()> {
             .join(", ")
     );
 
-    let mut env = Environment::new();
-
-    // Register `env()` as a render-time function. Templates can call
-    // {{ env('VAR_NAME') }} to read any environment variable directly.
-    // Returns undefined (renders as empty string) if the var is not set,
-    // so `{{ env('VAR') | default('fallback') }}` works naturally.
-    env.add_function("env", |name: String| -> Value {
-        std::env::var(&name)
-            .map(Value::from)
-            .unwrap_or(Value::UNDEFINED)
-    });
-
-    // Register `read()` as a render-time function. Templates can call
-    // {{ read('/path/to/file') }} to read a file's contents (e.g. secrets files).
-    // Returns undefined (renders as empty string) if the file cannot be read.
-    //
-    // Note: this function is available in ALL rendering contexts — both
-    // config-load-time (settings, credentials) and per-message (title, body,
-    // image, actions). In per-message templates the MQTT payload is spread into
-    // the context, so a user could write e.g. `read('/base/' + after.camera)`
-    // which makes the path payload-influenced. This is accepted by design:
-    // the project's trust model is "trust your broker". The intended pattern
-    // is static literal paths.
-    env.add_function("read", |path: String| -> Value {
-        std::fs::read_to_string(&path)
-            .map(|s| Value::from(s.trim_end_matches('\n')))
-            .unwrap_or(Value::UNDEFINED)
-    });
+    let mut env = build_environment();
 
     let mut config = load_config_files(&config_paths, &env)?;
     cli.apply_overrides(&mut config.mqtt)?;
