@@ -1,8 +1,11 @@
 //! Template rendering and action validation.
 //!
-//! Transforms deserialized config types (from `crate::config`) into fully-rendered,
-//! validated runtime values ready for D-Bus dispatch. All security validation
-//! (URL scheme allow-listing, command null-byte/length checks) lives here.
+//! Transforms deserialized config types (from `crate::config`) into
+//! fully-rendered runtime values ready for D-Bus dispatch: titles, bodies,
+//! images, app names, icons, and action *labels* are rendered here. Action
+//! *payloads* stay raw; they are rendered and security-validated at click
+//! time via [`Action::to_executable`] (URL scheme allow-listing,
+//! command null-byte/length checks).
 
 use anyhow::{Context, Result, bail};
 use minijinja::{Environment, Value};
@@ -102,11 +105,12 @@ pub enum ExecutableAction {
     Command(ExecutableCommandAction),
 }
 
-/// A rendered action: label + validated executable payload.
+/// A dispatch-time rendered action: rendered label + the raw, unrendered
+/// action config (rendered and validated at click time).
 #[derive(Clone, Debug)]
 pub struct RenderedAction {
     pub label: String,
-    pub executable: ExecutableAction,
+    pub action: Action,
 }
 
 /// The output of `Topic::render()`. All fields are final, concrete values.
@@ -137,7 +141,8 @@ fn validate_url_scheme(url_str: &str) -> Result<String> {
 }
 
 impl Topic {
-    /// Render all templates and convert actions to their executable forms.
+    /// Render all templates. Action labels are rendered; action payloads are
+    /// carried through raw for click-time rendering and validation.
     pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedTopic> {
         let title = env
             .render_str(&self.title, ctx)
@@ -165,8 +170,13 @@ impl Topic {
             .actions
             .iter()
             .map(|la| {
-                la.render_executable(env, ctx)
-                    .with_context(|| format!("failed to render action '{}'", la.label))
+                let label = la
+                    .render_label(env, ctx)
+                    .with_context(|| format!("failed to render action '{}'", la.label))?;
+                Ok(RenderedAction {
+                    label,
+                    action: la.config.clone(),
+                })
             })
             .collect::<Result<Vec<RenderedAction>>>()?;
 
@@ -203,13 +213,11 @@ impl Topic {
 }
 
 impl LabeledAction {
-    /// Render the label template and convert the action to its executable form.
-    pub fn render_executable(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedAction> {
-        let label = env
-            .render_str(&self.label, ctx)
-            .with_context(|| format!("failed to render action label '{}'", self.label))?;
-        let executable = self.config.to_executable(env, ctx)?;
-        Ok(RenderedAction { label, executable })
+    /// Render the label template. The action payload is untouched; it is
+    /// rendered and validated at click time by [`Action::to_executable`].
+    pub fn render_label(&self, env: &Environment<'_>, ctx: &Value) -> Result<String> {
+        env.render_str(&self.label, ctx)
+            .with_context(|| format!("failed to render action label '{}'", self.label))
     }
 }
 
@@ -384,15 +392,18 @@ mod tests {
         let labeled = LabeledAction {
             label: "Open {{ camera_name }}".to_string(),
             config: Action::Url(UrlAction {
-                url: "https://example.com".to_string(),
+                url: "https://example.com/{{ camera_name }}".to_string(),
             }),
         };
 
-        let rendered = labeled.render_executable(&env, &ctx).unwrap();
-        assert_eq!(rendered.label, "Open front_door");
-        match rendered.executable {
-            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com"),
-            _ => panic!("expected an ExecutableAction::Url"),
+        let label = labeled.render_label(&env, &ctx).unwrap();
+        assert_eq!(label, "Open front_door");
+        // The action config is untouched by label rendering.
+        match &labeled.config {
+            Action::Url(UrlAction { url }) => {
+                assert_eq!(url, "https://example.com/{{ camera_name }}")
+            }
+            _ => panic!("expected an Action::Url"),
         }
     }
 
@@ -710,16 +721,20 @@ mod tests {
 
         let rendered = topic.render(&env, &ctx).unwrap();
         assert_eq!(rendered.actions.len(), 2);
+        // Labels are rendered at dispatch time...
         assert_eq!(rendered.actions[0].label, "Open front");
-        match &rendered.actions[0].executable {
-            ExecutableAction::Url(url) => assert_eq!(url, "https://ex.com/front"),
+        // ...action payloads stay raw (templates intact) for click time.
+        match &rendered.actions[0].action {
+            Action::Url(UrlAction { url }) => {
+                assert_eq!(url, "https://ex.com/{{ camera }}")
+            }
             _ => panic!("expected Url"),
         }
         assert_eq!(rendered.actions[1].label, "Play");
-        match &rendered.actions[1].executable {
-            ExecutableAction::Command(cmd) => {
+        match &rendered.actions[1].action {
+            Action::Command(cmd) => {
                 assert_eq!(cmd.command, "mpv");
-                assert_eq!(cmd.args, vec!["front.m3u8"]);
+                assert_eq!(cmd.args, vec!["{{ camera }}.m3u8"]);
             }
             _ => panic!("expected Command"),
         }
@@ -795,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn test_render_topic_with_invalid_command_returns_err() {
+    fn test_render_topic_with_invalid_command_fails_at_click_time() {
         let env = Environment::new();
         let ctx = render_ctx("{}");
 
@@ -818,8 +833,48 @@ mod tests {
             retain: None,
         };
 
-        let result = topic.render(&env, &ctx);
-        assert!(result.is_err());
+        // Dispatch-time rendering no longer validates action payloads...
+        let rendered = topic.render(&env, &ctx).expect("render should succeed");
+        // ...the invalid command only fails when the action is executed.
+        let err = rendered.actions[0]
+            .action
+            .to_executable(&env, &ctx)
+            .expect_err("click-time validation should reject the empty command");
+        assert!(err.to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn test_payload_controlled_file_url_passes_render_rejected_at_click() {
+        // A compromised publisher injects a file:// URL via the payload.
+        // Dispatch-time rendering keeps the template verbatim; the scheme
+        // allow-list only applies when the action is rendered at click time.
+        let env = Environment::new();
+        let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
+
+        let topic = Topic {
+            pattern: "test".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            image: None,
+            actions: vec![LabeledAction {
+                label: "Open".to_string(),
+                config: Action::Url(UrlAction {
+                    url: "{{ url }}".to_string(),
+                }),
+            }],
+            app_name: None,
+            icon: None,
+            event_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
+        };
+
+        let rendered = topic.render(&env, &ctx).expect("render should succeed");
+        let action = &rendered.actions[0].action;
+        assert!(
+            action.to_executable(&env, &ctx).is_err(),
+            "click-time validation should reject the file:// URL"
+        );
     }
 
     #[test]

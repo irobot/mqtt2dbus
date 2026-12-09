@@ -2,15 +2,16 @@
 #![allow(clippy::too_many_arguments)]
 
 //! D-Bus notification dispatch and signal listeners.
-use std::collections::HashMap;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
+use minijinja::Environment;
 use tracing::{debug, info, warn};
 use zbus::{Connection, DeserializeDict, SerializeDict, Type};
 
+use crate::active::ActiveEvents;
 use crate::image::ImageData;
 use crate::render::ExecutableAction;
 
@@ -69,9 +70,16 @@ pub struct NotifyHints {
 // Exits permanently if the signal stream ends or errors; no reconnection is
 // attempted. This is acceptable because the session bus is highly stable and
 // the daemon runs as a user service that dies with the session.
+//
+// Action rendering and validation happen here, at click time: the entry is
+// taken from the registry (payload resolved per its retention policy), the
+// raw action template is rendered against that payload, and any failure
+// (template, URL scheme, command validation) is logged and the action
+// dropped.
 pub async fn action_invoked_listener(
     bus: Arc<Connection>,
-    action_data_map: Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
+    active: Arc<ActiveEvents>,
+    env: Environment<'static>,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)
         .await
@@ -86,24 +94,33 @@ pub async fn action_invoked_listener(
             continue;
         };
         info!("Action invoked {id}: key = {action_key}");
-        let action = action_data_map
-            .lock()
-            .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?
-            .get(&id)
-            .and_then(|actions| actions.get(&action_key))
-            .cloned();
 
-        let Some(action) = action else {
-            warn!("no action '{action_key}' found for notification {id}, ignoring");
-            // Still remove the entry so it doesn't linger in the map.
-            action_data_map
-                .lock()
-                .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?
-                .remove(&id);
+        // Take removes the entry whether or not the action key resolves,
+        // keeping the same remove-after-processing lifecycle as before.
+        let Some(entry) = active.take(id) else {
+            warn!("no active event found for notification {id}, ignoring");
             continue;
         };
 
-        match action {
+        let Some(action) = entry.actions.get(&action_key) else {
+            warn!("no action '{action_key}' found for notification {id}, ignoring");
+            continue;
+        };
+
+        // Render and validate the action against the retained payload; the
+        // command binary itself is never rendered (see Action::to_executable).
+        let ctx = minijinja::Value::from(minijinja::value::Serde(&entry.payload));
+        let executable = match action.to_executable(&env, &ctx) {
+            Ok(executable) => executable,
+            Err(e) => {
+                warn!(
+                    "action '{action_key}' of notification {id} failed to render/validate, skipping: {e:#}"
+                );
+                continue;
+            }
+        };
+
+        match executable {
             ExecutableAction::Url(url) => {
                 open::that(&url)
                     .inspect_err(|err| {
@@ -125,13 +142,6 @@ pub async fn action_invoked_listener(
                     .ok();
             }
         }
-
-        // Remove the entry immediately after processing. If the closed listener
-        // has already scheduled a delayed removal, that will be a no-op.
-        action_data_map
-            .lock()
-            .map_err(|e| anyhow::anyhow!("action data map poisoned: {e}"))?
-            .remove(&id);
     }
 
     Ok(())
@@ -142,7 +152,7 @@ pub async fn action_invoked_listener(
 // the daemon runs as a user service that dies with the session.
 pub async fn notification_closed_listener(
     bus: Arc<Connection>,
-    action_data_map: Arc<Mutex<HashMap<u32, HashMap<String, ExecutableAction>>>>,
+    active: Arc<ActiveEvents>,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)
         .await
@@ -161,10 +171,10 @@ pub async fn notification_closed_listener(
         // for the same notification id. The action_invoked_listener removes
         // its entry immediately after processing; this delayed cleanup is a
         // fallback for cases where no action was invoked.
-        let map = Arc::clone(&action_data_map);
+        let active = Arc::clone(&active);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if map.lock().ok().and_then(|mut g| g.remove(&id)).is_some() {
+            if active.take(id).is_some() {
                 debug!("Removed action data for notification {id} (delayed)");
             }
         });

@@ -367,20 +367,24 @@ pub struct Topic {
     /// Requires `event_key`.
     #[serde(default)]
     pub renotify_on: Vec<String>,
-    /// Payload retention policy for the per-key registry. Defaults to `last`.
-    /// Requires `event_key`.
+    /// Selects which observed payload click-time action rendering uses for
+    /// live notifications of this topic's event key. Defaults to `last`.
+    /// Requires `event_key`. Consumed by [`crate::active::ActiveEvents`].
     #[serde(default)]
     pub retain: Option<RetainStrategy>,
 }
 
-/// Retention policy for the per-key payload registry maintained by
-/// [`crate::emit::EventStore`].
+/// Retention policy governing which observed payload click-time action
+/// rendering uses per live notification with a resolved event key.
+/// Orthogonal to `renotify_on`, which governs popup frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RetainStrategy {
-    /// Keep the payload from the first sighting of a key.
+    /// Render clicks against the payload from the first sighting of the key
+    /// while that entry is live.
     First,
-    /// Keep the payload from the most recent emit for a key.
+    /// Render clicks against the newest observed payload for the key,
+    /// including payloads whose own notification was suppressed.
     #[default]
     Last,
 }
