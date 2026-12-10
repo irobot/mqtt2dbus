@@ -75,6 +75,10 @@ struct NotificationContext<'a> {
     payload: &'a [u8],
     http: &'a Client,
     runtime: &'a mut TopicRuntime,
+    /// Position of the selected rule in the config-order `TopicRuntime`s
+    /// slice; the namespace for [`ActiveEvents`] payload records and the
+    /// `First` retention scan.
+    topic_idx: usize,
     env: &'a Environment<'a>,
     active_events: &'a Arc<ActiveEvents>,
     /// Bounded rollback channel back to the event-loop task, which owns
@@ -133,7 +137,7 @@ fn drain_rollbacks(
 ) {
     while let Ok((topic, event_key)) = rx.try_recv() {
         match select_rule(runtimes, &topic) {
-            Some(rt) => {
+            Some((_, rt)) => {
                 rt.store.forget(&event_key);
                 debug!("rolled back dedup state for event key '{event_key}' on topic '{topic}'");
             }
@@ -142,12 +146,19 @@ fn drain_rollbacks(
     }
 }
 
-/// Select the rule that handles a message on the given topic. The first
-/// matching rule in config order wins.
-fn select_rule<'a>(runtimes: &'a mut [TopicRuntime], topic: &str) -> Option<&'a mut TopicRuntime> {
+/// Select the rule that handles a message on the given topic, returning its
+/// index in `runtimes` alongside a mutable reference. The first matching
+/// rule in config order wins. The index is a stable namespace key for
+/// [`ActiveEvents`] as long as `topic_runtimes` is never reordered or
+/// resized after startup (it is not: it is built once from config order).
+fn select_rule<'a>(
+    runtimes: &'a mut [TopicRuntime],
+    topic: &str,
+) -> Option<(usize, &'a mut TopicRuntime)> {
     runtimes
         .iter_mut()
-        .find(|rt| topic_matches(&rt.rule.pattern, topic))
+        .enumerate()
+        .find(|(_, rt)| topic_matches(&rt.rule.pattern, topic))
 }
 
 /// Caller-side input handling for a single, already-selected rule: parse,
@@ -161,6 +172,7 @@ fn select_rule<'a>(runtimes: &'a mut [TopicRuntime], topic: &str) -> Option<&'a 
 /// - `Err` for malformed JSON.
 fn handle_payload_input(
     runtime: &mut TopicRuntime,
+    topic_idx: usize,
     active_events: &ActiveEvents,
     topic: &str,
     payload: &[u8],
@@ -205,7 +217,7 @@ fn handle_payload_input(
     if !rule.actions.is_empty()
         && let Some(key) = &resolved_key
     {
-        active_events.record_observation(key, &json_value);
+        active_events.record_observation(topic_idx, key, &json_value);
     }
 
     // Dedup check: runs on the single event-loop task before any spawn,
@@ -274,15 +286,47 @@ fn render_notification(
     })
 }
 
+/// Render templates for an already-committed payload. If rendering fails
+/// after [`handle_payload_input`] committed the dedup state, request
+/// rollback so the commit does not permanently suppress a key that never
+/// produced a notification (same mechanism as dispatch failure).
+fn render_or_rollback(
+    rule: &Topic,
+    env: &Environment<'_>,
+    payload: &serde_json::Value,
+    topic: &str,
+    resolved_key: Option<&str>,
+    rollback_tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
+) -> Result<PreparedNotification> {
+    render_notification(rule, env, payload).inspect_err(|_| {
+        // No notification will be dispatched for this key; roll the
+        // committed dedup state back. No-op when the key did not resolve
+        // (rules without a resolved key never committed).
+        request_rollback(rollback_tx, topic, resolved_key);
+    })
+}
+
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
-    let Some((json_value, resolved_key)) =
-        handle_payload_input(ctx.runtime, ctx.active_events, ctx.topic, ctx.payload)?
+    let Some((json_value, resolved_key)) = handle_payload_input(
+        ctx.runtime,
+        ctx.topic_idx,
+        ctx.active_events,
+        ctx.topic,
+        ctx.payload,
+    )?
     else {
         return Ok(());
     };
 
-    let mut prepared = render_notification(&ctx.runtime.rule, ctx.env, &json_value)?;
+    let mut prepared = render_or_rollback(
+        &ctx.runtime.rule,
+        ctx.env,
+        &json_value,
+        ctx.topic,
+        resolved_key.as_deref(),
+        ctx.rollback_tx,
+    )?;
     prepared.event_key = resolved_key.clone();
     prepared.rollback = resolved_key;
 
@@ -292,6 +336,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let active = Arc::clone(ctx.active_events);
     let rollback_tx = ctx.rollback_tx.clone();
     let topic = ctx.topic.to_string();
+    let topic_idx = ctx.topic_idx;
     tokio::spawn(async move {
         let Ok(proxy) = NotificationsProxy::new(&bus).await.inspect_err(|e| {
             error!("failed to create D-Bus proxy: {e}");
@@ -329,6 +374,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             active.insert(
                 id,
                 ActiveEvent {
+                    topic_idx,
                     event_key: prepared.event_key,
                     payload: json_value,
                     actions: prepared.actions,
@@ -629,7 +675,9 @@ async fn main() -> Result<()> {
                     // First matching rule in config order handles the
                     // message; when none matches there is nothing to render,
                     // so skip it entirely.
-                    let Some(runtime) = select_rule(&mut topic_runtimes, &publish.topic) else {
+                    let Some((topic_idx, runtime)) =
+                        select_rule(&mut topic_runtimes, &publish.topic)
+                    else {
                         // To receive a message, it must have been published on a topic that we
                         // have subscribed to - one of the topic_runtimes' topics.
                         // Why are we receiving a message for a topic we're not subscribed to?!
@@ -643,6 +691,7 @@ async fn main() -> Result<()> {
                         payload: &publish.payload,
                         http: &http,
                         runtime,
+                        topic_idx,
                         env: &env,
                         active_events: &active,
                         rollback_tx: &rollback_tx,
@@ -757,8 +806,9 @@ mod tests {
             runtime(make_topic("other/#")),
         ];
         // Both "cam/#" and "cam/1" match "cam/1"; the first in config order
-        // wins.
-        let selected = select_rule(&mut runtimes, "cam/1").expect("should match");
+        // wins, and the returned index identifies the rule.
+        let (idx, selected) = select_rule(&mut runtimes, "cam/1").expect("should match");
+        assert_eq!(idx, 0);
         assert_eq!(selected.rule.pattern, "cam/#");
     }
 
@@ -777,7 +827,7 @@ mod tests {
             retain: None,
         });
         let active = ActiveEvents::default();
-        let result = handle_payload_input(&mut rt, &active, "cam/1", b"[1,2,3]");
+        let result = handle_payload_input(&mut rt, 0, &active, "cam/1", b"[1,2,3]");
         assert!(result.unwrap().is_none());
     }
 
@@ -796,7 +846,7 @@ mod tests {
             retain: None,
         });
         let active = ActiveEvents::default();
-        let result = handle_payload_input(&mut rt, &active, "t", b"not json");
+        let result = handle_payload_input(&mut rt, 0, &active, "t", b"not json");
         assert!(result.is_err());
     }
 
@@ -908,7 +958,7 @@ mod tests {
 
         // decide → commit → record sequence: the key resolves and the
         // observation lands in the registry.
-        let (_, resolved_key) = handle_payload_input(&mut rt, &active, "t", &to_bytes(&payload))
+        let (_, resolved_key) = handle_payload_input(&mut rt, 0, &active, "t", &to_bytes(&payload))
             .unwrap()
             .expect("first sighting should proceed");
         assert_eq!(resolved_key.as_deref(), Some("abc"));
@@ -918,6 +968,7 @@ mod tests {
         active.insert(
             1,
             ActiveEvent {
+                topic_idx: 0,
                 event_key: Some("abc".into()),
                 payload: json!({"stale": true}),
                 actions: HashMap::new(),
@@ -947,11 +998,11 @@ mod tests {
         let active = ActiveEvents::default();
 
         // First sighting emits.
-        let first = handle_payload_input(&mut rt, &active, "frigate/events", &payload);
+        let first = handle_payload_input(&mut rt, 0, &active, "frigate/events", &payload);
         assert!(first.unwrap().is_some());
 
         // Identical repeat is suppressed before rendering.
-        let repeat = handle_payload_input(&mut rt, &active, "frigate/events", &payload);
+        let repeat = handle_payload_input(&mut rt, 0, &active, "frigate/events", &payload);
         assert!(repeat.unwrap().is_none());
     }
 
@@ -980,7 +1031,7 @@ mod tests {
         // the suppressed repeat below is distinguishable in the registry.
         let first = to_bytes(&json!({"after":{"id":"abc","severity":"alert"}}));
         assert!(
-            handle_payload_input(&mut rt, &active, "frigate/events", &first)
+            handle_payload_input(&mut rt, 0, &active, "frigate/events", &first)
                 .unwrap()
                 .is_some()
         );
@@ -990,7 +1041,7 @@ mod tests {
         let repeat = json!({"after":{"id":"abc","severity":"info"}});
         let repeat_bytes = to_bytes(&repeat);
         assert!(
-            handle_payload_input(&mut rt, &active, "frigate/events", &repeat_bytes)
+            handle_payload_input(&mut rt, 0, &active, "frigate/events", &repeat_bytes)
                 .unwrap()
                 .is_none(),
             "repeat with unchanged renotify paths should be suppressed"
@@ -999,6 +1050,7 @@ mod tests {
         active.insert(
             1,
             ActiveEvent {
+                topic_idx: 0,
                 event_key: Some("abc".into()),
                 payload: json!({"stale": true}),
                 actions: HashMap::new(),
@@ -1031,15 +1083,15 @@ mod tests {
         let active = ActiveEvents::default();
 
         // Both rules commit the same event key value; each store sees it.
-        let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
         assert!(
-            handle_payload_input(rt, &active, "cam/a", &payload)
+            handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
                 .unwrap()
                 .is_some()
         );
-        let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+        let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
         assert!(
-            handle_payload_input(rt, &active, "cam/b", &payload)
+            handle_payload_input(rt, idx_b, &active, "cam/b", &payload)
                 .unwrap()
                 .is_some()
         );
@@ -1051,16 +1103,16 @@ mod tests {
         drop(tx);
         drain_rollbacks(&mut rx, &mut runtimes);
 
-        let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
         assert!(
-            handle_payload_input(rt, &active, "cam/a", &payload)
+            handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
                 .unwrap()
                 .is_some(),
             "cam/a should re-emit after rollback"
         );
-        let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+        let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
         assert!(
-            handle_payload_input(rt, &active, "cam/b", &payload)
+            handle_payload_input(rt, idx_b, &active, "cam/b", &payload)
                 .unwrap()
                 .is_none(),
             "cam/b should stay suppressed"
@@ -1121,23 +1173,135 @@ mod tests {
         let active = ActiveEvents::default();
 
         // First sighting under rule A emits.
-        let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        let first = handle_payload_input(rt, &active, "cam/a", &payload);
+        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        let first = handle_payload_input(rt, idx_a, &active, "cam/a", &payload);
         assert!(first.unwrap().is_some());
 
         // Repeat under rule A is suppressed by rule A's store.
-        let rt = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        let repeat_a = handle_payload_input(rt, &active, "cam/a", &payload);
+        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        let repeat_a = handle_payload_input(rt, idx_a, &active, "cam/a", &payload);
         assert!(repeat_a.unwrap().is_none());
 
         // Same key value under rule B emits: rule B's store has not seen it.
-        let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-        let first_b = handle_payload_input(rt, &active, "cam/b", &payload);
+        let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+        let first_b = handle_payload_input(rt, idx_b, &active, "cam/b", &payload);
         assert!(first_b.unwrap().is_some());
 
         // Repeat under rule B is suppressed by rule B's store.
-        let rt = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-        let repeat_b = handle_payload_input(rt, &active, "cam/b", &payload);
+        let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+        let repeat_b = handle_payload_input(rt, idx_b, &active, "cam/b", &payload);
         assert!(repeat_b.unwrap().is_none());
+    }
+
+    #[test]
+    fn render_failure_after_commit_rolls_back_dedup_state() {
+        // Broken title template: dedup commits, then rendering fails, so no
+        // notification is ever dispatched for the key.
+        let mut rt = runtime(Topic {
+            pattern: "cam/a".into(),
+            title: "{{ unclosed".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![config::LabeledAction {
+                label: "Open".into(),
+                config: Action::Url(config::UrlAction {
+                    url: "https://example.com".into(),
+                }),
+            }],
+            app_name: None,
+            icon: None,
+            event_key: Some("after.id".into()),
+            renotify_on: Vec::new(),
+            retain: None,
+        });
+        let payload = to_bytes(&json!({"after":{"id":"abc"}}));
+        let json_value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        let active = ActiveEvents::default();
+
+        // The dedup commit happens before rendering.
+        assert!(
+            handle_payload_input(&mut rt, 0, &active, "cam/a", &payload)
+                .unwrap()
+                .is_some()
+        );
+
+        // Render failure requests rollback for the committed key.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
+        let result = render_or_rollback(
+            &rt.rule,
+            &test_env(),
+            &json_value,
+            "cam/a",
+            Some("abc"),
+            &tx,
+        );
+        assert!(result.is_err(), "broken template should fail rendering");
+        drop(tx);
+        let mut runtimes = vec![rt];
+        drain_rollbacks(&mut rx, &mut runtimes);
+        let mut rt = runtimes.swap_remove(0);
+
+        // The key re-emits after rollback instead of staying suppressed
+        // forever.
+        assert!(
+            handle_payload_input(&mut rt, 0, &active, "cam/a", &payload)
+                .unwrap()
+                .is_some(),
+            "key should re-emit after render-failure rollback"
+        );
+    }
+
+    #[test]
+    fn observations_are_namespaced_by_rule_index() {
+        // Two rules whose event keys resolve to the same string: an
+        // observation recorded through rule A must not substitute into
+        // rule B's entry at take() time.
+        let make_topic = |pattern: &str| Topic {
+            pattern: pattern.into(),
+            title: "T".into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![config::LabeledAction {
+                label: "Open".into(),
+                config: Action::Url(config::UrlAction {
+                    url: "https://example.com".into(),
+                }),
+            }],
+            app_name: None,
+            icon: None,
+            event_key: Some("after.id".into()),
+            renotify_on: Vec::new(),
+            retain: None,
+        };
+        let mut runtimes = vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
+        let payload = to_bytes(&json!({"after":{"id":"shared"}}));
+        let active = ActiveEvents::default();
+
+        // Rule A observes and commits the key.
+        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+        assert!(
+            handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
+                .unwrap()
+                .is_some()
+        );
+
+        // Rule B's entry (different rule index, same key string) keeps its
+        // own snapshot: rule A's observation record is not consulted.
+        active.insert(
+            1,
+            ActiveEvent {
+                topic_idx: 1,
+                event_key: Some("shared".into()),
+                payload: json!({"stale": true}),
+                actions: HashMap::new(),
+                retain: RetainStrategy::Last,
+            },
+        );
+        let taken = active.take(1).expect("entry should exist");
+        assert_eq!(
+            taken.payload,
+            json!({"stale": true}),
+            "rule B's take() must not substitute rule A's observation"
+        );
     }
 }

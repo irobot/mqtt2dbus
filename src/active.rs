@@ -2,8 +2,12 @@
 //!
 //! Holds the data needed to render and execute action buttons at click
 //! time: one [`ActiveEvent`] per live D-Bus notification id, plus the
-//! newest observed payload per resolved event key (`latest_payloads`),
-//! which [`RetainStrategy::Last`] clicks resolve against.
+//! newest observed payload per `(topic index, resolved event key)` pair
+//! (`latest_payloads`), which [`RetainStrategy::Last`] clicks resolve
+//! against. Payload records and the `First` retention scan are scoped by
+//! the topic index (the rule's position in the config-order runtimes
+//! slice) so rules resolving to the same key string cannot
+//! cross-contaminate, mirroring the per-rule dedup stores.
 //!
 //! The mutexes are owned internally (one lock site per map, brief guards,
 //! no lock held across `.await`); poisoning is recovered from with a
@@ -30,6 +34,10 @@ const MAX_LATEST_PAYLOADS: usize = 4096;
 /// Per-notification data required to render and execute its action buttons
 /// at click time.
 pub struct ActiveEvent {
+    /// Index of the topic rule (position in the config-order runtimes
+    /// slice) that dispatched this notification; the namespace for
+    /// `latest_payloads` records and the `First` retention scan.
+    pub topic_idx: usize,
     /// Resolved event key at dispatch time. `None` when the key path did
     /// not resolve or the rule configures no `event_key`.
     pub event_key: Option<String>,
@@ -49,28 +57,30 @@ pub struct ActiveEvent {
 pub struct ActiveEvents {
     /// Keyed by D-Bus notification id.
     entries: Mutex<HashMap<u32, ActiveEvent>>,
-    /// Newest observed payload per resolved event key, stamped with a
-    /// monotonic sequence for FIFO eviction.
-    latest_payloads: Mutex<HashMap<String, (u64, Value)>>,
+    /// Newest observed payload per `(topic index, resolved event key)`
+    /// pair, stamped with a monotonic sequence for FIFO eviction.
+    latest_payloads: Mutex<HashMap<(usize, String), (u64, Value)>>,
     next_seq: AtomicU64,
 }
 
 impl ActiveEvents {
     /// Record an observation (emit or suppression) of `payload` for
-    /// resolved event key `key`.
+    /// resolved event key `key` under topic rule `topic_idx`.
     ///
     /// Called by the event-loop task for every observed message with a
     /// resolved key on a rule that has actions, before the dedup decision. Under
     /// [`RetainStrategy::Last`] this is what makes clicks render against
     /// the newest observed payload — including payloads whose own
-    /// notification was suppressed.
-    pub fn record_observation(&self, key: &str, payload: &Value) {
+    /// notification was suppressed. Records are namespaced by
+    /// `topic_idx` so two rules resolving to the same key string stay
+    /// separate.
+    pub fn record_observation(&self, topic_idx: usize, key: &str, payload: &Value) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let mut latest = self.latest_payloads.lock().unwrap_or_else(|e| {
             warn!("latest_payloads lock is poisoned; recovering: {e}");
             e.into_inner()
         });
-        latest.insert(key.to_string(), (seq, payload.clone()));
+        latest.insert((topic_idx, key.to_string()), (seq, payload.clone()));
         // One insert per call: a single oldest-record eviction restores the cap.
         if latest.len() > MAX_LATEST_PAYLOADS
             && let Some(oldest) = oldest_stamped_key(&latest)
@@ -83,11 +93,12 @@ impl ActiveEvents {
     ///
     /// Under [`RetainStrategy::First`] with a resolved event key, the
     /// snapshot is replaced with a clone of an earlier live entry's payload
-    /// for the same key, so every live notification for that key renders
-    /// against the first-sighting payload. "First" is scoped per live
-    /// entry: once all entries for a key are taken, a new sighting starts a
-    /// fresh first sighting. The scan over live entries is O(n); the entry
-    /// count is bounded by live notifications, which is acceptable.
+    /// for the same `(topic_idx, event key)` pair, so every live
+    /// notification for that key renders against the first-sighting
+    /// payload. "First" is scoped per live entry: once all entries for a
+    /// key are taken, a new sighting starts a fresh first sighting. The
+    /// scan over live entries is O(n); the entry count is bounded by live
+    /// notifications, which is acceptable.
     pub fn insert(&self, id: u32, mut event: ActiveEvent) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| {
             warn!("active event entries lock is poisoned; recovering: {e}");
@@ -97,7 +108,7 @@ impl ActiveEvents {
             && let Some(key) = event.event_key.as_deref()
             && let Some(existing) = entries
                 .values()
-                .find(|e| e.event_key.as_deref() == Some(key))
+                .find(|e| e.topic_idx == event.topic_idx && e.event_key.as_deref() == Some(key))
         {
             event.payload = existing.payload.clone();
         }
@@ -107,11 +118,12 @@ impl ActiveEvents {
     /// Remove and return the entry for `id`.
     ///
     /// Under [`RetainStrategy::Last`] with a resolved event key, the newest
-    /// observed payload from `latest_payloads` is substituted into the
-    /// returned event when a record exists, so callers render clicks
-    /// against the newest observed payload without knowing the retention
-    /// policy. Entries with no event key, `First` entries, and `Last`
-    /// entries whose key was evicted from `latest_payloads` keep their own
+    /// observed payload from `latest_payloads` for the entry's
+    /// `(topic_idx, event key)` pair is substituted into the returned
+    /// event when a record exists, so callers render clicks against the
+    /// newest observed payload without knowing the retention policy.
+    /// Entries with no event key, `First` entries, and `Last` entries whose
+    /// pair was evicted from `latest_payloads` keep their own
     /// dispatch-time snapshot.
     pub fn take(&self, id: u32) -> Option<ActiveEvent> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| {
@@ -126,7 +138,7 @@ impl ActiveEvents {
                 warn!("latest_payloads lock is poisoned; recovering: {e}");
                 e.into_inner()
             });
-            if let Some((_, payload)) = latest.get(key) {
+            if let Some((_, payload)) = latest.get(&(entry.topic_idx, key.to_string())) {
                 entry.payload = payload.clone();
             }
         }
@@ -135,7 +147,7 @@ impl ActiveEvents {
 }
 
 /// Key of the record with the lowest sequence stamp.
-fn oldest_stamped_key(map: &HashMap<String, (u64, Value)>) -> Option<String> {
+fn oldest_stamped_key(map: &HashMap<(usize, String), (u64, Value)>) -> Option<(usize, String)> {
     map.iter()
         .min_by_key(|(_, (seq, _))| *seq)
         .map(|(key, _)| key.clone())
@@ -160,10 +172,22 @@ mod tests {
 
     fn event(key: Option<&str>, payload: Value, retain: RetainStrategy) -> ActiveEvent {
         ActiveEvent {
+            topic_idx: 0,
             event_key: key.map(str::to_string),
             payload,
             actions: actions(),
             retain,
+        }
+    }
+
+    /// Same as [`event`] but under a specific topic rule index.
+    fn event_for(topic_idx: usize, key: &str, payload: Value) -> ActiveEvent {
+        ActiveEvent {
+            topic_idx,
+            event_key: Some(key.to_string()),
+            payload,
+            actions: actions(),
+            retain: RetainStrategy::Last,
         }
     }
 
@@ -202,8 +226,8 @@ mod tests {
         );
         // ...followed by an emit refresh and a suppressed repeat; both are
         // recorded as observations, so the click renders against the newest.
-        active.record_observation("k", &json!({"v": "refresh"}));
-        active.record_observation("k", &json!({"v": "suppressed"}));
+        active.record_observation(0, "k", &json!({"v": "refresh"}));
+        active.record_observation(0, "k", &json!({"v": "suppressed"}));
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "suppressed"}));
     }
 
@@ -214,7 +238,7 @@ mod tests {
             1,
             event(Some("k"), json!({"v": "first"}), RetainStrategy::First),
         );
-        active.record_observation("k", &json!({"v": "newest"}));
+        active.record_observation(0, "k", &json!({"v": "newest"}));
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "first"}));
     }
 
@@ -227,7 +251,7 @@ mod tests {
             1,
             event(None, json!({"v": "dispatch"}), RetainStrategy::Last),
         );
-        active.record_observation("k", &json!({"v": "newest"}));
+        active.record_observation(0, "k", &json!({"v": "newest"}));
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
     }
 
@@ -264,13 +288,65 @@ mod tests {
     fn record_observation_fifo_evicts_at_cap() {
         let active = ActiveEvents::default();
         for i in 0..=MAX_LATEST_PAYLOADS {
-            active.record_observation(&format!("k{i:05}"), &json!({"i": i}));
+            active.record_observation(0, &format!("k{i:05}"), &json!({"i": i}));
         }
         let latest = active.latest_payloads.lock().unwrap();
         assert_eq!(latest.len(), MAX_LATEST_PAYLOADS);
-        assert!(!latest.contains_key("k00000"));
-        assert!(latest.contains_key(&format!("k{:05}", MAX_LATEST_PAYLOADS)));
-        assert_eq!(latest["k00001"].1, json!({"i": 1}));
+        assert!(!latest.contains_key(&(0, "k00000".to_string())));
+        assert!(latest.contains_key(&(0, format!("k{:05}", MAX_LATEST_PAYLOADS))));
+        assert_eq!(latest[&(0, "k00001".to_string())].1, json!({"i": 1}));
+    }
+
+    #[test]
+    fn latest_payloads_are_namespaced_by_topic_rule() {
+        let active = ActiveEvents::default();
+        // Two rules whose event keys resolve to the same string stay
+        // separate: rule 1's observation must not substitute into rule 0's
+        // entry at take() time.
+        active.insert(1, event_for(0, "k", json!({"v": "dispatch-a"})));
+        active.insert(2, event_for(1, "k", json!({"v": "dispatch-b"})));
+        active.record_observation(0, "k", &json!({"v": "rule-a-newest"}));
+        active.record_observation(1, "k", &json!({"v": "rule-b-newest"}));
+        assert_eq!(
+            active.take(1).unwrap().payload,
+            json!({"v": "rule-a-newest"})
+        );
+        assert_eq!(
+            active.take(2).unwrap().payload,
+            json!({"v": "rule-b-newest"})
+        );
+    }
+
+    #[test]
+    fn first_retention_scan_ignores_other_topic_rules() {
+        let active = ActiveEvents::default();
+        active.insert(
+            1,
+            ActiveEvent {
+                topic_idx: 0,
+                event_key: Some("k".into()),
+                payload: json!({"v": "rule-a-first"}),
+                actions: actions(),
+                retain: RetainStrategy::First,
+            },
+        );
+        // Rule 1 resolves the same key string but is a different rule: it
+        // keeps its own snapshot instead of copying rule 0's.
+        active.insert(
+            2,
+            ActiveEvent {
+                topic_idx: 1,
+                event_key: Some("k".into()),
+                payload: json!({"v": "rule-b-own"}),
+                actions: actions(),
+                retain: RetainStrategy::First,
+            },
+        );
+        assert_eq!(
+            active.take(1).unwrap().payload,
+            json!({"v": "rule-a-first"})
+        );
+        assert_eq!(active.take(2).unwrap().payload, json!({"v": "rule-b-own"}));
     }
 
     #[test]
