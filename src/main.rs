@@ -31,7 +31,7 @@ use crate::{
     },
     emit::{EmitDecision, EventStore},
     image::fetch_image_as_dbus_hint,
-    path::key_at,
+    path::{EventKey, key_at},
     render::build_environment,
     template::Rendered,
 };
@@ -55,7 +55,7 @@ const ROLLBACK_CHANNEL_CAPACITY: usize = 256;
 #[derive(Debug)]
 struct RollbackRequest {
     topic: String,
-    event_key: String,
+    event_key: EventKey,
 }
 
 /// A configured topic rule paired with its own runtime event store, built
@@ -106,11 +106,11 @@ struct PreparedNotification {
     /// Rendered and validated at click time.
     pub actions: HashMap<String, Action>,
     /// Resolved event key, filled in by the caller after key resolution.
-    pub event_key: Option<String>,
+    pub event_key: Option<EventKey>,
     /// Resolved event key for dedup-state rollback. On dispatch failure
     /// the spawned task sends this over the rollback channel so the
     /// event-loop task can apply [`EventStore::forget`].
-    pub rollback: Option<String>,
+    pub rollback: Option<EventKey>,
     pub retain: RetainStrategy,
 }
 
@@ -122,14 +122,14 @@ struct PreparedNotification {
 fn request_rollback(
     tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
     topic: &str,
-    event_key: Option<&str>,
+    event_key: Option<&EventKey>,
 ) {
     let Some(event_key) = event_key else {
         return;
     };
     if let Err(e) = tx.try_send(RollbackRequest {
         topic: topic.to_string(),
-        event_key: event_key.to_string(),
+        event_key: event_key.clone(),
     }) {
         warn!("dedup rollback send failed ({e}); event key '{event_key}' will not be rolled back");
     }
@@ -185,7 +185,7 @@ fn handle_payload_input(
     active_events: &ActiveEvents,
     topic: &str,
     payload: &[u8],
-) -> Result<Option<(serde_json::Value, Option<String>)>> {
+) -> Result<Option<(serde_json::Value, Option<EventKey>)>> {
     let TopicRuntime { rule, store } = runtime;
 
     // Parse and validate JSON payload
@@ -233,7 +233,7 @@ fn handle_payload_input(
     // so check-then-act on the store is race-free. A suppressed message skips
     // rendering, image fetch, and D-Bus dispatch entirely.
     if rule.event_key.is_some() {
-        let decision = store.decide(resolved_key.as_deref(), &rule.renotify_on, &json_value);
+        let decision = store.decide(resolved_key.as_ref(), &rule.renotify_on, &json_value);
         // Commit at decision time; not gated on dispatch success.
         store.commit(&decision, &rule.renotify_on, &json_value);
         if let EmitDecision::Suppress { reason, .. } = &decision {
@@ -304,7 +304,7 @@ fn render_or_rollback(
     env: &Environment<'_>,
     payload: &serde_json::Value,
     topic: &str,
-    resolved_key: Option<&str>,
+    resolved_key: Option<&EventKey>,
     rollback_tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
 ) -> Result<PreparedNotification> {
     render_notification(rule, env, payload).inspect_err(|_| {
@@ -333,7 +333,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         ctx.env,
         &json_value,
         ctx.topic,
-        resolved_key.as_deref(),
+        resolved_key.as_ref(),
         ctx.rollback_tx,
     )?;
     prepared.event_key = resolved_key.clone();
@@ -351,7 +351,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             error!("failed to create D-Bus proxy: {e}");
             // The dedup commit stands for a notification that was never
             // dispatched; roll it back like a dispatch failure.
-            request_rollback(&rollback_tx, &topic, prepared.rollback.as_deref());
+            request_rollback(&rollback_tx, &topic, prepared.rollback.as_ref());
         }) else {
             return;
         };
@@ -371,7 +371,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
 
         let Ok(id) = dispatch_notification(&proxy, spec).await.inspect_err(|e| {
             error!("notification dispatch failed: {e}");
-            request_rollback(&rollback_tx, &topic, prepared.rollback.as_deref());
+            request_rollback(&rollback_tx, &topic, prepared.rollback.as_ref());
         }) else {
             return;
         };
@@ -970,7 +970,7 @@ mod tests {
         let (_, resolved_key) = handle_payload_input(&mut rt, 0, &active, "t", &to_bytes(&payload))
             .unwrap()
             .expect("first sighting should proceed");
-        assert_eq!(resolved_key.as_deref(), Some("abc"));
+        assert_eq!(resolved_key, Some(EventKey::from("abc")));
 
         // A Last-retention entry with a stale snapshot resolves to the
         // recorded observation at take() time.
@@ -978,7 +978,7 @@ mod tests {
             1,
             ActiveEvent {
                 topic_idx: 0,
-                event_key: Some("abc".into()),
+                event_key: Some(EventKey::from("abc")),
                 payload: json!({"stale": true}),
                 actions: HashMap::new(),
                 retain: RetainStrategy::Last,
@@ -1060,7 +1060,7 @@ mod tests {
             1,
             ActiveEvent {
                 topic_idx: 0,
-                event_key: Some("abc".into()),
+                event_key: Some(EventKey::from("abc")),
                 payload: json!({"stale": true}),
                 actions: HashMap::new(),
                 retain: RetainStrategy::Last,
@@ -1108,7 +1108,7 @@ mod tests {
         // A failed dispatch on cam/a rolls back only cam/a's store, even
         // though rule B holds an entry for the same event key value.
         let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
-        request_rollback(&tx, "cam/a", Some("shared-id"));
+        request_rollback(&tx, "cam/a", Some(&EventKey::from("shared-id")));
         drop(tx);
         drain_rollbacks(&mut rx, &mut runtimes);
 
@@ -1143,7 +1143,7 @@ mod tests {
             retain: None,
         })];
         let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
-        request_rollback(&tx, "gone/topic", Some("shared-id"));
+        request_rollback(&tx, "gone/topic", Some(&EventKey::from("shared-id")));
         drop(tx);
         // Unknown topic: warn + drop, no panic, store untouched.
         drain_rollbacks(&mut rx, &mut runtimes);
@@ -1158,7 +1158,7 @@ mod tests {
         })
         .expect("first send should fit");
         // Channel full: warn + drop, no panic.
-        request_rollback(&tx, "t", Some("shared-id"));
+        request_rollback(&tx, "t", Some(&EventKey::from("shared-id")));
         // No resolved key (rule without event_key): no-op.
         request_rollback(&tx, "t", None);
     }
@@ -1244,7 +1244,7 @@ mod tests {
             &test_env(),
             &json_value,
             "cam/a",
-            Some("abc"),
+            Some(&EventKey::from("abc")),
             &tx,
         );
         assert!(result.is_err(), "broken template should fail rendering");
@@ -1303,7 +1303,7 @@ mod tests {
             1,
             ActiveEvent {
                 topic_idx: 1,
-                event_key: Some("shared".into()),
+                event_key: Some(EventKey::from("shared")),
                 payload: json!({"stale": true}),
                 actions: HashMap::new(),
                 retain: RetainStrategy::Last,

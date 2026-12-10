@@ -24,7 +24,10 @@ use std::{
 use serde_json::Value;
 use tracing::warn;
 
-use crate::config::{Action, RetainStrategy};
+use crate::{
+    config::{Action, RetainStrategy},
+    path::EventKey,
+};
 
 /// Maximum number of `latest_payloads` records. Insertions past this cap
 /// evict the record with the oldest sequence stamp (FIFO by record order),
@@ -40,7 +43,7 @@ pub struct ActiveEvent {
     pub topic_idx: usize,
     /// Resolved event key at dispatch time. `None` when the key path did
     /// not resolve or the rule configures no `event_key`.
-    pub event_key: Option<String>,
+    pub event_key: Option<EventKey>,
     /// Dispatch-time payload snapshot; the render source under `First`
     /// retention and whenever `latest_payloads` has no record for the key.
     pub payload: Value,
@@ -59,7 +62,7 @@ pub struct ActiveEvents {
     entries: Mutex<HashMap<u32, ActiveEvent>>,
     /// Newest observed payload per `(topic index, resolved event key)`
     /// pair, stamped with a monotonic sequence for FIFO eviction.
-    latest_payloads: Mutex<HashMap<(usize, String), (u64, Value)>>,
+    latest_payloads: Mutex<HashMap<(usize, EventKey), (u64, Value)>>,
     next_seq: AtomicU64,
 }
 
@@ -74,13 +77,13 @@ impl ActiveEvents {
     /// notification was suppressed. Records are namespaced by
     /// `topic_idx` so two rules resolving to the same key string stay
     /// separate.
-    pub fn record_observation(&self, topic_idx: usize, key: &str, payload: &Value) {
+    pub fn record_observation(&self, topic_idx: usize, key: &EventKey, payload: &Value) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let mut latest = self.latest_payloads.lock().unwrap_or_else(|e| {
             warn!("latest_payloads lock is poisoned; recovering: {e}");
             e.into_inner()
         });
-        latest.insert((topic_idx, key.to_string()), (seq, payload.clone()));
+        latest.insert((topic_idx, key.clone()), (seq, payload.clone()));
         // One insert per call: a single oldest-record eviction restores the cap.
         if latest.len() > MAX_LATEST_PAYLOADS
             && let Some(oldest) = oldest_stamped_key(&latest)
@@ -105,10 +108,10 @@ impl ActiveEvents {
             e.into_inner()
         });
         if event.retain == RetainStrategy::First
-            && let Some(key) = event.event_key.as_deref()
+            && let Some(key) = event.event_key.as_ref()
             && let Some(existing) = entries
                 .values()
-                .find(|e| e.topic_idx == event.topic_idx && e.event_key.as_deref() == Some(key))
+                .find(|e| e.topic_idx == event.topic_idx && e.event_key.as_ref() == Some(key))
         {
             event.payload = existing.payload.clone();
         }
@@ -132,13 +135,13 @@ impl ActiveEvents {
         });
         let mut entry = entries.remove(&id)?;
         if entry.retain == RetainStrategy::Last
-            && let Some(key) = entry.event_key.as_deref()
+            && let Some(key) = entry.event_key.as_ref()
         {
             let latest = self.latest_payloads.lock().unwrap_or_else(|e| {
                 warn!("latest_payloads lock is poisoned; recovering: {e}");
                 e.into_inner()
             });
-            if let Some((_, payload)) = latest.get(&(entry.topic_idx, key.to_string())) {
+            if let Some((_, payload)) = latest.get(&(entry.topic_idx, key.clone())) {
                 entry.payload = payload.clone();
             }
         }
@@ -147,7 +150,7 @@ impl ActiveEvents {
 }
 
 /// Key of the record with the lowest sequence stamp.
-fn oldest_stamped_key(map: &HashMap<(usize, String), (u64, Value)>) -> Option<(usize, String)> {
+fn oldest_stamped_key(map: &HashMap<(usize, EventKey), (u64, Value)>) -> Option<(usize, EventKey)> {
     map.iter()
         .min_by_key(|(_, (seq, _))| *seq)
         .map(|(key, _)| key.clone())
@@ -170,10 +173,14 @@ mod tests {
         map
     }
 
+    fn ek(s: &str) -> EventKey {
+        EventKey::from(s)
+    }
+
     fn event(key: Option<&str>, payload: Value, retain: RetainStrategy) -> ActiveEvent {
         ActiveEvent {
             topic_idx: 0,
-            event_key: key.map(str::to_string),
+            event_key: key.map(EventKey::from),
             payload,
             actions: actions(),
             retain,
@@ -184,7 +191,7 @@ mod tests {
     fn event_for(topic_idx: usize, key: &str, payload: Value) -> ActiveEvent {
         ActiveEvent {
             topic_idx,
-            event_key: Some(key.to_string()),
+            event_key: Some(EventKey::from(key)),
             payload,
             actions: actions(),
             retain: RetainStrategy::Last,
@@ -196,7 +203,7 @@ mod tests {
         let active = ActiveEvents::default();
         active.insert(7, event(Some("k"), json!({"v": 1}), RetainStrategy::Last));
         let taken = active.take(7).expect("entry should exist");
-        assert_eq!(taken.event_key.as_deref(), Some("k"));
+        assert_eq!(taken.event_key, Some(ek("k")));
         assert_eq!(taken.payload, json!({"v": 1}));
         assert!(taken.actions.contains_key("action_0"));
     }
@@ -226,8 +233,8 @@ mod tests {
         );
         // ...followed by an emit refresh and a suppressed repeat; both are
         // recorded as observations, so the click renders against the newest.
-        active.record_observation(0, "k", &json!({"v": "refresh"}));
-        active.record_observation(0, "k", &json!({"v": "suppressed"}));
+        active.record_observation(0, &ek("k"), &json!({"v": "refresh"}));
+        active.record_observation(0, &ek("k"), &json!({"v": "suppressed"}));
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "suppressed"}));
     }
 
@@ -238,7 +245,7 @@ mod tests {
             1,
             event(Some("k"), json!({"v": "first"}), RetainStrategy::First),
         );
-        active.record_observation(0, "k", &json!({"v": "newest"}));
+        active.record_observation(0, &ek("k"), &json!({"v": "newest"}));
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "first"}));
     }
 
@@ -251,7 +258,7 @@ mod tests {
             1,
             event(None, json!({"v": "dispatch"}), RetainStrategy::Last),
         );
-        active.record_observation(0, "k", &json!({"v": "newest"}));
+        active.record_observation(0, &ek("k"), &json!({"v": "newest"}));
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
     }
 
@@ -288,13 +295,13 @@ mod tests {
     fn record_observation_fifo_evicts_at_cap() {
         let active = ActiveEvents::default();
         for i in 0..=MAX_LATEST_PAYLOADS {
-            active.record_observation(0, &format!("k{i:05}"), &json!({"i": i}));
+            active.record_observation(0, &EventKey::from(format!("k{i:05}")), &json!({"i": i}));
         }
         let latest = active.latest_payloads.lock().unwrap();
+        assert!(!latest.contains_key(&(0, EventKey::from("k00000"))));
+        assert!(latest.contains_key(&(0, EventKey::from(format!("k{:05}", MAX_LATEST_PAYLOADS)))));
+        assert_eq!(latest[&(0, EventKey::from("k00001"))].1, json!({"i": 1}));
         assert_eq!(latest.len(), MAX_LATEST_PAYLOADS);
-        assert!(!latest.contains_key(&(0, "k00000".to_string())));
-        assert!(latest.contains_key(&(0, format!("k{:05}", MAX_LATEST_PAYLOADS))));
-        assert_eq!(latest[&(0, "k00001".to_string())].1, json!({"i": 1}));
     }
 
     #[test]
@@ -305,8 +312,8 @@ mod tests {
         // entry at take() time.
         active.insert(1, event_for(0, "k", json!({"v": "dispatch-a"})));
         active.insert(2, event_for(1, "k", json!({"v": "dispatch-b"})));
-        active.record_observation(0, "k", &json!({"v": "rule-a-newest"}));
-        active.record_observation(1, "k", &json!({"v": "rule-b-newest"}));
+        active.record_observation(0, &ek("k"), &json!({"v": "rule-a-newest"}));
+        active.record_observation(1, &ek("k"), &json!({"v": "rule-b-newest"}));
         assert_eq!(
             active.take(1).unwrap().payload,
             json!({"v": "rule-a-newest"})
@@ -324,7 +331,7 @@ mod tests {
             1,
             ActiveEvent {
                 topic_idx: 0,
-                event_key: Some("k".into()),
+                event_key: Some(EventKey::from("k")),
                 payload: json!({"v": "rule-a-first"}),
                 actions: actions(),
                 retain: RetainStrategy::First,
@@ -336,7 +343,7 @@ mod tests {
             2,
             ActiveEvent {
                 topic_idx: 1,
-                event_key: Some("k".into()),
+                event_key: Some(EventKey::from("k")),
                 payload: json!({"v": "rule-b-own"}),
                 actions: actions(),
                 retain: RetainStrategy::First,
