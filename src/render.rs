@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use minijinja::{Environment, Value};
 
 use crate::config::{Action, CommandAction, LabeledAction, Topic, UrlAction};
+use crate::template::Rendered;
 
 /// Maximum allowed length (in bytes) for a command or any single argument.
 pub const MAX_COMMAND_LEN: usize = 4096;
@@ -58,13 +59,16 @@ pub fn build_environment() -> Environment<'static> {
 /// Construction validates; an invalid value cannot exist in this type.
 #[derive(Clone, Debug)]
 pub struct ExecutableCommandAction {
+    /// Never template-rendered, by design: rendering it would allow
+    /// payload-controlled binary substitution. Feeds
+    /// `std::process::Command::new` directly.
     pub command: String,
-    pub args: Vec<String>,
+    pub args: Vec<Rendered>,
 }
 
 impl ExecutableCommandAction {
     /// Fails on empty command, null bytes, and strings exceeding MAX_COMMAND_LEN.
-    pub fn new(command: String, args: Vec<String>) -> Result<Self, String> {
+    pub fn new(command: String, args: Vec<Rendered>) -> Result<Self, String> {
         if command.is_empty() {
             return Err("command must not be empty".into());
         }
@@ -82,6 +86,7 @@ impl ExecutableCommandAction {
             ));
         }
         for arg in &args {
+            let arg = arg.as_str();
             if let Some(pos) = arg.find('\0') {
                 return Err(format!("argument '{}' contains a null byte", &arg[..pos]));
             }
@@ -101,7 +106,7 @@ impl ExecutableCommandAction {
 /// Carries final values, validated at construction.
 #[derive(Clone, Debug)]
 pub enum ExecutableAction {
-    Url(String),
+    Url(Rendered),
     Command(ExecutableCommandAction),
 }
 
@@ -109,7 +114,7 @@ pub enum ExecutableAction {
 /// action config (rendered and validated at click time).
 #[derive(Clone, Debug)]
 pub struct RenderedAction {
-    pub label: String,
+    pub label: Rendered,
     pub action: Action,
 }
 
@@ -117,16 +122,17 @@ pub struct RenderedAction {
 /// No templates remain. Image is a URL (fetching happens elsewhere).
 #[derive(Debug)]
 pub struct RenderedTopic {
-    pub title: String,
-    pub body: String,
-    pub image: Option<String>,
+    pub title: Rendered,
+    pub body: Rendered,
+    pub image: Option<Rendered>,
     pub actions: Vec<RenderedAction>,
-    pub app_name: String,
-    pub icon: String,
+    pub app_name: Rendered,
+    pub icon: Rendered,
 }
 
 /// Validate that a rendered URL uses an allowed scheme.
-fn validate_url_scheme(url_str: &str) -> Result<String> {
+fn validate_url_scheme(url: &Rendered) -> Result<Rendered> {
+    let url_str = url.as_str();
     let parsed = url::Url::parse(url_str)
         .with_context(|| format!("rendered action URL is not a valid URL: '{url_str}'"))?;
     if !ALLOWED_URL_SCHEMES.contains(&parsed.scheme()) {
@@ -137,26 +143,28 @@ fn validate_url_scheme(url_str: &str) -> Result<String> {
             url_str
         );
     }
-    Ok(url_str.to_string())
+    Ok(url.clone())
 }
 
 impl Topic {
     /// Render all templates. Action labels are rendered; action payloads are
     /// carried through raw for click-time rendering and validation.
     pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedTopic> {
-        let title = env
-            .render_str(&self.title, ctx)
+        let title = self
+            .title
+            .render(env, ctx)
             .with_context(|| format!("failed to render title for topic {}", self.pattern))?;
 
-        let body = env
-            .render_str(&self.body, ctx)
+        let body = self
+            .body
+            .render(env, ctx)
             .with_context(|| format!("failed to render body for topic {}", self.pattern))?;
 
         let image = self
             .image
             .as_ref()
             .map(|template| {
-                env.render_str(template, ctx).with_context(|| {
+                template.render(env, ctx).with_context(|| {
                     format!(
                         "failed to render image template: {} for topic: {}",
                         self.pattern, template
@@ -164,7 +172,7 @@ impl Topic {
                 })
             })
             .transpose()?
-            .filter(|s| !s.is_empty());
+            .filter(|url| !url.as_str().is_empty());
 
         let actions = self
             .actions
@@ -184,22 +192,23 @@ impl Topic {
             .app_name
             .as_ref()
             .map(|template| {
-                env.render_str(template, ctx).with_context(|| {
+                template.render(env, ctx).with_context(|| {
                     format!("failed to render app_name for topic {}", self.pattern)
                 })
             })
             .transpose()?
-            .unwrap_or_else(|| "mqtt2dbus".to_string());
+            .unwrap_or_else(|| Rendered::literal("mqtt2dbus"));
 
         let icon = self
             .icon
             .as_ref()
             .map(|template| {
-                env.render_str(template, ctx)
+                template
+                    .render(env, ctx)
                     .with_context(|| format!("failed to render icon for topic {}", self.pattern))
             })
             .transpose()?
-            .unwrap_or_default();
+            .unwrap_or(Rendered::EMPTY);
 
         Ok(RenderedTopic {
             title,
@@ -215,8 +224,9 @@ impl Topic {
 impl LabeledAction {
     /// Render the label template. The action payload is untouched; it is
     /// rendered and validated at click time by [`Action::to_executable`].
-    pub fn render_label(&self, env: &Environment<'_>, ctx: &Value) -> Result<String> {
-        env.render_str(&self.label, ctx)
+    pub fn render_label(&self, env: &Environment<'_>, ctx: &Value) -> Result<Rendered> {
+        self.label
+            .render(env, ctx)
             .with_context(|| format!("failed to render action label '{}'", self.label))
     }
 }
@@ -227,8 +237,8 @@ impl Action {
     pub fn to_executable(&self, env: &Environment<'_>, ctx: &Value) -> Result<ExecutableAction> {
         match self {
             Action::Url(UrlAction { url }) => {
-                let rendered_url = env
-                    .render_str(url, ctx)
+                let rendered_url = url
+                    .render(env, ctx)
                     .with_context(|| format!("failed to render action URL template '{url}'"))?;
                 let validated = validate_url_scheme(&rendered_url)?;
                 Ok(ExecutableAction::Url(validated))
@@ -236,7 +246,7 @@ impl Action {
             Action::Command(CommandAction { command, args }) => {
                 let rendered_args = args
                     .iter()
-                    .map(|arg| env.render_str(arg, ctx))
+                    .map(|arg| arg.render(env, ctx))
                     .collect::<Result<Vec<_>, _>>()?;
                 let exec = ExecutableCommandAction::new(command.clone(), rendered_args)
                     .map_err(|e| anyhow::anyhow!("command action validation failed: {e}"))?;
@@ -250,6 +260,10 @@ impl Action {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    fn tmpl(s: &str) -> crate::template::Template {
+        s.into()
+    }
 
     fn render_ctx(json: &str) -> Value {
         serde_json::from_str(json).expect("failed to parse render context as JSON")
@@ -290,9 +304,9 @@ mod tests {
 
         let topic = Topic {
             pattern: "frigate/events".to_string(),
-            title: "Title".to_string(),
-            body: "Body".to_string(),
-            image: Some(String::new()),
+            title: tmpl("Title"),
+            body: tmpl("Body"),
+            image: Some(tmpl("")),
             actions: Vec::new(),
             app_name: None,
             icon: None,
@@ -312,8 +326,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "frigate/events".to_string(),
-            title: "{{ ".to_string(),
-            body: "Body".to_string(),
+            title: tmpl("{{ "),
+            body: tmpl("Body"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -334,8 +348,8 @@ mod tests {
         let action = Action::Command(CommandAction {
             command: "mpv".to_string(),
             args: vec![
-                "{{ camera_name }}/index.m3u8".to_string(),
-                "--gpu-api=opengl".to_string(),
+                tmpl("{{ camera_name }}/index.m3u8"),
+                tmpl("--gpu-api=opengl"),
             ],
         });
 
@@ -344,8 +358,8 @@ mod tests {
             ExecutableAction::Command(ExecutableCommandAction { command, args }) => {
                 assert_eq!(command, "mpv");
                 assert_eq!(args.len(), 2);
-                assert_eq!(args[0], "front_door/index.m3u8");
-                assert_eq!(args[1], "--gpu-api=opengl");
+                assert_eq!(args[0].as_str(), "front_door/index.m3u8");
+                assert_eq!(args[1].as_str(), "--gpu-api=opengl");
             }
             _ => panic!("expected an ExecutableAction::Command"),
         }
@@ -374,12 +388,14 @@ mod tests {
         let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
         let action = Action::Url(UrlAction {
-            url: "https://example.com/{{ camera_name }}".to_string(),
+            url: tmpl("https://example.com/{{ camera_name }}"),
         });
 
         let rendered = action.to_executable(&env, &ctx).unwrap();
         match rendered {
-            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com/front_door"),
+            ExecutableAction::Url(url) => {
+                assert_eq!(url.as_str(), "https://example.com/front_door")
+            }
             _ => panic!("expected an ExecutableAction::Url"),
         }
     }
@@ -390,18 +406,18 @@ mod tests {
         let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
         let labeled = LabeledAction {
-            label: "Open {{ camera_name }}".to_string(),
+            label: tmpl("Open {{ camera_name }}"),
             config: Action::Url(UrlAction {
-                url: "https://example.com/{{ camera_name }}".to_string(),
+                url: tmpl("https://example.com/{{ camera_name }}"),
             }),
         };
 
         let label = labeled.render_label(&env, &ctx).unwrap();
-        assert_eq!(label, "Open front_door");
+        assert_eq!(label.as_str(), "Open front_door");
         // The action config is untouched by label rendering.
         match &labeled.config {
             Action::Url(UrlAction { url }) => {
-                assert_eq!(url, "https://example.com/{{ camera_name }}")
+                assert_eq!(url, &tmpl("https://example.com/{{ camera_name }}"))
             }
             _ => panic!("expected an Action::Url"),
         }
@@ -414,8 +430,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "frigate/events".to_string(),
-            title: "{{ camera_name }} snapshot".to_string(),
-            body: "Motion detected on {{ camera_name }}".to_string(),
+            title: tmpl("{{ camera_name }} snapshot"),
+            body: tmpl("Motion detected on {{ camera_name }}"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -426,8 +442,8 @@ mod tests {
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.title, "front_door snapshot");
-        assert_eq!(rendered.body, "Motion detected on front_door");
+        assert_eq!(rendered.title.as_str(), "front_door snapshot");
+        assert_eq!(rendered.body.as_str(), "Motion detected on front_door");
     }
 
     #[test]
@@ -446,9 +462,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "frigate/reviews".to_string(),
-            title: "{{ after.severity | capitalize }}".to_string(),
-            body: "A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"
-                .to_string(),
+            title: tmpl("{{ after.severity | capitalize }}"),
+            body: tmpl("A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -459,8 +474,8 @@ mod tests {
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.title, "Record");
-        assert_eq!(rendered.body, "A person, car detected: front_door");
+        assert_eq!(rendered.title.as_str(), "Record");
+        assert_eq!(rendered.body.as_str(), "A person, car detected: front_door");
     }
 
     #[test]
@@ -475,12 +490,11 @@ mod tests {
 
         let topic = Topic {
             pattern: "frigate/reviews".to_string(),
-            title: "Event".to_string(),
-            body: "Body".to_string(),
-            image: Some(
-                "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg"
-                    .to_string(),
-            ),
+            title: tmpl("Event"),
+            body: tmpl("Body"),
+            image: Some(tmpl(
+                "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg",
+            )),
             actions: Vec::new(),
             app_name: None,
             icon: None,
@@ -491,7 +505,7 @@ mod tests {
 
         let rendered = topic.render(&env, &ctx).unwrap();
         assert_eq!(
-            rendered.image.as_deref(),
+            rendered.image.as_ref().map(Rendered::as_str),
             Some("https://frigate.example.com/api/events/1718987128.947436-g92ztx/thumbnail.jpg")
         );
     }
@@ -503,8 +517,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "t".to_string(),
-            title: "{{ env('MY_VAR') }}".to_string(),
-            body: "b".to_string(),
+            title: tmpl("{{ env('MY_VAR') }}"),
+            body: tmpl("b"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -515,7 +529,7 @@ mod tests {
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.title, "render_value");
+        assert_eq!(rendered.title.as_str(), "render_value");
     }
 
     #[test]
@@ -525,8 +539,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "t".to_string(),
-            title: "[{{ env('DOES_NOT_EXIST') }}]".to_string(),
-            body: "b".to_string(),
+            title: tmpl("[{{ env('DOES_NOT_EXIST') }}]"),
+            body: tmpl("b"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -538,7 +552,7 @@ mod tests {
 
         let rendered = topic.render(&env, &ctx).unwrap();
         // Missing var → UNDEFINED → renders as empty string.
-        assert_eq!(rendered.title, "[]");
+        assert_eq!(rendered.title.as_str(), "[]");
     }
 
     #[test]
@@ -548,8 +562,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "t".to_string(),
-            title: "{{ env('RECUR') }}".to_string(),
-            body: "b".to_string(),
+            title: tmpl("{{ env('RECUR') }}"),
+            body: tmpl("b"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -561,7 +575,7 @@ mod tests {
 
         let rendered = topic.render(&env, &ctx).unwrap();
         // The function returns the raw string; it is NOT re-parsed as a template.
-        assert_eq!(rendered.title, "{{ env('OTHER') }}");
+        assert_eq!(rendered.title.as_str(), "{{ env('OTHER') }}");
     }
 
     #[test]
@@ -576,8 +590,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "t".to_string(),
-            title: format!("{{{{ read('{}') }}}}", file.path().display()),
-            body: "b".to_string(),
+            title: tmpl(&format!("{{{{ read('{}') }}}}", file.path().display())),
+            body: tmpl("b"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -589,7 +603,7 @@ mod tests {
 
         let rendered = topic.render(&env, &ctx).unwrap();
         // Trailing newline is trimmed.
-        assert_eq!(rendered.title, "my_secret_value");
+        assert_eq!(rendered.title.as_str(), "my_secret_value");
     }
 
     #[test]
@@ -604,8 +618,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "t".to_string(),
-            title: format!("[{{{{ read('{}') }}}}]", path.display()),
-            body: "b".to_string(),
+            title: tmpl(&format!("[{{{{ read('{}') }}}}]", path.display())),
+            body: tmpl("b"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -617,7 +631,7 @@ mod tests {
 
         let rendered = topic.render(&env, &ctx).unwrap();
         // Missing file → UNDEFINED → renders as empty string.
-        assert_eq!(rendered.title, "[]");
+        assert_eq!(rendered.title.as_str(), "[]");
     }
 
     #[test]
@@ -632,8 +646,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "t".to_string(),
-            title: format!("[{{{{ read('{}') }}}}]", file.path().display()),
-            body: "b".to_string(),
+            title: tmpl(&format!("[{{{{ read('{}') }}}}]", file.path().display())),
+            body: tmpl("b"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -645,7 +659,7 @@ mod tests {
 
         let rendered = topic.render(&env, &ctx).unwrap();
         // Only the final trailing newline is trimmed; internal newlines preserved.
-        assert_eq!(rendered.title, "[line1\nline2]");
+        assert_eq!(rendered.title.as_str(), "[line1\nline2]");
     }
 
     #[test]
@@ -662,7 +676,8 @@ mod tests {
 
     #[test]
     fn test_executable_command_new_rejects_null_byte_in_arg() {
-        let err = ExecutableCommandAction::new("ok".into(), vec!["a\0b".into()]).unwrap_err();
+        let err =
+            ExecutableCommandAction::new("ok".into(), vec![Rendered::literal("a\0b")]).unwrap_err();
         assert!(err.contains("null byte"));
     }
 
@@ -676,15 +691,17 @@ mod tests {
     #[test]
     fn test_executable_command_new_rejects_long_arg() {
         let long = "x".repeat(MAX_COMMAND_LEN + 1);
-        let err = ExecutableCommandAction::new("ok".into(), vec![long]).unwrap_err();
+        let err =
+            ExecutableCommandAction::new("ok".into(), vec![Rendered::literal(long)]).unwrap_err();
         assert!(err.contains("max"));
     }
 
     #[test]
     fn test_executable_command_new_accepts_valid() {
-        let exec = ExecutableCommandAction::new("mpv".into(), vec!["-q".into()]).unwrap();
+        let exec =
+            ExecutableCommandAction::new("mpv".into(), vec![Rendered::literal("-q")]).unwrap();
         assert_eq!(exec.command, "mpv");
-        assert_eq!(exec.args, vec!["-q"]);
+        assert_eq!(exec.args, vec![Rendered::literal("-q")]);
     }
 
     #[test]
@@ -694,21 +711,21 @@ mod tests {
 
         let topic = Topic {
             pattern: "test".to_string(),
-            title: "T".to_string(),
-            body: "B".to_string(),
+            title: tmpl("T"),
+            body: tmpl("B"),
             image: None,
             actions: vec![
                 LabeledAction {
-                    label: "Open {{ camera }}".to_string(),
+                    label: tmpl("Open {{ camera }}"),
                     config: Action::Url(UrlAction {
                         url: "https://ex.com/{{ camera }}".into(),
                     }),
                 },
                 LabeledAction {
-                    label: "Play".to_string(),
+                    label: tmpl("Play"),
                     config: Action::Command(CommandAction {
                         command: "mpv".into(),
-                        args: vec!["{{ camera }}.m3u8".into()],
+                        args: vec![tmpl("{{ camera }}.m3u8")],
                     }),
                 },
             ],
@@ -722,19 +739,19 @@ mod tests {
         let rendered = topic.render(&env, &ctx).unwrap();
         assert_eq!(rendered.actions.len(), 2);
         // Labels are rendered at dispatch time...
-        assert_eq!(rendered.actions[0].label, "Open front");
+        assert_eq!(rendered.actions[0].label.as_str(), "Open front");
         // ...action payloads stay raw (templates intact) for click time.
         match &rendered.actions[0].action {
             Action::Url(UrlAction { url }) => {
-                assert_eq!(url, "https://ex.com/{{ camera }}")
+                assert_eq!(url, &tmpl("https://ex.com/{{ camera }}"))
             }
             _ => panic!("expected Url"),
         }
-        assert_eq!(rendered.actions[1].label, "Play");
+        assert_eq!(rendered.actions[1].label.as_str(), "Play");
         match &rendered.actions[1].action {
             Action::Command(cmd) => {
                 assert_eq!(cmd.command, "mpv");
-                assert_eq!(cmd.args, vec!["{{ camera }}.m3u8"]);
+                assert_eq!(cmd.args, vec![tmpl("{{ camera }}.m3u8")]);
             }
             _ => panic!("expected Command"),
         }
@@ -745,11 +762,11 @@ mod tests {
         let env = Environment::new();
         let ctx = render_ctx(r#"{}"#);
         let action = Action::Url(UrlAction {
-            url: "http://example.com".to_string(),
+            url: tmpl("http://example.com"),
         });
         let rendered = action.to_executable(&env, &ctx).unwrap();
         match rendered {
-            ExecutableAction::Url(url) => assert_eq!(url, "http://example.com"),
+            ExecutableAction::Url(url) => assert_eq!(url.as_str(), "http://example.com"),
             _ => panic!("expected Url variant"),
         }
     }
@@ -759,11 +776,11 @@ mod tests {
         let env = Environment::new();
         let ctx = render_ctx(r#"{}"#);
         let action = Action::Url(UrlAction {
-            url: "https://example.com".to_string(),
+            url: tmpl("https://example.com"),
         });
         let rendered = action.to_executable(&env, &ctx).unwrap();
         match rendered {
-            ExecutableAction::Url(url) => assert_eq!(url, "https://example.com"),
+            ExecutableAction::Url(url) => assert_eq!(url.as_str(), "https://example.com"),
             _ => panic!("expected Url variant"),
         }
     }
@@ -773,7 +790,7 @@ mod tests {
         let env = Environment::new();
         let ctx = render_ctx(r#"{}"#);
         let action = Action::Url(UrlAction {
-            url: "file:///etc/passwd".to_string(),
+            url: tmpl("file:///etc/passwd"),
         });
         assert!(action.to_executable(&env, &ctx).is_err());
     }
@@ -783,7 +800,7 @@ mod tests {
         let env = Environment::new();
         let ctx = render_ctx(r#"{}"#);
         let action = Action::Url(UrlAction {
-            url: "myapp://open/something".to_string(),
+            url: tmpl("myapp://open/something"),
         });
         assert!(action.to_executable(&env, &ctx).is_err());
     }
@@ -794,7 +811,7 @@ mod tests {
         let env = Environment::new();
         let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
         let action = Action::Url(UrlAction {
-            url: "{{ url }}".to_string(),
+            url: tmpl("{{ url }}"),
         });
         assert!(action.to_executable(&env, &ctx).is_err());
     }
@@ -804,7 +821,7 @@ mod tests {
         let env = Environment::new();
         let ctx = render_ctx(r#"{}"#);
         let action = Action::Url(UrlAction {
-            url: "not a url".to_string(),
+            url: tmpl("not a url"),
         });
         assert!(action.to_executable(&env, &ctx).is_err());
     }
@@ -816,11 +833,11 @@ mod tests {
 
         let topic = Topic {
             pattern: "test".to_string(),
-            title: "T".to_string(),
-            body: "B".to_string(),
+            title: tmpl("T"),
+            body: tmpl("B"),
             image: None,
             actions: vec![LabeledAction {
-                label: "Bad".to_string(),
+                label: tmpl("Bad"),
                 config: Action::Command(CommandAction {
                     command: String::new(), // empty → invalid
                     args: vec![],
@@ -853,13 +870,13 @@ mod tests {
 
         let topic = Topic {
             pattern: "test".to_string(),
-            title: "T".to_string(),
-            body: "B".to_string(),
+            title: tmpl("T"),
+            body: tmpl("B"),
             image: None,
             actions: vec![LabeledAction {
-                label: "Open".to_string(),
+                label: tmpl("Open"),
                 config: Action::Url(UrlAction {
-                    url: "{{ url }}".to_string(),
+                    url: tmpl("{{ url }}"),
                 }),
             }],
             app_name: None,
@@ -884,8 +901,8 @@ mod tests {
 
         let topic = Topic {
             pattern: "frigate/events".to_string(),
-            title: "T".to_string(),
-            body: "B".to_string(),
+            title: tmpl("T"),
+            body: tmpl("B"),
             image: None,
             actions: Vec::new(),
             app_name: None,
@@ -896,8 +913,8 @@ mod tests {
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.app_name, "mqtt2dbus");
-        assert_eq!(rendered.icon, "");
+        assert_eq!(rendered.app_name.as_str(), "mqtt2dbus");
+        assert_eq!(rendered.icon.as_str(), "");
     }
 
     #[test]
@@ -907,19 +924,19 @@ mod tests {
 
         let topic = Topic {
             pattern: "frigate/events".to_string(),
-            title: "T".to_string(),
-            body: "B".to_string(),
+            title: tmpl("T"),
+            body: tmpl("B"),
             image: None,
             actions: Vec::new(),
-            app_name: Some("Frigate {{ camera }}".to_string()),
-            icon: Some("video-camera".to_string()),
+            app_name: Some(tmpl("Frigate {{ camera }}")),
+            icon: Some(tmpl("video-camera")),
             event_key: None,
             renotify_on: Vec::new(),
             retain: None,
         };
 
         let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.app_name, "Frigate front_door");
-        assert_eq!(rendered.icon, "video-camera");
+        assert_eq!(rendered.app_name.as_str(), "Frigate front_door");
+        assert_eq!(rendered.icon.as_str(), "video-camera");
     }
 }

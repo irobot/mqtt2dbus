@@ -5,6 +5,7 @@ mod emit;
 mod image;
 mod path;
 mod render;
+mod template;
 
 use clap::Parser;
 use config::Cli;
@@ -32,6 +33,7 @@ use crate::{
     image::fetch_image_as_dbus_hint,
     path::key_at,
     render::build_environment,
+    template::Rendered,
 };
 
 /// Maximum MQTT packet size in bytes (1 MB), applied to both incoming and
@@ -95,7 +97,7 @@ struct PreparedNotification {
     /// fills it in after fetching.
     pub spec: RenderedNotification,
     /// Rendered image URL to fetch (if the topic rule has one).
-    pub image_url: Option<String>,
+    pub image_url: Option<Rendered>,
     /// Raw (unrendered) actions keyed by D-Bus action key (`action_{i}`).
     /// Rendered and validated at click time.
     pub actions: HashMap<String, Action>,
@@ -261,7 +263,7 @@ fn render_notification(
 
     for (i, ra) in rendered.actions.iter().enumerate() {
         let key = format!("action_{i}");
-        dbus_actions.extend([key.clone(), ra.label.clone()]);
+        dbus_actions.extend([key.clone(), ra.label.as_str().to_string()]);
         actions.insert(key, ra.action.clone());
     }
 
@@ -348,7 +350,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         };
 
         let image_data = if let Some(url) = &prepared.image_url {
-            fetch_image_as_dbus_hint(&http, url)
+            fetch_image_as_dbus_hint(&http, url.as_str())
                 .await
                 .inspect_err(|e| warn!("image fetch failed: {e:#}"))
                 .ok()
@@ -866,8 +868,8 @@ mod tests {
         });
         let payload = json!({"name": "front", "count": 3});
         let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
-        assert_eq!(prepared.spec.title, "front");
-        assert_eq!(prepared.spec.body, "detected 3");
+        assert_eq!(prepared.spec.title.as_str(), "front");
+        assert_eq!(prepared.spec.body.as_str(), "detected 3");
         assert!(prepared.image_url.is_none());
     }
 
@@ -899,7 +901,7 @@ mod tests {
         // The raw template is retained for click-time rendering.
         match &prepared.actions["action_0"] {
             Action::Url(url_action) => {
-                assert_eq!(url_action.url, "https://example.com/{{ id }}")
+                assert_eq!(url_action.url, "https://example.com/{{ id }}".into())
             }
             other => panic!("expected Action::Url, got: {other:?}"),
         }

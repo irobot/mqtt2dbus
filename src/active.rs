@@ -164,7 +164,7 @@ mod tests {
         map.insert(
             "action_0".to_string(),
             Action::Url(UrlAction {
-                url: "https://example.com".to_string(),
+                url: "https://example.com".into(),
             }),
         );
         map
