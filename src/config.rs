@@ -5,6 +5,8 @@ use serde::Deserialize;
 use std::{collections::HashMap, path::PathBuf};
 use tracing::{debug, warn};
 
+use crate::template::Template;
+
 #[derive(Parser, Default)]
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
 pub struct Cli {
@@ -290,7 +292,7 @@ impl Config {
 
 #[derive(Debug, Deserialize)]
 pub struct LabeledAction {
-    pub label: String,
+    pub label: Template,
     // fixme(rename): Is this a config, an action or a configuration/templates for the action?
     #[serde(flatten)]
     pub config: Action,
@@ -310,19 +312,23 @@ pub enum Action {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UrlAction {
-    pub url: String,
+    pub url: Template,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandAction {
     /// if present, spawn this
+    ///
+    /// Never template-rendered, by design: rendering it would allow
+    /// payload-controlled binary substitution. `args` ARE rendered; see
+    /// [`Action::to_executable`].
     pub command: String,
     /// Args for the command. These are rendered through minijinja with the
     /// MQTT payload as context, so their values are attacker-influenced.
     /// The invoked program should treat them as untrusted input.
     #[serde(default)]
-    pub args: Vec<String>,
+    pub args: Vec<Template>,
 }
 
 /// A topic rule. Per-message rendering is implemented in [`crate::render`].
@@ -338,20 +344,20 @@ pub struct Topic {
     /// output and actions can end up wrong or broken. Use narrowly-targeted topics per payload type.
     #[serde(rename = "match")]
     pub pattern: String,
-    pub title: String,
-    pub body: String,
+    pub title: Template,
+    pub body: Template,
     #[serde(default)]
-    pub image: Option<String>,
+    pub image: Option<Template>,
     #[serde(default)]
     pub actions: Vec<LabeledAction>,
     /// App name shown in the notification center (rendered through minijinja).
     /// Defaults to "mqtt2dbus" when omitted.
     #[serde(default)]
-    pub app_name: Option<String>,
+    pub app_name: Option<Template>,
     /// Icon name for the notification (rendered through minijinja).
     /// Defaults to "" (theme/default icon) when omitted.
     #[serde(default)]
-    pub icon: Option<String>,
+    pub icon: Option<Template>,
     /// Dotted path (e.g. `after.id`) identifying the event within the topic.
     /// When set, repeat messages for an already-notified key are suppressed
     /// unless a `renotify_on` value changed since the last emit.
@@ -606,6 +612,10 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn t(s: &str) -> Template {
+        s.into()
+    }
+
     // MQTT topic validation
 
     #[test]
@@ -695,8 +705,8 @@ mod tests {
         let topic: Topic = toml::from_str(raw).unwrap();
 
         assert_eq!(topic.pattern, "frigate/events");
-        assert_eq!(topic.title, "Front door");
-        assert_eq!(topic.body, "Someone is home");
+        assert_eq!(topic.title, t("Front door"));
+        assert_eq!(topic.body, t("Someone is home"));
     }
 
     #[test]
@@ -1054,7 +1064,7 @@ mod tests {
         let Action::Url(UrlAction { url }) = action else {
             panic!("expected Action::Url");
         };
-        assert_eq!(url, "https://example.com");
+        assert_eq!(url, t("https://example.com"));
     }
 
     #[test]
@@ -1067,10 +1077,7 @@ mod tests {
             panic!("expected Action::Command");
         };
         assert_eq!(command, "somecommand");
-        assert_eq!(
-            args,
-            vec!["-e".to_string(), "display notification".to_string()]
-        );
+        assert_eq!(args, vec![t("-e"), t("display notification")]);
     }
 
     #[test]
@@ -1124,20 +1131,20 @@ mod tests {
         assert_eq!(actions.len(), 2, "expected both actions to parse");
 
         // First action: Url variant.
-        assert_eq!(actions[0].label, "Open");
+        assert_eq!(actions[0].label, t("Open"));
         match &actions[0].config {
             Action::Url(UrlAction { url }) => {
-                assert_eq!(url, "https://example.com/{{ camera }}");
+                assert_eq!(url, &t("https://example.com/{{ camera }}"));
             }
             other => panic!("expected Action::Url for first action, got: {other:?}"),
         }
 
         // Second action: Command variant with args.
-        assert_eq!(actions[1].label, "Play");
+        assert_eq!(actions[1].label, t("Play"));
         match &actions[1].config {
             Action::Command(CommandAction { command, args }) => {
                 assert_eq!(command, "mpv");
-                assert_eq!(args.as_slice(), ["{{ camera }}"]);
+                assert_eq!(args.as_slice(), [t("{{ camera }}")]);
             }
             other => panic!("expected Action::Command for second action, got: {other:?}"),
         }
@@ -1290,8 +1297,8 @@ mod tests {
         "#;
         let topic: Topic = toml::from_str(raw).unwrap();
 
-        assert_eq!(topic.app_name.as_deref(), Some("Frigate"));
-        assert_eq!(topic.icon.as_deref(), Some("video-camera"));
+        assert_eq!(topic.app_name, Some(t("Frigate")));
+        assert_eq!(topic.icon, Some(t("video-camera")));
     }
 
     #[test]
@@ -1600,9 +1607,9 @@ mod tests {
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         assert_eq!(config.topics[0].actions.len(), 1);
-        assert_eq!(config.topics[0].actions[0].label, "Open");
+        assert_eq!(config.topics[0].actions[0].label, t("Open"));
         match &config.topics[0].actions[0].config {
-            Action::Url(UrlAction { url }) => assert_eq!(url, "https://example.com"),
+            Action::Url(UrlAction { url }) => assert_eq!(url, &t("https://example.com")),
             other => panic!("expected Action::Url, got: {other:?}"),
         }
         Ok(())
@@ -1616,11 +1623,11 @@ mod tests {
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         assert_eq!(config.topics[0].actions.len(), 1);
-        assert_eq!(config.topics[0].actions[0].label, "Run");
+        assert_eq!(config.topics[0].actions[0].label, t("Run"));
         match &config.topics[0].actions[0].config {
             Action::Command(CommandAction { command, args }) => {
                 assert_eq!(command, "/bin/echo");
-                assert_eq!(args.as_slice(), ["hi"]);
+                assert_eq!(args.as_slice(), [t("hi")]);
             }
             other => panic!("expected Action::Command, got: {other:?}"),
         }

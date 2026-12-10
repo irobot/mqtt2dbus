@@ -14,14 +14,17 @@ use zbus::{Connection, DeserializeDict, SerializeDict, Type};
 use crate::active::ActiveEvents;
 use crate::image::ImageData;
 use crate::render::ExecutableAction;
+use crate::template::Rendered;
 
 #[derive(Debug)]
 pub struct RenderedNotification {
-    pub app_name: String,
-    pub title: String,
-    pub body: String,
-    pub icon: String,
+    pub app_name: Rendered,
+    pub title: Rendered,
+    pub body: Rendered,
+    pub icon: Rendered,
     pub image_data: Option<ImageData>,
+    /// Flat D-Bus wire array `[key, label, ...]`; mixes action keys and
+    /// rendered labels, so it stays raw `String`.
     pub actions: Vec<String>,
 }
 
@@ -44,11 +47,11 @@ pub async fn dispatch_notification(
 
     let result = dbus
         .notify(
-            &spec.app_name,
+            spec.app_name.as_str(),
             replaces_id,
-            &spec.icon,
-            &spec.title,
-            &spec.body,
+            spec.icon.as_str(),
+            spec.title.as_str(),
+            spec.body.as_str(),
             spec.actions,
             NotifyHints {
                 image_data: spec.image_data,
@@ -122,7 +125,7 @@ pub async fn action_invoked_listener(
 
         match executable {
             ExecutableAction::Url(url) => {
-                open::that(&url)
+                open::that(url.as_str())
                     .inspect_err(|err| {
                         warn!("failed to open event url {}: {err:?}", url);
                     })
@@ -131,7 +134,7 @@ pub async fn action_invoked_listener(
             ExecutableAction::Command(cmd) => {
                 debug!("spawning command: {} {:#?}", cmd.command, cmd.args);
                 Command::new(&cmd.command)
-                    .args(&cmd.args)
+                    .args(cmd.args.iter().map(Rendered::as_str))
                     .spawn()
                     .inspect_err(|err| {
                         warn!(
