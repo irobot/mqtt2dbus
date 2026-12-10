@@ -52,7 +52,11 @@ const ROLLBACK_CHANNEL_CAPACITY: usize = 256;
 /// (which deterministically selects the rule — and thus the event store —
 /// to roll back, even when several rules share a pattern) and the resolved
 /// event key.
-type RollbackRequest = (String, String);
+#[derive(Debug)]
+struct RollbackRequest {
+    topic: String,
+    event_key: String,
+}
 
 /// A configured topic rule paired with its own runtime event store, built
 /// once at startup from the loaded config (in `topics` order). The pairing
@@ -123,7 +127,10 @@ fn request_rollback(
     let Some(event_key) = event_key else {
         return;
     };
-    if let Err(e) = tx.try_send((topic.to_string(), event_key.to_string())) {
+    if let Err(e) = tx.try_send(RollbackRequest {
+        topic: topic.to_string(),
+        event_key: event_key.to_string(),
+    }) {
         warn!("dedup rollback send failed ({e}); event key '{event_key}' will not be rolled back");
     }
 }
@@ -137,7 +144,7 @@ fn drain_rollbacks(
     rx: &mut tokio::sync::mpsc::Receiver<RollbackRequest>,
     runtimes: &mut [TopicRuntime],
 ) {
-    while let Ok((topic, event_key)) = rx.try_recv() {
+    while let Ok(RollbackRequest { topic, event_key }) = rx.try_recv() {
         match select_rule(runtimes, &topic) {
             Some((_, rt)) => {
                 rt.store.forget(&event_key);
@@ -1145,8 +1152,11 @@ mod tests {
     #[test]
     fn request_rollback_is_best_effort_when_channel_is_full() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(("t".to_string(), "other".to_string()))
-            .expect("first send should fit");
+        tx.try_send(RollbackRequest {
+            topic: "t".into(),
+            event_key: "other".into(),
+        })
+        .expect("first send should fit");
         // Channel full: warn + drop, no panic.
         request_rollback(&tx, "t", Some("shared-id"));
         // No resolved key (rule without event_key): no-op.
