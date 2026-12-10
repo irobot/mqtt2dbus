@@ -34,7 +34,7 @@ flowchart TD
     render -->|"ok"| spawn["tokio::spawn — I/O task"]
 
     spawn --> proxy{"NotificationsProxy::new()"}
-    proxy -->|"error"| rb["request_rollback(topic, key)<br/>→ rollback channel"]
+    proxy -->|"error"| rb["request_rollback(topic_idx, key)<br/>→ rollback channel"]
     proxy -->|"ok"| img{"image_url set?"}
     img -->|"yes"| fetch["fetch_image_as_dbus_hint()<br/>(fetch → decode → resize → RGBA)"]
     img -->|"no"| dispatch
@@ -87,7 +87,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    fail["Render, proxy-creation,<br/>or dispatch failure"] --> send["request_rollback()<br/>try_send(topic, event_key)"]
+    fail["Render, proxy-creation,<br/>or dispatch failure"] --> send["request_rollback()<br/>try_send(topic_idx, event_key)"]
     send -->|"channel full / no key"| best["warn + drop<br/>(best-effort)"]
     send -->|"ok"| rx["rollback channel<br/>(bounded, capacity 256)"]
     rx -->|"drained on next event-loop iteration"| forget["EventStore::forget(key)<br/>on the arriving rule's store<br/>→ key may re-emit"]

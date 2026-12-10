@@ -48,13 +48,13 @@ const MAX_MQTT_PACKET_SIZE: usize = 1024 * 1024;
 /// and drops.
 const ROLLBACK_CHANNEL_CAPACITY: usize = 256;
 
-/// One dedup-state rollback request: the MQTT topic the message arrived on
-/// (which deterministically selects the rule — and thus the event store —
-/// to roll back, even when several rules share a pattern) and the resolved
-/// event key.
+/// One dedup-state rollback request: the owning rule's index in the
+/// config-order `TopicRuntime` slice (the same stable namespace
+/// [`ActiveEvents`] uses, and thus the same event store to roll back) and
+/// the resolved event key.
 #[derive(Debug)]
 struct RollbackRequest {
-    topic: String,
+    topic_idx: usize,
     event_key: EventKey,
 }
 
@@ -121,36 +121,48 @@ struct PreparedNotification {
 /// QoS 0.
 fn request_rollback(
     tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
-    topic: &str,
+    topic_idx: usize,
     event_key: Option<&EventKey>,
 ) {
     let Some(event_key) = event_key else {
         return;
     };
     if let Err(e) = tx.try_send(RollbackRequest {
-        topic: topic.to_string(),
+        topic_idx,
         event_key: event_key.clone(),
     }) {
-        warn!("dedup rollback send failed ({e}); event key '{event_key}' will not be rolled back");
+        warn!(
+            "dedup rollback send failed ({e}); event key '{event_key}' on rule index {topic_idx} will not be rolled back"
+        );
     }
 }
 
 /// Drain pending rollback requests (non-blocking) and apply
-/// [`EventStore::forget`] on the store of the rule that owns the topic.
-/// Called on every event-loop iteration; a rollback therefore applies on
-/// the next MQTT event — prompt application would require restructuring
-/// the poll loop with `tokio::select!`, not worth it under QoS 0.
+/// [`EventStore::forget`] on the store of the rule identified by each
+/// request's `topic_idx`. Out-of-range indices (only reachable via direct
+/// construction, e.g. in tests) warn and drop rather than panic, preserving
+/// the best-effort property of the rollback channel. Called on every
+/// event-loop iteration; a rollback therefore applies on the next MQTT
+/// event — prompt application would require restructuring the poll loop
+/// with `tokio::select!`, not worth it under QoS 0.
 fn drain_rollbacks(
     rx: &mut tokio::sync::mpsc::Receiver<RollbackRequest>,
     runtimes: &mut [TopicRuntime],
 ) {
-    while let Ok(RollbackRequest { topic, event_key }) = rx.try_recv() {
-        match select_rule(runtimes, &topic) {
-            Some((_, rt)) => {
+    while let Ok(RollbackRequest {
+        topic_idx,
+        event_key,
+    }) = rx.try_recv()
+    {
+        match runtimes.get_mut(topic_idx) {
+            Some(rt) => {
                 rt.store.forget(&event_key);
-                debug!("rolled back dedup state for event key '{event_key}' on topic '{topic}'");
+                debug!(
+                    "rolled back dedup state for event key '{event_key}' on rule '{}'",
+                    rt.rule.pattern.as_str()
+                );
             }
-            None => warn!("rollback for unmatched topic '{topic}'; dropped"),
+            None => warn!("rollback for out-of-range topic index {topic_idx}; dropped"),
         }
     }
 }
@@ -303,7 +315,7 @@ fn render_or_rollback(
     rule: &Topic,
     env: &Environment<'_>,
     payload: &serde_json::Value,
-    topic: &str,
+    topic_idx: usize,
     resolved_key: Option<&EventKey>,
     rollback_tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
 ) -> Result<PreparedNotification> {
@@ -311,7 +323,7 @@ fn render_or_rollback(
         // No notification will be dispatched for this key; roll the
         // committed dedup state back. No-op when the key did not resolve
         // (rules without a resolved key never committed).
-        request_rollback(rollback_tx, topic, resolved_key);
+        request_rollback(rollback_tx, topic_idx, resolved_key);
     })
 }
 
@@ -332,7 +344,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         &ctx.runtime.rule,
         ctx.env,
         &json_value,
-        ctx.topic,
+        ctx.topic_idx,
         resolved_key.as_ref(),
         ctx.rollback_tx,
     )?;
@@ -344,14 +356,13 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let http = (*ctx.http).clone();
     let active = Arc::clone(ctx.active_events);
     let rollback_tx = ctx.rollback_tx.clone();
-    let topic = ctx.topic.to_string();
     let topic_idx = ctx.topic_idx;
     tokio::spawn(async move {
         let Ok(proxy) = NotificationsProxy::new(&bus).await.inspect_err(|e| {
             error!("failed to create D-Bus proxy: {e}");
             // The dedup commit stands for a notification that was never
             // dispatched; roll it back like a dispatch failure.
-            request_rollback(&rollback_tx, &topic, prepared.rollback.as_ref());
+            request_rollback(&rollback_tx, topic_idx, prepared.rollback.as_ref());
         }) else {
             return;
         };
@@ -371,7 +382,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
 
         let Ok(id) = dispatch_notification(&proxy, spec).await.inspect_err(|e| {
             error!("notification dispatch failed: {e}");
-            request_rollback(&rollback_tx, &topic, prepared.rollback.as_ref());
+            request_rollback(&rollback_tx, topic_idx, prepared.rollback.as_ref());
         }) else {
             return;
         };
@@ -1108,7 +1119,7 @@ mod tests {
         // A failed dispatch on cam/a rolls back only cam/a's store, even
         // though rule B holds an entry for the same event key value.
         let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
-        request_rollback(&tx, "cam/a", Some(&EventKey::from("shared-id")));
+        request_rollback(&tx, idx_a, Some(&EventKey::from("shared-id")));
         drop(tx);
         drain_rollbacks(&mut rx, &mut runtimes);
 
@@ -1129,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_drain_drops_requests_for_unmatched_topics() {
+    fn rollback_drain_drops_requests_for_out_of_range_indices() {
         let mut runtimes: Vec<TopicRuntime> = vec![runtime(Topic {
             pattern: "cam/a".into(),
             title: "T".into(),
@@ -1143,9 +1154,9 @@ mod tests {
             retain: None,
         })];
         let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
-        request_rollback(&tx, "gone/topic", Some(&EventKey::from("shared-id")));
+        request_rollback(&tx, usize::MAX, Some(&EventKey::from("shared-id")));
         drop(tx);
-        // Unknown topic: warn + drop, no panic, store untouched.
+        // Out-of-range index: warn + drop, no panic, store untouched.
         drain_rollbacks(&mut rx, &mut runtimes);
     }
 
@@ -1153,14 +1164,14 @@ mod tests {
     fn request_rollback_is_best_effort_when_channel_is_full() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         tx.try_send(RollbackRequest {
-            topic: "t".into(),
+            topic_idx: 0,
             event_key: "other".into(),
         })
         .expect("first send should fit");
         // Channel full: warn + drop, no panic.
-        request_rollback(&tx, "t", Some(&EventKey::from("shared-id")));
+        request_rollback(&tx, 0, Some(&EventKey::from("shared-id")));
         // No resolved key (rule without event_key): no-op.
-        request_rollback(&tx, "t", None);
+        request_rollback(&tx, 0, None);
     }
 
     #[test]
@@ -1243,7 +1254,7 @@ mod tests {
             &rt.rule,
             &test_env(),
             &json_value,
-            "cam/a",
+            0,
             Some(&EventKey::from("abc")),
             &tx,
         );
