@@ -5,6 +5,7 @@ use serde::Deserialize;
 use std::{collections::HashMap, fmt, path::PathBuf};
 use tracing::{debug, warn};
 
+use crate::path::DottedPath;
 use crate::template::{Rendered, Template};
 
 #[derive(Parser, Default)]
@@ -506,12 +507,12 @@ pub struct Topic {
     /// schemas, messages whose key does not resolve are still emitted
     /// (no dedup applies).
     #[serde(default)]
-    pub event_key: Option<String>,
+    pub event_key: Option<DottedPath>,
     /// Dotted paths whose values trigger a re-notification when they differ
     /// from their values at the last emit for the same event key.
     /// Requires `event_key`.
     #[serde(default)]
-    pub renotify_on: Vec<String>,
+    pub renotify_on: Vec<DottedPath>,
     /// Selects which observed payload click-time action rendering uses for
     /// live notifications of this topic's event key. Defaults to `last`.
     /// Requires `event_key`. Consumed by [`crate::active::ActiveEvents`].
@@ -567,7 +568,7 @@ fn validate_topic_event_fields(topic: &Topic) -> Result<()> {
     Ok(())
 }
 
-fn validate_event_field_path(path: &str, pattern: &TopicPattern, field: &str) -> Result<()> {
+fn validate_event_field_path(path: &DottedPath, pattern: &TopicPattern, field: &str) -> Result<()> {
     if crate::path::validate_path(path).is_err() {
         bail!(
             "topic '{}': '{}' path {:?} is not a supported path \
@@ -756,6 +757,10 @@ mod tests {
         s.into()
     }
 
+    fn p(s: &str) -> DottedPath {
+        s.into()
+    }
+
     // MQTT topic validation
 
     #[test]
@@ -904,8 +909,8 @@ mod tests {
         "#;
         let topic: Topic = toml::from_str(raw).unwrap();
 
-        assert_eq!(topic.event_key.as_deref(), Some("after.id"));
-        assert_eq!(topic.renotify_on, vec!["after.severity".to_string()]);
+        assert_eq!(topic.event_key, Some(p("after.id")));
+        assert_eq!(topic.renotify_on, vec![p("after.severity")]);
         assert_eq!(topic.retain, Some(RetainStrategy::First));
         assert_eq!(topic.retain_strategy(), RetainStrategy::First);
 
@@ -1039,10 +1044,10 @@ mod tests {
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         let topic = &config.topics[0];
-        assert_eq!(topic.event_key.as_deref(), Some("after.data.detections[0]"));
+        assert_eq!(topic.event_key, Some(p("after.data.detections[0]")));
         assert_eq!(
             topic.renotify_on,
-            vec!["after.severity".to_string(), "after.end_time".to_string()]
+            vec![p("after.severity"), p("after.end_time")]
         );
         assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
         Ok(())
