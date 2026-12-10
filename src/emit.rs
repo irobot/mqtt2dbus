@@ -144,7 +144,7 @@ impl EventStore {
     /// `seen_at` update keeps eviction ordering aligned with observation
     /// order).
     ///
-    /// Called by the caller at decision time; not gated on dispatch success.
+    /// Called at decision time; not gated on dispatch success.
     pub fn commit(&mut self, decision: &EmitDecision, renotify_on: &[String], payload: &Value) {
         match decision {
             EmitDecision::Emit {

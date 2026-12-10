@@ -19,14 +19,16 @@ flowchart TD
     input --> parse{"Parse JSON +<br/>object check"}
     parse -->|"invalid JSON"| err["Err → error!-logged"]
     parse -->|"non-object"| skip["Ok(None) → skip"]
-    parse -->|"object"| key["key_at(payload, event_key path)<br/>→ resolved_key"]
-    key --> dedup{"rule has event_key?"}
-    dedup -->|"yes"| decide["store.decide() — read-only<br/>store.commit() — apply state"]
+    parse -->|"object"| haskey{"rule has event_key?"}
+    haskey -->|"no"| rec_check{"resolved_key is Some<br/>AND rule has actions?"}
+    haskey -->|"yes"| key["key_at(payload, event_key path)<br/>→ resolved_key"]
+    key --> rec_check
+    rec_check -->|"yes"| observe["active.record_observation(key, payload)<br/>(every observed payload —<br/>emits and suppressions alike)"]
+    observe --> decide
+    rec_check -->|"no"| decide
     decide --> suppressed{"EmitDecision::Suppress?"}
     suppressed -->|"yes"| skip
-    suppressed -->|"no"| observe
-    dedup -->|"no"| observe["active.record_observation(key, payload)<br/>(rules with actions only)"]
-    observe --> render
+    suppressed -->|"no"| render
 
     render["render_notification()<br/>Topic::render() — title, body,<br/>image URL, action labels<br/>(action payloads stay raw)"] --> spawn["tokio::spawn — I/O task"]
 
