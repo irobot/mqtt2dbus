@@ -22,8 +22,8 @@ use zbus::Connection;
 use crate::{
     active::{ActiveEvent, ActiveEvents},
     config::{
-        Action, Config, ResolvedMqtt, ResolvedTls, RetainStrategy, Topic, load_config_files,
-        resolve_config_paths, topic_matches, validate_tls,
+        Action, FinalizedConfig, ResolvedMqtt, ResolvedTls, RetainStrategy, Topic,
+        load_config_files, resolve_config_paths, topic_matches, validate_tls,
     },
     dbus::{
         NotificationsProxy, RenderedNotification, action_invoked_listener, dispatch_notification,
@@ -444,7 +444,7 @@ fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> 
                 let der = std::fs::read(path).with_context(|| {
                     format!("failed to read PKCS12 identity file: {}", path.display())
                 })?;
-                Some((der, password.clone()))
+                Some((der, password.to_string()))
             }
             None => None,
         };
@@ -469,7 +469,7 @@ async fn setup_mqtt(
 ) -> Result<(AsyncClient, EventLoop)> {
     let patterns: Vec<&str> = patterns.into_iter().collect();
     let client_id = format!("mqtt2dbus-{}", std::process::id());
-    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.host.clone(), mqtt.port);
+    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.host.as_str(), mqtt.port);
     mqtt_opts.set_keep_alive(Duration::from_secs(60));
     // Cap packet size explicitly instead of relying on rumqttc's
     // implementation-defined default: oversized incoming packets are rejected
@@ -477,7 +477,7 @@ async fn setup_mqtt(
     mqtt_opts.set_max_packet_size(MAX_MQTT_PACKET_SIZE, MAX_MQTT_PACKET_SIZE);
 
     if let (Some(user), Some(pass)) = (&mqtt.username, &mqtt.password) {
-        mqtt_opts.set_credentials(user.clone(), pass.clone());
+        mqtt_opts.set_credentials(user.as_str(), pass.as_str());
     }
 
     let transport = build_tls_transport(&mqtt.tls)?;
@@ -543,7 +543,7 @@ async fn main() -> Result<()> {
     let tls_active = config.mqtt.tls.is_some();
     let mqtt = config.mqtt.resolve()?;
 
-    if mqtt.host.trim().is_empty() {
+    if mqtt.host.as_str().trim().is_empty() {
         anyhow::bail!("mqtt host must not be empty");
     }
 
@@ -573,7 +573,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    let Config {
+    let FinalizedConfig {
         topics, settings, ..
     } = config;
 

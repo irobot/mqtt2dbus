@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::{collections::HashMap, path::PathBuf};
 use tracing::{debug, warn};
 
-use crate::template::Template;
+use crate::template::{Rendered, Template};
 
 #[derive(Parser, Default)]
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
@@ -62,10 +62,10 @@ pub struct Cli {
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MqttSettings {
-    pub host: Option<String>,
+    pub host: Option<Template>,
     pub port: Option<u16>,
-    pub username: Option<String>,
-    pub password: Option<String>,
+    pub username: Option<Template>,
+    pub password: Option<Template>,
     #[serde(default)]
     pub tls: Option<TlsSettings>,
 }
@@ -86,29 +86,88 @@ pub struct TlsSettings {
     pub pkcs12: Option<PathBuf>,
     /// Password for the PKCS12 file (rendered through minijinja at load time).
     #[cfg(feature = "native-tls")]
-    pub pkcs12_password: Option<String>,
+    pub pkcs12_password: Option<Template>,
 }
 
 impl TlsSettings {
-    /// Merge `other` into self. Fields present in `other` override self.
-    pub fn merge_from(&mut self, other: Self) {
-        self.ca_cert = other.ca_cert.or_else(|| self.ca_cert.take());
-        #[cfg(feature = "rustls")]
-        {
-            self.cert = other.cert.or_else(|| self.cert.take());
-            self.key = other.key.or_else(|| self.key.take());
-        }
+    /// Consume into the post-render shape; `pkcs12_password` is rendered
+    /// through minijinja. File paths pass through unchanged.
+    fn finalize(self, env: &Environment<'_>) -> Result<RenderedTls> {
         #[cfg(feature = "native-tls")]
-        {
-            self.pkcs12 = other.pkcs12.or_else(|| self.pkcs12.take());
-            self.pkcs12_password = other
-                .pkcs12_password
-                .or_else(|| self.pkcs12_password.take());
-        }
+        let pkcs12_password = match self.pkcs12_password {
+            Some(pw) => Some(
+                pw.render(env, &Value::UNDEFINED)
+                    .with_context(|| "failed to render mqtt.tls.pkcs12_password")?,
+            ),
+            None => None,
+        };
+        #[cfg(feature = "rustls")]
+        let _ = env; // rustls has no rendered secrets to resolve
+        Ok(RenderedTls {
+            ca_cert: self.ca_cert,
+            #[cfg(feature = "rustls")]
+            cert: self.cert,
+            #[cfg(feature = "rustls")]
+            key: self.key,
+            #[cfg(feature = "native-tls")]
+            pkcs12: self.pkcs12,
+            #[cfg(feature = "native-tls")]
+            pkcs12_password,
+        })
     }
 }
 
 impl MqttSettings {
+    /// Consume into the post-render shape; connection string fields
+    /// (`host`, `username`, `password`) are rendered through minijinja.
+    fn finalize(self, env: &Environment<'_>) -> Result<RenderedMqtt> {
+        let host = self
+            .host
+            .map(|h| {
+                h.render(env, &Value::UNDEFINED)
+                    .with_context(|| "failed to render mqtt host")
+            })
+            .transpose()?;
+        let username = self
+            .username
+            .map(|u| {
+                u.render(env, &Value::UNDEFINED)
+                    .with_context(|| "failed to render mqtt username")
+            })
+            .transpose()?;
+        let password = self
+            .password
+            .map(|p| {
+                p.render(env, &Value::UNDEFINED)
+                    .with_context(|| "failed to render mqtt password")
+            })
+            .transpose()?;
+        let tls = match self.tls {
+            Some(t) => Some(t.finalize(env)?),
+            None => None,
+        };
+        Ok(RenderedMqtt {
+            host,
+            port: self.port,
+            username,
+            password,
+            tls,
+        })
+    }
+}
+
+/// MQTT settings after template rendering, before CLI overrides, merge,
+/// validation, and defaulting.
+#[derive(Debug, Default)]
+pub struct RenderedMqtt {
+    pub host: Option<Rendered>,
+    pub port: Option<u16>,
+    pub username: Option<Rendered>,
+    pub password: Option<Rendered>,
+    pub tls: Option<RenderedTls>,
+}
+
+impl RenderedMqtt {
     /// Merge `other` into self. Fields present in `other` override self.
     pub fn merge_from(&mut self, other: Self) {
         self.host = other.host.or_else(|| self.host.take());
@@ -152,7 +211,7 @@ impl MqttSettings {
         let default_port = if tls.is_some() { 8883 } else { 1883 };
 
         Ok(ResolvedMqtt {
-            host: self.host.unwrap_or_default(),
+            host: self.host.unwrap_or(Rendered::EMPTY),
             port: self.port.unwrap_or(default_port),
             username: self.username,
             password: self.password,
@@ -161,13 +220,52 @@ impl MqttSettings {
     }
 }
 
+/// TLS settings after template rendering (`pkcs12_password` resolved);
+/// structural validation runs on this shape.
+#[derive(Debug, Default)]
+pub struct RenderedTls {
+    /// CA certificate file (PEM). Required when TLS is enabled.
+    pub ca_cert: Option<PathBuf>,
+    /// Client certificate chain (PEM). rustls backend only.
+    #[cfg(feature = "rustls")]
+    pub cert: Option<PathBuf>,
+    /// Client private key (PEM). rustls backend only; must pair with `cert`.
+    #[cfg(feature = "rustls")]
+    pub key: Option<PathBuf>,
+    /// PKCS12 identity file (DER). native-tls backend only.
+    #[cfg(feature = "native-tls")]
+    pub pkcs12: Option<PathBuf>,
+    /// Password for the PKCS12 file, rendered at load time.
+    #[cfg(feature = "native-tls")]
+    pub pkcs12_password: Option<Rendered>,
+}
+
+impl RenderedTls {
+    /// Merge `other` into self. Fields present in `other` override self.
+    pub fn merge_from(&mut self, other: Self) {
+        self.ca_cert = other.ca_cert.or_else(|| self.ca_cert.take());
+        #[cfg(feature = "rustls")]
+        {
+            self.cert = other.cert.or_else(|| self.cert.take());
+            self.key = other.key.or_else(|| self.key.take());
+        }
+        #[cfg(feature = "native-tls")]
+        {
+            self.pkcs12 = other.pkcs12.or_else(|| self.pkcs12.take());
+            self.pkcs12_password = other
+                .pkcs12_password
+                .or_else(|| self.pkcs12_password.take());
+        }
+    }
+}
+
 /// Concrete MQTT connection parameters after merging and defaulting.
 #[derive(Debug)]
 pub struct ResolvedMqtt {
-    pub host: String,
+    pub host: Rendered,
     pub port: u16,
-    pub username: Option<String>,
-    pub password: Option<String>,
+    pub username: Option<Rendered>,
+    pub password: Option<Rendered>,
     pub tls: Option<ResolvedTls>,
 }
 
@@ -179,12 +277,12 @@ pub struct ResolvedTls {
     #[cfg(feature = "rustls")]
     pub client_auth: Option<(PathBuf, PathBuf)>,
     #[cfg(feature = "native-tls")]
-    pub pkcs12_identity: Option<(PathBuf, String)>,
+    pub pkcs12_identity: Option<(PathBuf, Rendered)>,
 }
 
 /// Validate structural constraints on TLS settings.
 /// Called post-merge (after all config files and CLI overrides are applied).
-pub fn validate_tls(tls: &TlsSettings) -> Result<()> {
+pub fn validate_tls(tls: &RenderedTls) -> Result<()> {
     if tls.ca_cert.is_none() {
         bail!("[mqtt.tls] requires 'ca_cert' (path to a CA certificate PEM file)");
     }
@@ -221,8 +319,19 @@ pub struct Config {
     pub mqtt: MqttSettings,
 }
 
-impl Config {
-    /// Merge another (later) config into self.
+/// The post-finalize merge unit: [`Config::finalize`] output, merged across
+/// config files by [`FinalizedConfig::merge_from`]. `settings` values and
+/// MQTT connection fields are rendered; `topics` still carry
+/// [`Template`]s, rendered per message.
+#[derive(Debug, Default)]
+pub struct FinalizedConfig {
+    pub settings: HashMap<String, serde_json::Value>,
+    pub topics: Vec<Topic>,
+    pub mqtt: RenderedMqtt,
+}
+
+impl FinalizedConfig {
+    /// Merge another (later) finalized config into self.
     /// - settings: union (later wins on key conflict)
     /// - topics: append
     /// - mqtt: per-field override
@@ -233,17 +342,20 @@ impl Config {
         self.topics.extend(other.topics);
         self.mqtt.merge_from(other.mqtt);
     }
+}
 
-    fn finalize(mut config: Self, env: &Environment<'_>) -> Result<Self> {
+impl Config {
+    fn finalize(self, env: &Environment<'_>) -> Result<FinalizedConfig> {
         // Validate topic patterns and event key/renotify/retain fields at load time.
-        for topic in &config.topics {
+        for topic in &self.topics {
             validate_topic_pattern(&topic.pattern)?;
             validate_topic_event_fields(topic)?;
         }
 
         // Render settings values through minijinja (resolves {{ env('VAR') }}).
         // Only string variants are rendered; non-string values pass through unchanged.
-        for (key, value) in config.settings.iter_mut() {
+        let mut settings = self.settings;
+        for (key, value) in settings.iter_mut() {
             if let serde_json::Value::String(s) = value {
                 let had_template_syntax = s.contains("{{");
                 let rendered = env
@@ -261,32 +373,14 @@ impl Config {
             }
         }
 
-        // Render mqtt settings through minijinja.
-        if let Some(ref mut host) = config.mqtt.host {
-            *host = env
-                .render_str(host, &Value::UNDEFINED)
-                .with_context(|| "failed to render mqtt host")?;
-        }
-        if let Some(ref mut user) = config.mqtt.username {
-            *user = env
-                .render_str(user, &Value::UNDEFINED)
-                .with_context(|| "failed to render mqtt username")?;
-        }
-        if let Some(ref mut pass) = config.mqtt.password {
-            *pass = env
-                .render_str(pass, &Value::UNDEFINED)
-                .with_context(|| "failed to render mqtt password")?;
-        }
-        #[cfg(feature = "native-tls")]
-        if let Some(tls) = config.mqtt.tls.as_mut()
-            && let Some(pw) = tls.pkcs12_password.as_mut()
-        {
-            *pw = env
-                .render_str(pw, &Value::UNDEFINED)
-                .with_context(|| "failed to render mqtt.tls.pkcs12_password")?;
-        }
+        // Render mqtt connection fields through minijinja.
+        let mqtt = self.mqtt.finalize(env)?;
 
-        Ok(config)
+        Ok(FinalizedConfig {
+            settings,
+            topics: self.topics,
+            mqtt,
+        })
     }
 }
 
@@ -471,24 +565,26 @@ fn validate_topic_pattern(pattern: &str) -> Result<()> {
 }
 
 impl Cli {
-    /// Cli-provided values override config file values
-    pub fn apply_overrides(&self, mqtt: &mut MqttSettings) -> Result<()> {
+    /// Cli-provided values override config file values. CLI values are
+    /// deliberate literals (`Rendered::literal`): overrides apply after
+    /// per-file finalization and are never rendered through minijinja.
+    pub fn apply_overrides(&self, mqtt: &mut RenderedMqtt) -> Result<()> {
         if let Some(host) = &self.host {
-            mqtt.host = Some(host.clone());
+            mqtt.host = Some(Rendered::literal(host.clone()));
         }
         if let Some(port) = self.port {
             mqtt.port = Some(port);
         }
         if let Some(username) = &self.username {
-            mqtt.username = Some(username.clone());
+            mqtt.username = Some(Rendered::literal(username.clone()));
         }
         if let Some(password) = &self.password {
-            mqtt.password = Some(password.clone());
+            mqtt.password = Some(Rendered::literal(password.clone()));
         }
         if let Some(path) = &self.password_file {
             let content = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read password file: {}", path.display()))?;
-            mqtt.password = Some(content.trim_end_matches('\n').to_string());
+            mqtt.password = Some(Rendered::literal(content.trim_end_matches('\n')));
         }
 
         // TLS overrides: if any TLS flag is set, ensure a TlsSettings exists and
@@ -507,7 +603,7 @@ impl Cli {
         };
 
         if tls_enabled {
-            let tls = mqtt.tls.get_or_insert_with(TlsSettings::default);
+            let tls = mqtt.tls.get_or_insert_with(RenderedTls::default);
             if let Some(p) = &self.tls_ca_cert {
                 tls.ca_cert = Some(p.clone());
             }
@@ -526,7 +622,7 @@ impl Cli {
                     tls.pkcs12 = Some(p.clone());
                 }
                 if let Some(pw) = &self.tls_pkcs12_password {
-                    tls.pkcs12_password = Some(pw.clone());
+                    tls.pkcs12_password = Some(Rendered::literal(pw.clone()));
                 }
             }
         }
@@ -551,12 +647,12 @@ pub fn topic_matches(pattern: &str, topic: &str) -> bool {
 
 /// Load and merge multiple config files in order. Later files override earlier ones.
 /// Format is determined by file extension (.toml or .json).
-pub fn load_config_files(paths: &[PathBuf], env: &Environment<'_>) -> Result<Config> {
+pub fn load_config_files(paths: &[PathBuf], env: &Environment<'_>) -> Result<FinalizedConfig> {
     if paths.is_empty() {
         bail!("no config files specified");
     }
 
-    let mut merged = Config::default();
+    let mut merged = FinalizedConfig::default();
 
     for path in paths {
         let extension = path.extension().and_then(|e| e.to_str()).ok_or_else(|| {
@@ -614,6 +710,15 @@ mod tests {
 
     fn t(s: &str) -> Template {
         s.into()
+    }
+
+    fn r(s: &str) -> Rendered {
+        Rendered::literal(s)
+    }
+
+    /// `Option<Rendered>` → `Option<&str>` for concise assertions.
+    fn rstr(opt: &Option<Rendered>) -> Option<&str> {
+        opt.as_ref().map(Rendered::as_str)
     }
 
     // MQTT topic validation
@@ -976,7 +1081,7 @@ mod tests {
         let path = write_temp_config(VALID_CONFIG);
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.host.as_deref(), Some("localhost"));
+        assert_eq!(rstr(&config.mqtt.host), Some("localhost"));
         assert_eq!(config.mqtt.port, None);
         assert_eq!(
             config.settings.get("camera"),
@@ -1246,7 +1351,7 @@ mod tests {
         let env = test_env(&[("MQTT_HOST", "broker.example.com")]);
         let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-        assert_eq!(config.mqtt.host.as_deref(), Some("broker.example.com"));
+        assert_eq!(rstr(&config.mqtt.host), Some("broker.example.com"));
         Ok(())
     }
 
@@ -1269,7 +1374,7 @@ mod tests {
         let env = test_env(&[("MQTT_PASS", "s3cret")]);
         let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-        assert_eq!(config.mqtt.password.as_deref(), Some("s3cret"));
+        assert_eq!(rstr(&config.mqtt.password), Some("s3cret"));
         Ok(())
     }
 
@@ -1557,7 +1662,7 @@ mod tests {
         let path = write_temp_json_config(VALID_JSON_CONFIG);
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.mqtt.host.as_deref(), Some("localhost"));
+        assert_eq!(rstr(&config.mqtt.host), Some("localhost"));
         assert_eq!(config.mqtt.port, None);
         assert_eq!(
             config.settings.get("camera"),
@@ -1687,7 +1792,7 @@ mod tests {
             &Environment::new(),
         )?;
 
-        assert_eq!(config.mqtt.host.as_deref(), Some("second"));
+        assert_eq!(rstr(&config.mqtt.host), Some("second"));
         assert_eq!(config.mqtt.port, Some(1234)); // retained from first file
         Ok(())
     }
@@ -1715,7 +1820,7 @@ mod tests {
             config.settings.get("from_json"),
             Some(&serde_json::json!("yes"))
         );
-        assert_eq!(config.mqtt.host.as_deref(), Some("json-broker"));
+        assert_eq!(rstr(&config.mqtt.host), Some("json-broker"));
         assert_eq!(config.mqtt.port, Some(9999));
         Ok(())
     }
@@ -1765,9 +1870,9 @@ mod tests {
 
     #[test]
     fn test_mqtt_resolve_defaults() {
-        let mqtt = MqttSettings::default();
+        let mqtt = RenderedMqtt::default();
         let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.host, "");
+        assert_eq!(resolved.host.as_str(), "");
         assert_eq!(resolved.port, 1883);
         assert!(resolved.username.is_none());
         assert!(resolved.password.is_none());
@@ -1775,40 +1880,40 @@ mod tests {
 
     #[test]
     fn test_mqtt_resolve_preserves_values() {
-        let mqtt = MqttSettings {
-            host: Some("myhost".into()),
+        let mqtt = RenderedMqtt {
+            host: Some(r("myhost")),
             port: Some(9999),
-            username: Some("user".into()),
-            password: Some("pass".into()),
+            username: Some(r("user")),
+            password: Some(r("pass")),
             tls: None,
         };
         let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.host, "myhost");
+        assert_eq!(resolved.host, r("myhost"));
         assert_eq!(resolved.port, 9999);
-        assert_eq!(resolved.username.as_deref(), Some("user"));
-        assert_eq!(resolved.password.as_deref(), Some("pass"));
+        assert_eq!(rstr(&resolved.username), Some("user"));
+        assert_eq!(rstr(&resolved.password), Some("pass"));
     }
 
     #[test]
     fn test_mqtt_merge_from_overrides_present_fields() {
-        let mut base = MqttSettings {
-            host: Some("base".into()),
+        let mut base = RenderedMqtt {
+            host: Some(r("base")),
             port: Some(1111),
             username: None,
             password: None,
             tls: None,
         };
-        let other = MqttSettings {
-            host: Some("other".into()),
+        let other = RenderedMqtt {
+            host: Some(r("other")),
             port: None,
-            username: Some("u".into()),
+            username: Some(r("u")),
             password: None,
             tls: None,
         };
         base.merge_from(other);
-        assert_eq!(base.host.as_deref(), Some("other"));
+        assert_eq!(rstr(&base.host), Some("other"));
         assert_eq!(base.port, Some(1111)); // retained
-        assert_eq!(base.username.as_deref(), Some("u"));
+        assert_eq!(rstr(&base.username), Some("u"));
     }
 
     // TLS config parsing & validation
@@ -1833,25 +1938,19 @@ mod tests {
     #[test]
     fn test_tls_requires_ca_cert() -> Result<()> {
         // cert without ca_cert should fail validation (structural check)
-        let mqtt = MqttSettings {
-            host: Some("localhost".into()),
-            port: None,
-            username: None,
-            password: None,
-            tls: Some(TlsSettings {
-                ca_cert: None,
-                #[cfg(feature = "rustls")]
-                cert: Some(PathBuf::from("/etc/ssl/client.pem")),
-                #[cfg(feature = "rustls")]
-                key: Some(PathBuf::from("/etc/ssl/client.key")),
-                #[cfg(feature = "native-tls")]
-                pkcs12: None,
-                #[cfg(feature = "native-tls")]
-                pkcs12_password: None,
-            }),
+        let tls = RenderedTls {
+            ca_cert: None,
+            #[cfg(feature = "rustls")]
+            cert: Some(PathBuf::from("/etc/ssl/client.pem")),
+            #[cfg(feature = "rustls")]
+            key: Some(PathBuf::from("/etc/ssl/client.key")),
+            #[cfg(feature = "native-tls")]
+            pkcs12: None,
+            #[cfg(feature = "native-tls")]
+            pkcs12_password: None,
         };
         // Structural validation is separate from deserialization.
-        let err = validate_tls(mqtt.tls.as_ref().unwrap()).expect_err("should fail");
+        let err = validate_tls(&tls).expect_err("should fail");
         let chain = err_chain(&err);
         assert!(
             chain.contains("ca_cert"),
@@ -1863,7 +1962,7 @@ mod tests {
     #[cfg(feature = "rustls")]
     #[test]
     fn test_tls_cert_without_key_rejected() {
-        let tls = TlsSettings {
+        let tls = RenderedTls {
             ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
             cert: Some(PathBuf::from("/etc/ssl/client.pem")),
             key: None,
@@ -1879,7 +1978,7 @@ mod tests {
     #[cfg(feature = "rustls")]
     #[test]
     fn test_tls_key_without_cert_rejected() {
-        let tls = TlsSettings {
+        let tls = RenderedTls {
             ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
             cert: None,
             key: Some(PathBuf::from("/etc/ssl/client.key")),
@@ -1895,7 +1994,7 @@ mod tests {
     #[test]
     fn test_tls_pkcs12_requires_password() {
         #[cfg(feature = "native-tls")]
-        let tls = TlsSettings {
+        let tls = RenderedTls {
             ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
             pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
             pkcs12_password: None,
@@ -1943,12 +2042,12 @@ mod tests {
 
     #[test]
     fn test_tls_port_defaults_to_8883() {
-        let mqtt = MqttSettings {
-            host: Some("broker.example.com".into()),
+        let mqtt = RenderedMqtt {
+            host: Some(r("broker.example.com")),
             port: None,
             username: None,
             password: None,
-            tls: Some(TlsSettings {
+            tls: Some(RenderedTls {
                 ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                 #[cfg(feature = "rustls")]
                 cert: None,
@@ -1966,12 +2065,12 @@ mod tests {
 
     #[test]
     fn test_tls_explicit_port_overrides_default() {
-        let mqtt = MqttSettings {
-            host: Some("broker.example.com".into()),
+        let mqtt = RenderedMqtt {
+            host: Some(r("broker.example.com")),
             port: Some(9443),
             username: None,
             password: None,
-            tls: Some(TlsSettings {
+            tls: Some(RenderedTls {
                 ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                 #[cfg(feature = "rustls")]
                 cert: None,
@@ -1989,8 +2088,8 @@ mod tests {
 
     #[test]
     fn test_no_tls_port_still_defaults_to_1883() {
-        let mqtt = MqttSettings {
-            host: Some("broker.example.com".into()),
+        let mqtt = RenderedMqtt {
+            host: Some(r("broker.example.com")),
             port: None,
             username: None,
             password: None,
@@ -2002,7 +2101,7 @@ mod tests {
 
     #[test]
     fn test_tls_merge_from_overrides_fields() {
-        let mut base = TlsSettings {
+        let mut base = RenderedTls {
             ca_cert: Some(PathBuf::from("/base/ca.pem")),
             #[cfg(feature = "rustls")]
             cert: Some(PathBuf::from("/base/cert.pem")),
@@ -2013,7 +2112,7 @@ mod tests {
             #[cfg(feature = "native-tls")]
             pkcs12_password: None,
         };
-        let other = TlsSettings {
+        let other = RenderedTls {
             ca_cert: Some(PathBuf::from("/other/ca.pem")),
             #[cfg(feature = "rustls")]
             cert: None,
@@ -2052,7 +2151,7 @@ mod tests {
             let env = test_env(&[("PKCS12_PASS", "s3kr1t")]);
             let config = load_config_files(&[path.path().to_path_buf()], &env)?;
             let tls = config.mqtt.tls.expect("tls should be present");
-            assert_eq!(tls.pkcs12_password.as_deref(), Some("s3kr1t"));
+            assert_eq!(rstr(&tls.pkcs12_password), Some("s3kr1t"));
         }
         Ok(())
     }
