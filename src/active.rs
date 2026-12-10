@@ -92,6 +92,11 @@ pub struct ActiveEvents {
     /// Newest observed payload per `(rule index, resolved event key)`
     /// pair, stamped with a monotonic sequence for FIFO eviction.
     latest_payloads: Mutex<HashMap<(RuleIndex, EventKey), (u64, Value)>>,
+    /// Monotonic counter stamping each `latest_payloads` record with its
+    /// observation order. Used for FIFO eviction (lowest stamp = oldest
+    /// observation); a refreshed key carries a higher stamp, so refreshes
+    /// reset its age. Taken atomically before acquiring the `latest_payloads`
+    /// lock.
     next_seq: AtomicU64,
 }
 

@@ -12,9 +12,9 @@ flowchart TD
     drain --> resub{"needs_resubscribe?<br/>(after reconnect)"}
     resub -->|"yes"| resub_ok["Re-subscribe all<br/>topic patterns (QoS 0)"]
     resub -->|"no"| select
-    resub_ok --> select["select_rule(topic)<br/>first match in config order<br/>→ (topic_idx, TopicRuntime)"]
+    resub_ok --> select["select_rule(topic)<br/>first match in config order<br/>→ (rule_idx, TopicRuntime)"]
     select -->|"no match"| drop_msg["warn + drop message"]
-    select -->|"topic_idx + rule + EventStore"| input["handle_payload_input()"]
+    select -->|"rule_idx + TopicRuntime (rule + EventStore)"| input["handle_payload_input()"]
 
     input --> parse{"Parse JSON +<br/>object check"}
     parse -->|"invalid JSON"| err["Err → error!-logged"]
@@ -23,7 +23,7 @@ flowchart TD
     haskey -->|"no"| rec_check{"resolved_key is Some<br/>AND rule has actions?"}
     haskey -->|"yes"| key["key_at(payload, event_key path)<br/>→ resolved_key"]
     key --> rec_check
-    rec_check -->|"yes"| observe["active.record_observation(topic_idx, key, payload)<br/>(every observed payload —<br/>emits and suppressions alike)"]
+    rec_check -->|"yes"| observe["active.record_observation(rule_idx, key, payload)<br/>(every observed payload —<br/>emits and suppressions alike)"]
     observe --> decide
     rec_check -->|"no"| decide
     decide --> suppressed{"EmitDecision::Suppress?"}
@@ -34,13 +34,13 @@ flowchart TD
     render -->|"ok"| spawn["tokio::spawn — I/O task"]
 
     spawn --> proxy{"NotificationsProxy::new()"}
-    proxy -->|"error"| rb["request_rollback(topic_idx, key)<br/>→ rollback channel"]
+    proxy -->|"error"| rb["request_rollback(rule_idx, key)<br/>→ rollback channel"]
     proxy -->|"ok"| img{"image_url set?"}
     img -->|"yes"| fetch["fetch_image_as_dbus_hint()<br/>(fetch → decode → resize → RGBA)"]
     img -->|"no"| dispatch
     fetch --> dispatch["dispatch_notification()"]
     dispatch -->|"error"| rb
-    dispatch -->|"ok (id)"| insert["ActiveEvents::insert(id, ActiveEvent)<br/>(rules with actions only):<br/>entries[id] = topic_idx + payload snapshot<br/>+ raw actions + retain"]
+    dispatch -->|"ok (id)"| insert["ActiveEvents::insert(id, ActiveEvent)<br/>(rules with actions only):<br/>entries[id] = rule_idx + payload snapshot<br/>+ raw actions + retain"]
     rb -.->|"bounded channel (256)"| drain
 ```
 
@@ -54,12 +54,12 @@ flowchart TD
   index** (its position in the config-order `TopicRuntime` slice). Under
   `First` retention with a resolved event key, `insert()` replaces the
   snapshot with a clone of an earlier live entry's payload for the same
-  `(topic_idx, event_key)` pair.
-- `latest_payloads`: keyed by **`(topic_idx, resolved event key)`** (rule
+  `(rule_idx, event_key)` pair.
+- `latest_payloads`: keyed by **`(rule_idx, resolved event key)`** (rule
   index + key string), holding the newest observed payload with a
   monotonic sequence stamp; FIFO-evicted at
   4096 records. Written by `record_observation()` for every observation
-  (emits *and* suppressions). The `(topic_idx, key)` namespacing mirrors the
+  (emits *and* suppressions). The `(rule_idx, key)` namespacing mirrors the
   per-rule `EventStore`: two rules whose keys resolve to the same string do
   not share records.
 
@@ -87,7 +87,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    fail["Render, proxy-creation,<br/>or dispatch failure"] --> send["request_rollback()<br/>try_send(topic_idx, event_key)"]
+    fail["Render, proxy-creation,<br/>or dispatch failure"] --> send["request_rollback()<br/>try_send(rule_idx, event_key)"]
     send -->|"channel full / no key"| best["warn + drop<br/>(best-effort)"]
     send -->|"ok"| rx["rollback channel<br/>(bounded, capacity 256)"]
     rx -->|"drained on next event-loop iteration"| forget["EventStore::forget(key)<br/>on the arriving rule's store<br/>→ key may re-emit"]
@@ -107,7 +107,7 @@ flowchart LR
   failure is undone later via the rollback channel (`forget`).
 - **retain semantics** (`retain` in the topic config) control *which payload
   a click renders against*: `last` (default) resolves against the newest
-  observed payload for the rule's `(topic_idx, event key)` pair, including
+  observed payload for the rule's `(rule_idx, event key)` pair, including
   payloads whose own notification was suppressed; `first` renders against the
   first-sighting snapshot, shared across live entries for the same pair.
 - **renotify vs retain are orthogonal**: `renotify_on` (with the event store)
