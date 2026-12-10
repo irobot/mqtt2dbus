@@ -303,7 +303,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "frigate/events".to_string(),
+            pattern: "frigate/events".into(),
             title: tmpl("Title"),
             body: tmpl("Body"),
             image: Some(tmpl("")),
@@ -325,7 +325,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "frigate/events".to_string(),
+            pattern: "frigate/events".into(),
             title: tmpl("{{ "),
             body: tmpl("Body"),
             image: None,
@@ -429,7 +429,7 @@ mod tests {
         let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
         let topic = Topic {
-            pattern: "frigate/events".to_string(),
+            pattern: "frigate/events".into(),
             title: tmpl("{{ camera_name }} snapshot"),
             body: tmpl("Motion detected on {{ camera_name }}"),
             image: None,
@@ -461,7 +461,7 @@ mod tests {
         );
 
         let topic = Topic {
-            pattern: "frigate/reviews".to_string(),
+            pattern: "frigate/reviews".into(),
             title: tmpl("{{ after.severity | capitalize }}"),
             body: tmpl("A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"),
             image: None,
@@ -489,7 +489,7 @@ mod tests {
             render_ctx(r#"{"after": {"camera": "front_door", "id": "1718987128.947436-g92ztx"}}"#);
 
         let topic = Topic {
-            pattern: "frigate/reviews".to_string(),
+            pattern: "frigate/reviews".into(),
             title: tmpl("Event"),
             body: tmpl("Body"),
             image: Some(tmpl(
@@ -516,7 +516,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "t".to_string(),
+            pattern: "t".into(),
             title: tmpl("{{ env('MY_VAR') }}"),
             body: tmpl("b"),
             image: None,
@@ -538,7 +538,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "t".to_string(),
+            pattern: "t".into(),
             title: tmpl("[{{ env('DOES_NOT_EXIST') }}]"),
             body: tmpl("b"),
             image: None,
@@ -561,7 +561,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "t".to_string(),
+            pattern: "t".into(),
             title: tmpl("{{ env('RECUR') }}"),
             body: tmpl("b"),
             image: None,
@@ -589,7 +589,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "t".to_string(),
+            pattern: "t".into(),
             title: tmpl(&format!("{{{{ read('{}') }}}}", file.path().display())),
             body: tmpl("b"),
             image: None,
@@ -617,7 +617,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "t".to_string(),
+            pattern: "t".into(),
             title: tmpl(&format!("[{{{{ read('{}') }}}}]", path.display())),
             body: tmpl("b"),
             image: None,
@@ -645,7 +645,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "t".to_string(),
+            pattern: "t".into(),
             title: tmpl(&format!("[{{{{ read('{}') }}}}]", file.path().display())),
             body: tmpl("b"),
             image: None,
@@ -710,7 +710,7 @@ mod tests {
         let ctx = render_ctx(r#"{"camera": "front"}"#);
 
         let topic = Topic {
-            pattern: "test".to_string(),
+            pattern: "test".into(),
             title: tmpl("T"),
             body: tmpl("B"),
             image: None,
@@ -832,7 +832,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "test".to_string(),
+            pattern: "test".into(),
             title: tmpl("T"),
             body: tmpl("B"),
             image: None,
@@ -869,7 +869,7 @@ mod tests {
         let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
 
         let topic = Topic {
-            pattern: "test".to_string(),
+            pattern: "test".into(),
             title: tmpl("T"),
             body: tmpl("B"),
             image: None,
@@ -900,7 +900,7 @@ mod tests {
         let ctx = render_ctx("{}");
 
         let topic = Topic {
-            pattern: "frigate/events".to_string(),
+            pattern: "frigate/events".into(),
             title: tmpl("T"),
             body: tmpl("B"),
             image: None,
@@ -923,7 +923,7 @@ mod tests {
         let ctx = render_ctx(r#"{"camera": "front_door"}"#);
 
         let topic = Topic {
-            pattern: "frigate/events".to_string(),
+            pattern: "frigate/events".into(),
             title: tmpl("T"),
             body: tmpl("B"),
             image: None,

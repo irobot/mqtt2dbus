@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use minijinja::{Environment, Value};
 use serde::Deserialize;
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, fmt, path::PathBuf};
 use tracing::{debug, warn};
 
 use crate::template::{Rendered, Template};
@@ -425,6 +425,51 @@ pub struct CommandAction {
     pub args: Vec<Template>,
 }
 
+/// MQTT topic filter from a topic rule's `match` field. Never
+/// template-rendered; matching is exact or trailing-`/#` wildcard, see
+/// [`TopicPattern::matches`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(transparent)]
+pub struct TopicPattern(String);
+
+impl TopicPattern {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// MQTT topic matching:
+    /// - Exact match
+    /// - Trailing `/#` matches the parent and all children
+    pub fn matches(&self, topic: &str) -> bool {
+        if self.0 == topic {
+            return true;
+        }
+        if let Some(prefix) = self.0.strip_suffix("/#") {
+            topic == prefix || topic.starts_with(&format!("{prefix}/"))
+        } else {
+            false
+        }
+    }
+}
+
+impl fmt::Display for TopicPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for TopicPattern {
+    fn from(s: &str) -> Self {
+        TopicPattern(s.to_string())
+    }
+}
+
+impl From<String> for TopicPattern {
+    fn from(s: String) -> Self {
+        TopicPattern(s)
+    }
+}
+
 /// A topic rule. Per-message rendering is implemented in [`crate::render`].
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -437,7 +482,7 @@ pub struct Topic {
     /// payload has a different shape: templates render empty or undefined
     /// output and actions can end up wrong or broken. Use narrowly-targeted topics per payload type.
     #[serde(rename = "match")]
-    pub pattern: String,
+    pub pattern: TopicPattern,
     pub title: Template,
     pub body: Template,
     #[serde(default)]
@@ -522,7 +567,7 @@ fn validate_topic_event_fields(topic: &Topic) -> Result<()> {
     Ok(())
 }
 
-fn validate_event_field_path(path: &str, pattern: &str, field: &str) -> Result<()> {
+fn validate_event_field_path(path: &str, pattern: &TopicPattern, field: &str) -> Result<()> {
     if crate::path::validate_path(path).is_err() {
         bail!(
             "topic '{}': '{}' path {:?} is not a supported path \
@@ -538,14 +583,14 @@ fn validate_event_field_path(path: &str, pattern: &str, field: &str) -> Result<(
 /// Validate that a topic pattern uses only supported wildcards.
 /// Supported: exact match or trailing `/#`.
 /// Rejected: `+` anywhere, bare `#`, mid-pattern `#`, multiple `#`.
-fn validate_topic_pattern(pattern: &str) -> Result<()> {
-    if pattern.contains('+') {
+fn validate_topic_pattern(pattern: &TopicPattern) -> Result<()> {
+    if pattern.as_str().contains('+') {
         bail!(
             "topic pattern '{}' uses unsupported wildcard '+'; only exact match or trailing '/#' is supported",
             pattern
         );
     }
-    let hash_count = pattern.matches('#').count();
+    let hash_count = pattern.as_str().matches('#').count();
     if hash_count > 1 {
         bail!(
             "topic pattern '{}' contains multiple '#' wildcards; at most one trailing '/#' is supported",
@@ -553,7 +598,7 @@ fn validate_topic_pattern(pattern: &str) -> Result<()> {
         );
     }
     if hash_count == 1 {
-        let ends_with_slash_hash = pattern.ends_with("/#");
+        let ends_with_slash_hash = pattern.as_str().ends_with("/#");
         if !ends_with_slash_hash {
             bail!(
                 "topic pattern '{}' uses '#' in an unsupported position; only a trailing '/#' wildcard is supported",
@@ -628,20 +673,6 @@ impl Cli {
         }
 
         Ok(())
-    }
-}
-
-/// Simple MQTT-style topic matching:
-/// - Exact match
-/// - Trailing `/#` matches the parent and all children
-pub fn topic_matches(pattern: &str, topic: &str) -> bool {
-    if pattern == topic {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix("/#") {
-        topic == prefix || topic.starts_with(&format!("{prefix}/"))
-    } else {
-        false
     }
 }
 
@@ -721,45 +752,39 @@ mod tests {
         opt.as_ref().map(Rendered::as_str)
     }
 
+    fn pat(s: &str) -> TopicPattern {
+        s.into()
+    }
+
     // MQTT topic validation
 
     #[test]
     fn test_exact_match() {
-        assert!(topic_matches("frigate/events", "frigate/events"));
-        assert!(!topic_matches("frigate/events", "frigate/other"));
+        assert!(pat("frigate/events").matches("frigate/events"));
+        assert!(!pat("frigate/events").matches("frigate/other"));
     }
 
     #[test]
     fn test_wildcard_match() {
-        assert!(topic_matches(
-            "homeassistant/notifications/#",
-            "homeassistant/notifications/kitchen"
-        ));
-        assert!(topic_matches(
-            "homeassistant/notifications/#",
-            "homeassistant/notifications"
-        ));
-        assert!(!topic_matches(
-            "homeassistant/notifications/#",
-            "homeassistant/something/else"
-        ));
+        assert!(
+            pat("homeassistant/notifications/#").matches("homeassistant/notifications/kitchen")
+        );
+        assert!(pat("homeassistant/notifications/#").matches("homeassistant/notifications"));
+        assert!(!pat("homeassistant/notifications/#").matches("homeassistant/something/else"));
     }
 
     #[test]
     fn test_wildcard_nested_match() {
         // `/#` should match all descendants, not just direct children
-        assert!(topic_matches("frigate/events/#", "frigate/events/camera1"));
-        assert!(topic_matches(
-            "frigate/events/#",
-            "frigate/events/camera1/subdir"
-        ));
+        assert!(pat("frigate/events/#").matches("frigate/events/camera1"));
+        assert!(pat("frigate/events/#").matches("frigate/events/camera1/subdir"));
     }
 
     #[test]
     fn test_wildcard_prefix_boundary() {
         // Must not match similarly-prefixed topics that aren't real children
-        assert!(!topic_matches("frigate/events/#", "frigate/events-other"));
-        assert!(!topic_matches("frigate/events/#", "frigate"));
+        assert!(!pat("frigate/events/#").matches("frigate/events-other"));
+        assert!(!pat("frigate/events/#").matches("frigate"));
     }
 
     // Path resolution
@@ -809,7 +834,7 @@ mod tests {
         "#;
         let topic: Topic = toml::from_str(raw).unwrap();
 
-        assert_eq!(topic.pattern, "frigate/events");
+        assert_eq!(topic.pattern.as_str(), "frigate/events");
         assert_eq!(topic.title, t("Front door"));
         assert_eq!(topic.body, t("Someone is home"));
     }
@@ -1088,7 +1113,7 @@ mod tests {
             Some(&serde_json::json!("front_door"))
         );
         assert_eq!(config.topics.len(), 1);
-        assert_eq!(config.topics[0].pattern, "frigate/events");
+        assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
         Ok(())
     }
 
@@ -1408,39 +1433,39 @@ mod tests {
 
     #[test]
     fn test_validate_pattern_exact_ok() {
-        assert!(validate_topic_pattern("frigate/events").is_ok());
-        assert!(validate_topic_pattern("a/b/c").is_ok());
-        assert!(validate_topic_pattern("single").is_ok());
+        assert!(validate_topic_pattern(&pat("frigate/events")).is_ok());
+        assert!(validate_topic_pattern(&pat("a/b/c")).is_ok());
+        assert!(validate_topic_pattern(&pat("single")).is_ok());
     }
 
     #[test]
     fn test_validate_pattern_trailing_hash_ok() {
-        assert!(validate_topic_pattern("frigate/#").is_ok());
-        assert!(validate_topic_pattern("a/b/c/#").is_ok());
+        assert!(validate_topic_pattern(&pat("frigate/#")).is_ok());
+        assert!(validate_topic_pattern(&pat("a/b/c/#")).is_ok());
     }
 
     #[test]
     fn test_validate_pattern_plus_rejected() {
-        assert!(validate_topic_pattern("frigate/+").is_err());
-        assert!(validate_topic_pattern("+/events").is_err());
-        assert!(validate_topic_pattern("a/+/c").is_err());
+        assert!(validate_topic_pattern(&pat("frigate/+")).is_err());
+        assert!(validate_topic_pattern(&pat("+/events")).is_err());
+        assert!(validate_topic_pattern(&pat("a/+/c")).is_err());
     }
 
     #[test]
     fn test_validate_pattern_bare_hash_rejected() {
-        assert!(validate_topic_pattern("#").is_err());
+        assert!(validate_topic_pattern(&pat("#")).is_err());
     }
 
     #[test]
     fn test_validate_pattern_mid_hash_rejected() {
-        assert!(validate_topic_pattern("frigate/#/events").is_err());
-        assert!(validate_topic_pattern("#/frigate/events").is_err());
+        assert!(validate_topic_pattern(&pat("frigate/#/events")).is_err());
+        assert!(validate_topic_pattern(&pat("#/frigate/events")).is_err());
     }
 
     #[test]
     fn test_validate_pattern_multiple_hash_rejected() {
-        assert!(validate_topic_pattern("a/#/b/#").is_err());
-        assert!(validate_topic_pattern("#/#").is_err());
+        assert!(validate_topic_pattern(&pat("a/#/b/#")).is_err());
+        assert!(validate_topic_pattern(&pat("#/#")).is_err());
     }
 
     #[test]
@@ -1641,7 +1666,7 @@ mod tests {
             "#,
         );
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-        assert_eq!(config.topics[0].pattern, "frigate/events/#");
+        assert_eq!(config.topics[0].pattern.as_str(), "frigate/events/#");
         Ok(())
     }
 
@@ -1669,7 +1694,7 @@ mod tests {
             Some(&serde_json::json!("front_door"))
         );
         assert_eq!(config.topics.len(), 1);
-        assert_eq!(config.topics[0].pattern, "frigate/events");
+        assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
         Ok(())
     }
 
@@ -1680,7 +1705,7 @@ mod tests {
 
         assert_eq!(config.mqtt.host, None);
         assert_eq!(config.topics.len(), 1);
-        assert_eq!(config.topics[0].pattern, "frigate/events");
+        assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
         assert!(config.settings.is_empty());
         Ok(())
     }
@@ -1777,8 +1802,8 @@ mod tests {
         )?;
 
         assert_eq!(config.topics.len(), 2);
-        assert_eq!(config.topics[0].pattern, "a");
-        assert_eq!(config.topics[1].pattern, "b");
+        assert_eq!(config.topics[0].pattern.as_str(), "a");
+        assert_eq!(config.topics[1].pattern.as_str(), "b");
         Ok(())
     }
 

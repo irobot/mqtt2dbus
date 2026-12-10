@@ -23,7 +23,7 @@ use crate::{
     active::{ActiveEvent, ActiveEvents},
     config::{
         Action, FinalizedConfig, ResolvedMqtt, ResolvedTls, RetainStrategy, Topic,
-        load_config_files, resolve_config_paths, topic_matches, validate_tls,
+        load_config_files, resolve_config_paths, validate_tls,
     },
     dbus::{
         NotificationsProxy, RenderedNotification, action_invoked_listener, dispatch_notification,
@@ -160,7 +160,7 @@ fn select_rule<'a>(
     runtimes
         .iter_mut()
         .enumerate()
-        .find(|(_, rt)| topic_matches(&rt.rule.pattern, topic))
+        .find(|(_, rt)| rt.rule.pattern.matches(topic))
 }
 
 /// Caller-side input handling for a single, already-selected rule: parse,
@@ -652,7 +652,7 @@ async fn main() -> Result<()> {
                             // QoS 0 (AtMostOnce): deliberate — stale notifications
                             // are worse than no notification after a reconnect.
                             match mqtt_client
-                                .subscribe(&rt.rule.pattern, QoS::AtMostOnce)
+                                .subscribe(rt.rule.pattern.as_str().to_string(), QoS::AtMostOnce)
                                 .await
                             {
                                 Err(e) => {
@@ -811,7 +811,7 @@ mod tests {
         // wins, and the returned index identifies the rule.
         let (idx, selected) = select_rule(&mut runtimes, "cam/1").expect("should match");
         assert_eq!(idx, 0);
-        assert_eq!(selected.rule.pattern, "cam/#");
+        assert_eq!(selected.rule.pattern.as_str(), "cam/#");
     }
 
     #[test]
