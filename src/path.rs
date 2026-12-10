@@ -39,6 +39,31 @@ impl From<String> for DottedPath {
     }
 }
 
+/// Event key resolved from a payload via [`key_at`]: the stringified value
+/// at the topic rule's `event_key` path. Used as the dedup key in
+/// [`crate::emit::EventStore`] and as the namespace for retained-payload
+/// records in [`crate::active::ActiveEvents`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EventKey(String);
+
+impl fmt::Display for EventKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for EventKey {
+    fn from(s: &str) -> Self {
+        EventKey(s.to_string())
+    }
+}
+
+impl From<String> for EventKey {
+    fn from(s: String) -> Self {
+        EventKey(s)
+    }
+}
+
 /// One segment of a dotted path.
 #[derive(Debug)]
 enum PathSegment {
@@ -113,15 +138,15 @@ pub fn value_at<'a>(value: &'a Value, path: &DottedPath) -> Option<&'a Value> {
 ///
 /// A path that does not resolve (or is malformed) also returns `None` and
 /// logs a `warn!`.
-pub fn key_at(value: &Value, path: &DottedPath) -> Option<String> {
+pub fn key_at(value: &Value, path: &DottedPath) -> Option<EventKey> {
     match value_at(value, path) {
         None => {
             warn!("event key path {path:?} did not resolve in payload");
             None
         }
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        Some(Value::Bool(b)) => Some(b.to_string()),
+        Some(Value::String(s)) => Some(EventKey::from(s.as_str())),
+        Some(Value::Number(n)) => Some(EventKey::from(n.to_string())),
+        Some(Value::Bool(b)) => Some(EventKey::from(b.to_string())),
         Some(other) => {
             let kind = match other {
                 Value::Object(_) => "object",
@@ -221,11 +246,11 @@ mod tests {
             "t": true,
             "falsy": false,
         });
-        assert_eq!(key_at(&value, &p("s")).as_deref(), Some("abc"));
-        assert_eq!(key_at(&value, &p("i")).as_deref(), Some("42"));
-        assert_eq!(key_at(&value, &p("f")).as_deref(), Some("1792172900.5"));
-        assert_eq!(key_at(&value, &p("t")).as_deref(), Some("true"));
-        assert_eq!(key_at(&value, &p("falsy")).as_deref(), Some("false"));
+        assert_eq!(key_at(&value, &p("s")), Some("abc".into()));
+        assert_eq!(key_at(&value, &p("i")), Some("42".into()));
+        assert_eq!(key_at(&value, &p("f")), Some("1792172900.5".into()));
+        assert_eq!(key_at(&value, &p("t")), Some("true".into()));
+        assert_eq!(key_at(&value, &p("falsy")), Some("false".into()));
     }
 
     #[test]

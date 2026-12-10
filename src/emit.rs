@@ -16,7 +16,7 @@ use std::{collections::HashMap, time::Instant};
 use serde_json::Value;
 use tracing::debug;
 
-use crate::path::{DottedPath, value_at};
+use crate::path::{DottedPath, EventKey, value_at};
 
 /// Maximum number of event keys tracked simultaneously. Insertions past this
 /// cap evict the entry with the oldest `seen_at`.
@@ -46,9 +46,9 @@ pub enum SuppressReason {
 pub enum EmitCommit {
     /// First sighting of the key: insert a new entry (evicting the oldest
     /// entry when the tracking cap is reached).
-    Insert { key: String },
+    Insert { key: EventKey },
     /// Re-emit after a `renotify_on` value change: refresh `last_values`.
-    Refresh { key: String },
+    Refresh { key: EventKey },
     /// The event key did not resolve: emit without dedup, no state change.
     Unresolved,
 }
@@ -56,13 +56,18 @@ pub enum EmitCommit {
 /// Outcome of [`EventStore::decide`].
 #[derive(Debug)]
 pub enum EmitDecision {
-    Emit { commit: EmitCommit },
-    Suppress { key: String, reason: SuppressReason },
+    Emit {
+        commit: EmitCommit,
+    },
+    Suppress {
+        key: EventKey,
+        reason: SuppressReason,
+    },
 }
 
 #[derive(Default)]
 pub struct EventStore {
-    entries: HashMap<String, EventEntry>,
+    entries: HashMap<EventKey, EventEntry>,
 }
 
 impl EventStore {
@@ -89,7 +94,7 @@ impl EventStore {
     ///   [`EmitCommit::Refresh`].
     pub fn decide(
         &self,
-        event_key: Option<&str>,
+        event_key: Option<&EventKey>,
         renotify_on: &[DottedPath],
         payload: &Value,
     ) -> EmitDecision {
@@ -101,15 +106,13 @@ impl EventStore {
 
         match self.entries.get(key) {
             None => EmitDecision::Emit {
-                commit: EmitCommit::Insert {
-                    key: key.to_string(),
-                },
+                commit: EmitCommit::Insert { key: key.clone() },
             },
             Some(entry) => {
                 if renotify_on.is_empty() {
                     debug!(key = %key, "suppressed duplicate notification");
                     return EmitDecision::Suppress {
-                        key: key.to_string(),
+                        key: key.clone(),
                         reason: SuppressReason::NoRenotifyPaths,
                     };
                 }
@@ -120,9 +123,7 @@ impl EventStore {
                 });
                 if changed {
                     EmitDecision::Emit {
-                        commit: EmitCommit::Refresh {
-                            key: key.to_string(),
-                        },
+                        commit: EmitCommit::Refresh { key: key.clone() },
                     }
                 } else {
                     debug!(
@@ -130,7 +131,7 @@ impl EventStore {
                         "suppressed duplicate notification (renotify values unchanged)"
                     );
                     EmitDecision::Suppress {
-                        key: key.to_string(),
+                        key: key.clone(),
                         reason: SuppressReason::ValuesUnchanged,
                     }
                 }
@@ -183,11 +184,11 @@ impl EventStore {
     /// dedup commit when the dispatch it authorized later fails: the
     /// spawned dispatch task sends the resolved event key over the
     /// rollback channel and the event-loop task applies this.
-    pub fn forget(&mut self, event_key: &str) {
+    pub fn forget(&mut self, event_key: &EventKey) {
         self.entries.remove(event_key);
     }
 
-    fn insert_entry(&mut self, key: &str, renotify_on: &[DottedPath], payload: &Value) {
+    fn insert_entry(&mut self, key: &EventKey, renotify_on: &[DottedPath], payload: &Value) {
         if self.entries.len() >= MAX_TRACKED_KEYS {
             let oldest_key = self
                 .entries
@@ -208,7 +209,7 @@ impl EventStore {
             })
             .collect();
         self.entries.insert(
-            key.to_string(),
+            key.clone(),
             EventEntry {
                 last_values,
                 seen_at: Instant::now(),
@@ -220,10 +221,14 @@ impl EventStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::path::{DottedPath, key_at};
+    use crate::path::{DottedPath, EventKey, key_at};
     use serde_json::json;
 
     fn p(s: &str) -> DottedPath {
+        s.into()
+    }
+
+    fn k(s: &str) -> EventKey {
         s.into()
     }
 
@@ -256,7 +261,7 @@ mod tests {
         payload: &Value,
     ) -> EmitDecision {
         let key = key_at(payload, &p(event_key));
-        let decision = store.decide(key.as_deref(), renotify, payload);
+        let decision = store.decide(key.as_ref(), renotify, payload);
         store.commit(&decision, renotify, payload);
         decision
     }
@@ -334,7 +339,7 @@ mod tests {
             &mut store, "after.id", &renotify, &escalated
         )));
         assert_eq!(
-            store.entries["event-a"].last_values[&p("after.severity")],
+            store.entries[&k("event-a")].last_values[&p("after.severity")],
             json!("alert")
         );
     }
@@ -396,7 +401,7 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            store.entries["event-a"].last_values[&p("after.severity")],
+            store.entries[&k("event-a")].last_values[&p("after.severity")],
             json!("detection")
         );
     }
@@ -409,7 +414,7 @@ mod tests {
         let key = key_at(&payload, &p("after.id"));
 
         // decide on an empty store changes nothing.
-        let decision = store.decide(key.as_deref(), &renotify, &payload);
+        let decision = store.decide(key.as_ref(), &renotify, &payload);
         assert!(is_emit(&decision));
         assert!(store.entries.is_empty());
 
@@ -419,16 +424,16 @@ mod tests {
         // until commit runs.
         let escalated = frigate_event("event-a", "update", "alert", json!(null));
         let key = key_at(&escalated, &p("after.id"));
-        let decision = store.decide(key.as_deref(), &renotify, &escalated);
+        let decision = store.decide(key.as_ref(), &renotify, &escalated);
         assert!(is_emit(&decision));
         assert_eq!(
-            store.entries["event-a"].last_values[&p("after.severity")],
+            store.entries[&k("event-a")].last_values[&p("after.severity")],
             json!("detection")
         );
 
         store.commit(&decision, &renotify, &escalated);
         assert_eq!(
-            store.entries["event-a"].last_values[&p("after.severity")],
+            store.entries[&k("event-a")].last_values[&p("after.severity")],
             json!("alert")
         );
     }
@@ -454,16 +459,16 @@ mod tests {
         let renotify: Vec<DottedPath> = Vec::new();
         let payload = frigate_event("event-a", "new", "detection", json!(null));
         decide_and_commit(&mut store, "after.id", &renotify, &payload);
-        assert!(store.entries.contains_key("event-a"));
+        assert!(store.entries.contains_key(&k("event-a")));
 
-        store.forget("event-a");
-        assert!(!store.entries.contains_key("event-a"));
+        store.forget(&k("event-a"));
+        assert!(!store.entries.contains_key(&k("event-a")));
 
         // Unknown keys are a no-op.
-        store.forget("does-not-exist");
+        store.forget(&k("does-not-exist"));
 
         // After forgetting, the next sighting counts as a first sighting.
-        let decision = store.decide(Some("event-a"), &renotify, &payload);
+        let decision = store.decide(Some(&k("event-a")), &renotify, &payload);
         assert!(matches!(
             &decision,
             EmitDecision::Emit {
@@ -478,7 +483,7 @@ mod tests {
         let payload = frigate_event("event-a", "new", "detection", json!(null));
         let key = key_at(&payload, &p("after.nonexistent"));
         assert!(key.is_none());
-        let decision = store.decide(key.as_deref(), &paths(&[]), &payload);
+        let decision = store.decide(key.as_ref(), &paths(&[]), &payload);
         assert!(is_emit(&decision));
         store.commit(&decision, &paths(&[]), &payload);
         assert!(store.entries.is_empty());
@@ -493,13 +498,13 @@ mod tests {
             decide_and_commit(&mut store, "after.id", &renotify, &payload);
         }
         assert_eq!(store.entries.len(), MAX_TRACKED_KEYS);
-        assert!(store.entries.contains_key("event-00000"));
+        assert!(store.entries.contains_key(&k("event-00000")));
 
         let overflow = frigate_event("event-overflow", "new", "detection", json!(null));
         decide_and_commit(&mut store, "after.id", &renotify, &overflow);
         assert_eq!(store.entries.len(), MAX_TRACKED_KEYS);
-        assert!(!store.entries.contains_key("event-00000"));
-        assert!(store.entries.contains_key("event-overflow"));
+        assert!(!store.entries.contains_key(&k("event-00000")));
+        assert!(store.entries.contains_key(&k("event-overflow")));
     }
 
     #[test]
@@ -524,11 +529,11 @@ mod tests {
 
         assert_eq!(store.entries.len(), 2);
         assert_eq!(
-            store.entries["event-a"].last_values[&p("after.severity")],
+            store.entries[&k("event-a")].last_values[&p("after.severity")],
             json!("alert")
         );
         assert_eq!(
-            store.entries["event-b"].last_values[&p("after.severity")],
+            store.entries[&k("event-b")].last_values[&p("after.severity")],
             json!("alert")
         );
     }
