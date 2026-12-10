@@ -20,7 +20,7 @@ use tracing::{debug, error, info, warn};
 use zbus::Connection;
 
 use crate::{
-    active::{ActiveEvent, ActiveEvents},
+    active::{ActiveEvent, ActiveEvents, RuleIndex},
     config::{
         Action, FinalizedConfig, ResolvedMqtt, ResolvedTls, RetainStrategy, Topic,
         load_config_files, resolve_config_paths, validate_tls,
@@ -48,13 +48,13 @@ const MAX_MQTT_PACKET_SIZE: usize = 1024 * 1024;
 /// and drops.
 const ROLLBACK_CHANNEL_CAPACITY: usize = 256;
 
-/// One dedup-state rollback request: the owning rule's index in the
-/// config-order `TopicRuntime` slice (the same stable namespace
+/// One dedup-state rollback request: the owning rule's [`RuleIndex`] in
+/// the config-order `TopicRuntime` slice (the same stable namespace
 /// [`ActiveEvents`] uses, and thus the same event store to roll back) and
 /// the resolved event key.
 #[derive(Debug)]
 struct RollbackRequest {
-    topic_idx: usize,
+    rule_idx: RuleIndex,
     event_key: EventKey,
 }
 
@@ -84,7 +84,7 @@ struct NotificationContext<'a> {
     /// Position of the selected rule in the config-order `TopicRuntime`s
     /// slice; the namespace for [`ActiveEvents`] payload records and the
     /// `First` retention scan.
-    topic_idx: usize,
+    rule_idx: RuleIndex,
     env: &'a Environment<'a>,
     active_events: &'a Arc<ActiveEvents>,
     /// Bounded rollback channel back to the event-loop task, which owns
@@ -121,25 +121,26 @@ struct PreparedNotification {
 /// QoS 0.
 fn request_rollback(
     tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
-    topic_idx: usize,
+    rule_idx: RuleIndex,
     event_key: Option<&EventKey>,
 ) {
     let Some(event_key) = event_key else {
         return;
     };
     if let Err(e) = tx.try_send(RollbackRequest {
-        topic_idx,
+        rule_idx,
         event_key: event_key.clone(),
     }) {
         warn!(
-            "dedup rollback send failed ({e}); event key '{event_key}' on rule index {topic_idx} will not be rolled back"
+            "dedup rollback send failed ({e}); event key '{event_key}' on rule index {rule_idx} will not be rolled back"
         );
     }
 }
 
 /// Drain pending rollback requests (non-blocking) and apply
 /// [`EventStore::forget`] on the store of the rule identified by each
-/// request's `topic_idx`. Out-of-range indices (only reachable via direct
+/// request's `rule_idx` (a [`RuleIndex`] into the runtimes slice).
+/// Out-of-range indices (only reachable via direct
 /// construction, e.g. in tests) warn and drop rather than panic, preserving
 /// the best-effort property of the rollback channel. Called on every
 /// event-loop iteration; a rollback therefore applies on the next MQTT
@@ -150,11 +151,11 @@ fn drain_rollbacks(
     runtimes: &mut [TopicRuntime],
 ) {
     while let Ok(RollbackRequest {
-        topic_idx,
+        rule_idx,
         event_key,
     }) = rx.try_recv()
     {
-        match runtimes.get_mut(topic_idx) {
+        match runtimes.get_mut(rule_idx.index()) {
             Some(rt) => {
                 rt.store.forget(&event_key);
                 debug!(
@@ -162,24 +163,25 @@ fn drain_rollbacks(
                     rt.rule.pattern.as_str()
                 );
             }
-            None => warn!("rollback for out-of-range topic index {topic_idx}; dropped"),
+            None => warn!("rollback for out-of-range rule index {rule_idx}; dropped"),
         }
     }
 }
 
 /// Select the rule that handles a message on the given topic, returning its
-/// index in `runtimes` alongside a mutable reference. The first matching
-/// rule in config order wins. The index is a stable namespace key for
-/// [`ActiveEvents`] as long as `topic_runtimes` is never reordered or
+/// [`RuleIndex`] in `runtimes` alongside a mutable reference. The first
+/// matching rule in config order wins. The index is a stable namespace key
+/// for [`ActiveEvents`] as long as `topic_runtimes` is never reordered or
 /// resized after startup (it is not: it is built once from config order).
 fn select_rule<'a>(
     runtimes: &'a mut [TopicRuntime],
     topic: &str,
-) -> Option<(usize, &'a mut TopicRuntime)> {
+) -> Option<(RuleIndex, &'a mut TopicRuntime)> {
     runtimes
         .iter_mut()
         .enumerate()
         .find(|(_, rt)| rt.rule.pattern.matches(topic))
+        .map(|(idx, rt)| (RuleIndex::from(idx), rt))
 }
 
 /// Caller-side input handling for a single, already-selected rule: parse,
@@ -193,7 +195,7 @@ fn select_rule<'a>(
 /// - `Err` for malformed JSON.
 fn handle_payload_input(
     runtime: &mut TopicRuntime,
-    topic_idx: usize,
+    rule_idx: RuleIndex,
     active_events: &ActiveEvents,
     topic: &str,
     payload: &[u8],
@@ -238,7 +240,7 @@ fn handle_payload_input(
     if !rule.actions.is_empty()
         && let Some(key) = &resolved_key
     {
-        active_events.record_observation(topic_idx, key, &json_value);
+        active_events.record_observation(rule_idx, key, &json_value);
     }
 
     // Dedup check: runs on the single event-loop task before any spawn,
@@ -315,7 +317,7 @@ fn render_or_rollback(
     rule: &Topic,
     env: &Environment<'_>,
     payload: &serde_json::Value,
-    topic_idx: usize,
+    rule_idx: RuleIndex,
     resolved_key: Option<&EventKey>,
     rollback_tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
 ) -> Result<PreparedNotification> {
@@ -323,7 +325,7 @@ fn render_or_rollback(
         // No notification will be dispatched for this key; roll the
         // committed dedup state back. No-op when the key did not resolve
         // (rules without a resolved key never committed).
-        request_rollback(rollback_tx, topic_idx, resolved_key);
+        request_rollback(rollback_tx, rule_idx, resolved_key);
     })
 }
 
@@ -331,7 +333,7 @@ fn render_or_rollback(
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let Some((json_value, resolved_key)) = handle_payload_input(
         ctx.runtime,
-        ctx.topic_idx,
+        ctx.rule_idx,
         ctx.active_events,
         ctx.topic,
         ctx.payload,
@@ -344,7 +346,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         &ctx.runtime.rule,
         ctx.env,
         &json_value,
-        ctx.topic_idx,
+        ctx.rule_idx,
         resolved_key.as_ref(),
         ctx.rollback_tx,
     )?;
@@ -356,13 +358,13 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let http = (*ctx.http).clone();
     let active = Arc::clone(ctx.active_events);
     let rollback_tx = ctx.rollback_tx.clone();
-    let topic_idx = ctx.topic_idx;
+    let rule_idx = ctx.rule_idx;
     tokio::spawn(async move {
         let Ok(proxy) = NotificationsProxy::new(&bus).await.inspect_err(|e| {
             error!("failed to create D-Bus proxy: {e}");
             // The dedup commit stands for a notification that was never
             // dispatched; roll it back like a dispatch failure.
-            request_rollback(&rollback_tx, topic_idx, prepared.rollback.as_ref());
+            request_rollback(&rollback_tx, rule_idx, prepared.rollback.as_ref());
         }) else {
             return;
         };
@@ -382,7 +384,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
 
         let Ok(id) = dispatch_notification(&proxy, spec).await.inspect_err(|e| {
             error!("notification dispatch failed: {e}");
-            request_rollback(&rollback_tx, topic_idx, prepared.rollback.as_ref());
+            request_rollback(&rollback_tx, rule_idx, prepared.rollback.as_ref());
         }) else {
             return;
         };
@@ -394,7 +396,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             active.insert(
                 id,
                 ActiveEvent {
-                    topic_idx,
+                    rule_idx,
                     event_key: prepared.event_key,
                     payload: json_value,
                     actions: prepared.actions,
@@ -695,7 +697,7 @@ async fn main() -> Result<()> {
                     // First matching rule in config order handles the
                     // message; when none matches there is nothing to render,
                     // so skip it entirely.
-                    let Some((topic_idx, runtime)) =
+                    let Some((rule_idx, runtime)) =
                         select_rule(&mut topic_runtimes, &publish.topic)
                     else {
                         // To receive a message, it must have been published on a topic that we
@@ -711,7 +713,7 @@ async fn main() -> Result<()> {
                         payload: &publish.payload,
                         http: &http,
                         runtime,
-                        topic_idx,
+                        rule_idx,
                         env: &env,
                         active_events: &active,
                         rollback_tx: &rollback_tx,
@@ -828,7 +830,7 @@ mod tests {
         // Both "cam/#" and "cam/1" match "cam/1"; the first in config order
         // wins, and the returned index identifies the rule.
         let (idx, selected) = select_rule(&mut runtimes, "cam/1").expect("should match");
-        assert_eq!(idx, 0);
+        assert_eq!(idx, RuleIndex::from(0));
         assert_eq!(selected.rule.pattern.as_str(), "cam/#");
     }
 
@@ -847,7 +849,8 @@ mod tests {
             retain: None,
         });
         let active = ActiveEvents::default();
-        let result = handle_payload_input(&mut rt, 0, &active, "cam/1", b"[1,2,3]");
+        let result =
+            handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/1", b"[1,2,3]");
         assert!(result.unwrap().is_none());
     }
 
@@ -866,7 +869,7 @@ mod tests {
             retain: None,
         });
         let active = ActiveEvents::default();
-        let result = handle_payload_input(&mut rt, 0, &active, "t", b"not json");
+        let result = handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", b"not json");
         assert!(result.is_err());
     }
 
@@ -978,9 +981,15 @@ mod tests {
 
         // decide → commit → record sequence: the key resolves and the
         // observation lands in the registry.
-        let (_, resolved_key) = handle_payload_input(&mut rt, 0, &active, "t", &to_bytes(&payload))
-            .unwrap()
-            .expect("first sighting should proceed");
+        let (_, resolved_key) = handle_payload_input(
+            &mut rt,
+            RuleIndex::from(0),
+            &active,
+            "t",
+            &to_bytes(&payload),
+        )
+        .unwrap()
+        .expect("first sighting should proceed");
         assert_eq!(resolved_key, Some(EventKey::from("abc")));
 
         // A Last-retention entry with a stale snapshot resolves to the
@@ -988,7 +997,7 @@ mod tests {
         active.insert(
             1,
             ActiveEvent {
-                topic_idx: 0,
+                rule_idx: RuleIndex::from(0),
                 event_key: Some(EventKey::from("abc")),
                 payload: json!({"stale": true}),
                 actions: HashMap::new(),
@@ -1018,11 +1027,23 @@ mod tests {
         let active = ActiveEvents::default();
 
         // First sighting emits.
-        let first = handle_payload_input(&mut rt, 0, &active, "frigate/events", &payload);
+        let first = handle_payload_input(
+            &mut rt,
+            RuleIndex::from(0),
+            &active,
+            "frigate/events",
+            &payload,
+        );
         assert!(first.unwrap().is_some());
 
         // Identical repeat is suppressed before rendering.
-        let repeat = handle_payload_input(&mut rt, 0, &active, "frigate/events", &payload);
+        let repeat = handle_payload_input(
+            &mut rt,
+            RuleIndex::from(0),
+            &active,
+            "frigate/events",
+            &payload,
+        );
         assert!(repeat.unwrap().is_none());
     }
 
@@ -1051,9 +1072,15 @@ mod tests {
         // the suppressed repeat below is distinguishable in the registry.
         let first = to_bytes(&json!({"after":{"id":"abc","severity":"alert"}}));
         assert!(
-            handle_payload_input(&mut rt, 0, &active, "frigate/events", &first)
-                .unwrap()
-                .is_some()
+            handle_payload_input(
+                &mut rt,
+                RuleIndex::from(0),
+                &active,
+                "frigate/events",
+                &first
+            )
+            .unwrap()
+            .is_some()
         );
 
         // Same event key: suppressed (no notification), but the observation
@@ -1061,16 +1088,22 @@ mod tests {
         let repeat = json!({"after":{"id":"abc","severity":"info"}});
         let repeat_bytes = to_bytes(&repeat);
         assert!(
-            handle_payload_input(&mut rt, 0, &active, "frigate/events", &repeat_bytes)
-                .unwrap()
-                .is_none(),
+            handle_payload_input(
+                &mut rt,
+                RuleIndex::from(0),
+                &active,
+                "frigate/events",
+                &repeat_bytes
+            )
+            .unwrap()
+            .is_none(),
             "repeat with unchanged renotify paths should be suppressed"
         );
 
         active.insert(
             1,
             ActiveEvent {
-                topic_idx: 0,
+                rule_idx: RuleIndex::from(0),
                 event_key: Some(EventKey::from("abc")),
                 payload: json!({"stale": true}),
                 actions: HashMap::new(),
@@ -1154,7 +1187,11 @@ mod tests {
             retain: None,
         })];
         let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
-        request_rollback(&tx, usize::MAX, Some(&EventKey::from("shared-id")));
+        request_rollback(
+            &tx,
+            RuleIndex::from(usize::MAX),
+            Some(&EventKey::from("shared-id")),
+        );
         drop(tx);
         // Out-of-range index: warn + drop, no panic, store untouched.
         drain_rollbacks(&mut rx, &mut runtimes);
@@ -1164,14 +1201,14 @@ mod tests {
     fn request_rollback_is_best_effort_when_channel_is_full() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         tx.try_send(RollbackRequest {
-            topic_idx: 0,
+            rule_idx: RuleIndex::from(0),
             event_key: "other".into(),
         })
         .expect("first send should fit");
         // Channel full: warn + drop, no panic.
-        request_rollback(&tx, 0, Some(&EventKey::from("shared-id")));
+        request_rollback(&tx, RuleIndex::from(0), Some(&EventKey::from("shared-id")));
         // No resolved key (rule without event_key): no-op.
-        request_rollback(&tx, 0, None);
+        request_rollback(&tx, RuleIndex::from(0), None);
     }
 
     #[test]
@@ -1243,7 +1280,7 @@ mod tests {
 
         // The dedup commit happens before rendering.
         assert!(
-            handle_payload_input(&mut rt, 0, &active, "cam/a", &payload)
+            handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
                 .unwrap()
                 .is_some()
         );
@@ -1254,7 +1291,7 @@ mod tests {
             &rt.rule,
             &test_env(),
             &json_value,
-            0,
+            RuleIndex::from(0),
             Some(&EventKey::from("abc")),
             &tx,
         );
@@ -1267,7 +1304,7 @@ mod tests {
         // The key re-emits after rollback instead of staying suppressed
         // forever.
         assert!(
-            handle_payload_input(&mut rt, 0, &active, "cam/a", &payload)
+            handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
                 .unwrap()
                 .is_some(),
             "key should re-emit after render-failure rollback"
@@ -1313,7 +1350,7 @@ mod tests {
         active.insert(
             1,
             ActiveEvent {
-                topic_idx: 1,
+                rule_idx: RuleIndex::from(1),
                 event_key: Some(EventKey::from("shared")),
                 payload: json!({"stale": true}),
                 actions: HashMap::new(),
