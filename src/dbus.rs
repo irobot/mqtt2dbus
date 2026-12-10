@@ -16,7 +16,7 @@ use crate::image::ImageData;
 use crate::render::ExecutableAction;
 
 #[derive(Debug)]
-pub struct NotificationSpec {
+pub struct RenderedNotification {
     pub app_name: String,
     pub title: String,
     pub body: String,
@@ -27,7 +27,7 @@ pub struct NotificationSpec {
 
 pub async fn dispatch_notification(
     dbus: &NotificationsProxy<'_>,
-    spec: NotificationSpec,
+    spec: RenderedNotification,
 ) -> Result<u32> {
     info!("Dispatching over D-Bus...");
 

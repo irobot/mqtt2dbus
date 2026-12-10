@@ -25,7 +25,7 @@ use crate::{
         resolve_config_paths, topic_matches, validate_tls,
     },
     dbus::{
-        NotificationSpec, NotificationsProxy, action_invoked_listener, dispatch_notification,
+        NotificationsProxy, RenderedNotification, action_invoked_listener, dispatch_notification,
         notification_closed_listener,
     },
     emit::{EmitDecision, EventStore},
@@ -76,7 +76,7 @@ struct NotificationContext<'a> {
     http: &'a Client,
     runtime: &'a mut TopicRuntime,
     env: &'a Environment<'a>,
-    active: &'a Arc<ActiveEvents>,
+    active_events: &'a Arc<ActiveEvents>,
     /// Bounded rollback channel back to the event-loop task, which owns
     /// the task-local lock-free per-rule event stores. The spawned dispatch
     /// task cannot touch those directly, so dispatch failures hand the
@@ -89,7 +89,7 @@ struct NotificationContext<'a> {
 struct PreparedNotification {
     /// Fully rendered spec. `image_data` is always `None` here — the I/O task
     /// fills it in after fetching.
-    pub spec: NotificationSpec,
+    pub spec: RenderedNotification,
     /// Rendered image URL to fetch (if the topic rule has one).
     pub image_url: Option<String>,
     /// Raw (unrendered) actions keyed by D-Bus action key (`action_{i}`).
@@ -161,7 +161,7 @@ fn select_rule<'a>(runtimes: &'a mut [TopicRuntime], topic: &str) -> Option<&'a 
 /// - `Err` for malformed JSON.
 fn handle_payload_input(
     runtime: &mut TopicRuntime,
-    active: &ActiveEvents,
+    active_events: &ActiveEvents,
     topic: &str,
     payload: &[u8],
 ) -> Result<Option<(serde_json::Value, Option<String>)>> {
@@ -205,7 +205,7 @@ fn handle_payload_input(
     if !rule.actions.is_empty()
         && let Some(key) = &resolved_key
     {
-        active.record_observation(key, &json_value);
+        active_events.record_observation(key, &json_value);
     }
 
     // Dedup check: runs on the single event-loop task before any spawn,
@@ -254,7 +254,7 @@ fn render_notification(
     }
 
     // Build the spec (image_data filled later by I/O task)
-    let spec = NotificationSpec {
+    let spec = RenderedNotification {
         app_name: rendered.app_name,
         title: rendered.title,
         body: rendered.body,
@@ -277,7 +277,7 @@ fn render_notification(
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let Some((json_value, resolved_key)) =
-        handle_payload_input(ctx.runtime, ctx.active, ctx.topic, ctx.payload)?
+        handle_payload_input(ctx.runtime, ctx.active_events, ctx.topic, ctx.payload)?
     else {
         return Ok(());
     };
@@ -289,7 +289,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     // fetch image + dispatch D-Bus notification
     let bus = Arc::clone(ctx.bus);
     let http = (*ctx.http).clone();
-    let active = Arc::clone(ctx.active);
+    let active = Arc::clone(ctx.active_events);
     let rollback_tx = ctx.rollback_tx.clone();
     let topic = ctx.topic.to_string();
     tokio::spawn(async move {
@@ -311,7 +311,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             None
         };
 
-        // fixme(rename): Is `NotificationSpec` <=> dbus notification payload?
+        // fixme(rename): Is `RenderedNotification` <=> dbus notification payload?
         let mut spec = prepared.spec;
         spec.image_data = image_data;
 
@@ -644,7 +644,7 @@ async fn main() -> Result<()> {
                         http: &http,
                         runtime,
                         env: &env,
-                        active: &active,
+                        active_events: &active,
                         rollback_tx: &rollback_tx,
                     };
 
