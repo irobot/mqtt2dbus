@@ -16,7 +16,7 @@ use std::{collections::HashMap, time::Instant};
 use serde_json::Value;
 use tracing::debug;
 
-use crate::path::value_at;
+use crate::path::{DottedPath, value_at};
 
 /// Maximum number of event keys tracked simultaneously. Insertions past this
 /// cap evict the entry with the oldest `seen_at`.
@@ -26,7 +26,7 @@ const MAX_TRACKED_KEYS: usize = 4096;
 struct EventEntry {
     /// Values extracted at the `renotify_on` paths at the time of the last
     /// emit. A path missing from the payload is stored as `Value::Null`.
-    last_values: HashMap<String, Value>,
+    last_values: HashMap<DottedPath, Value>,
     /// Time of the most recent observation (emit or suppression) for this key.
     seen_at: Instant,
 }
@@ -90,7 +90,7 @@ impl EventStore {
     pub fn decide(
         &self,
         event_key: Option<&str>,
-        renotify_on: &[String],
+        renotify_on: &[DottedPath],
         payload: &Value,
     ) -> EmitDecision {
         let Some(key) = event_key else {
@@ -145,7 +145,7 @@ impl EventStore {
     /// order).
     ///
     /// Called at decision time; not gated on dispatch success.
-    pub fn commit(&mut self, decision: &EmitDecision, renotify_on: &[String], payload: &Value) {
+    pub fn commit(&mut self, decision: &EmitDecision, renotify_on: &[DottedPath], payload: &Value) {
         match decision {
             EmitDecision::Emit {
                 commit: EmitCommit::Insert { key },
@@ -187,7 +187,7 @@ impl EventStore {
         self.entries.remove(event_key);
     }
 
-    fn insert_entry(&mut self, key: &str, renotify_on: &[String], payload: &Value) {
+    fn insert_entry(&mut self, key: &str, renotify_on: &[DottedPath], payload: &Value) {
         if self.entries.len() >= MAX_TRACKED_KEYS {
             let oldest_key = self
                 .entries
@@ -220,11 +220,15 @@ impl EventStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::path::key_at;
+    use crate::path::{DottedPath, key_at};
     use serde_json::json;
 
-    fn paths(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    fn p(s: &str) -> DottedPath {
+        s.into()
+    }
+
+    fn paths(list: &[&str]) -> Vec<DottedPath> {
+        list.iter().map(|s| p(s)).collect()
     }
 
     fn frigate_event(id: &str, event_type: &str, severity: &str, end_time: Value) -> Value {
@@ -248,10 +252,10 @@ mod tests {
     fn decide_and_commit(
         store: &mut EventStore,
         event_key: &str,
-        renotify: &[String],
+        renotify: &[DottedPath],
         payload: &Value,
     ) -> EmitDecision {
-        let key = key_at(payload, event_key);
+        let key = key_at(payload, &p(event_key));
         let decision = store.decide(key.as_deref(), renotify, payload);
         store.commit(&decision, renotify, payload);
         decision
@@ -275,7 +279,7 @@ mod tests {
     fn first_sighting_emits_identical_repeat_suppresses() {
         let mut store = EventStore::default();
         let payload = frigate_event("event-a", "new", "detection", json!(null));
-        let renotify: Vec<String> = Vec::new();
+        let renotify: Vec<DottedPath> = Vec::new();
 
         assert!(is_emit(&decide_and_commit(
             &mut store, "after.id", &renotify, &payload
@@ -330,7 +334,7 @@ mod tests {
             &mut store, "after.id", &renotify, &escalated
         )));
         assert_eq!(
-            store.entries["event-a"].last_values["after.severity"],
+            store.entries["event-a"].last_values[&p("after.severity")],
             json!("alert")
         );
     }
@@ -392,7 +396,7 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            store.entries["event-a"].last_values["after.severity"],
+            store.entries["event-a"].last_values[&p("after.severity")],
             json!("detection")
         );
     }
@@ -402,7 +406,7 @@ mod tests {
         let mut store = EventStore::default();
         let renotify = paths(&["after.severity"]);
         let payload = frigate_event("event-a", "new", "detection", json!(null));
-        let key = key_at(&payload, "after.id");
+        let key = key_at(&payload, &p("after.id"));
 
         // decide on an empty store changes nothing.
         let decision = store.decide(key.as_deref(), &renotify, &payload);
@@ -414,17 +418,17 @@ mod tests {
         // A re-emit decision (severity changed) must not refresh stored state
         // until commit runs.
         let escalated = frigate_event("event-a", "update", "alert", json!(null));
-        let key = key_at(&escalated, "after.id");
+        let key = key_at(&escalated, &p("after.id"));
         let decision = store.decide(key.as_deref(), &renotify, &escalated);
         assert!(is_emit(&decision));
         assert_eq!(
-            store.entries["event-a"].last_values["after.severity"],
+            store.entries["event-a"].last_values[&p("after.severity")],
             json!("detection")
         );
 
         store.commit(&decision, &renotify, &escalated);
         assert_eq!(
-            store.entries["event-a"].last_values["after.severity"],
+            store.entries["event-a"].last_values[&p("after.severity")],
             json!("alert")
         );
     }
@@ -447,7 +451,7 @@ mod tests {
     #[test]
     fn forget_removes_entry() {
         let mut store = EventStore::default();
-        let renotify: Vec<String> = Vec::new();
+        let renotify: Vec<DottedPath> = Vec::new();
         let payload = frigate_event("event-a", "new", "detection", json!(null));
         decide_and_commit(&mut store, "after.id", &renotify, &payload);
         assert!(store.entries.contains_key("event-a"));
@@ -472,7 +476,7 @@ mod tests {
     fn missing_event_key_path_fails_open_without_entry() {
         let mut store = EventStore::default();
         let payload = frigate_event("event-a", "new", "detection", json!(null));
-        let key = key_at(&payload, "after.nonexistent");
+        let key = key_at(&payload, &p("after.nonexistent"));
         assert!(key.is_none());
         let decision = store.decide(key.as_deref(), &paths(&[]), &payload);
         assert!(is_emit(&decision));
@@ -483,7 +487,7 @@ mod tests {
     #[test]
     fn eviction_removes_oldest_seen_at() {
         let mut store = EventStore::default();
-        let renotify: Vec<String> = Vec::new();
+        let renotify: Vec<DottedPath> = Vec::new();
         for i in 0..MAX_TRACKED_KEYS {
             let payload = frigate_event(&format!("event-{i:05}"), "new", "detection", json!(null));
             decide_and_commit(&mut store, "after.id", &renotify, &payload);
@@ -520,11 +524,11 @@ mod tests {
 
         assert_eq!(store.entries.len(), 2);
         assert_eq!(
-            store.entries["event-a"].last_values["after.severity"],
+            store.entries["event-a"].last_values[&p("after.severity")],
             json!("alert")
         );
         assert_eq!(
-            store.entries["event-b"].last_values["after.severity"],
+            store.entries["event-b"].last_values[&p("after.severity")],
             json!("alert")
         );
     }
