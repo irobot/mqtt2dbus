@@ -489,7 +489,7 @@ async fn setup_mqtt(
 ) -> Result<(AsyncClient, EventLoop)> {
     let patterns: Vec<&str> = patterns.into_iter().collect();
     let client_id = format!("mqtt2dbus-{}", std::process::id());
-    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.host.as_str(), mqtt.port);
+    let mut mqtt_opts = MqttOptions::new(client_id, mqtt.host.as_str(), mqtt.port.as_u16());
     mqtt_opts.set_keep_alive(Duration::from_secs(60));
     // Cap packet size explicitly instead of relying on rumqttc's
     // implementation-defined default: oversized incoming packets are rejected

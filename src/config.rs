@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use minijinja::{Environment, Value};
 use serde::Deserialize;
-use std::{collections::HashMap, fmt, path::PathBuf};
+use std::{collections::HashMap, fmt, path::PathBuf, str::FromStr};
 use tracing::{debug, warn};
 
 use crate::path::DottedPath;
@@ -21,7 +21,7 @@ pub struct Cli {
 
     /// MQTT broker port (overrides config)
     #[arg(long = "mqtt-port")]
-    pub port: Option<u16>,
+    pub port: Option<Port>,
 
     /// MQTT username (overrides config)
     #[arg(long = "mqtt-username")]
@@ -64,7 +64,7 @@ pub struct Cli {
 #[serde(deny_unknown_fields)]
 pub struct MqttSettings {
     pub host: Option<Template>,
-    pub port: Option<u16>,
+    pub port: Option<Port>,
     pub username: Option<Template>,
     pub password: Option<Template>,
     #[serde(default)]
@@ -162,7 +162,7 @@ impl MqttSettings {
 #[derive(Debug, Default)]
 pub struct RenderedMqtt {
     pub host: Option<Rendered>,
-    pub port: Option<u16>,
+    pub port: Option<Port>,
     pub username: Option<Rendered>,
     pub password: Option<Rendered>,
     pub tls: Option<RenderedTls>,
@@ -209,7 +209,11 @@ impl RenderedMqtt {
         };
 
         // Default port to 8883 when TLS is active and no explicit port was given.
-        let default_port = if tls.is_some() { 8883 } else { 1883 };
+        let default_port = if tls.is_some() {
+            DEFAULT_TLS_PORT
+        } else {
+            DEFAULT_PLAIN_PORT
+        };
 
         Ok(ResolvedMqtt {
             host: self.host.unwrap_or(Rendered::EMPTY),
@@ -264,7 +268,7 @@ impl RenderedTls {
 #[derive(Debug)]
 pub struct ResolvedMqtt {
     pub host: Rendered,
-    pub port: u16,
+    pub port: Port,
     pub username: Option<Rendered>,
     pub password: Option<Rendered>,
     pub tls: Option<ResolvedTls>,
@@ -424,6 +428,84 @@ pub struct CommandAction {
     /// The invoked program should treat them as untrusted input.
     #[serde(default)]
     pub args: Vec<Template>,
+}
+
+/// Default MQTT port when TLS is not active.
+const DEFAULT_PLAIN_PORT: Port = Port(1883);
+/// Default MQTT port when TLS is active.
+const DEFAULT_TLS_PORT: Port = Port(8883);
+
+/// A validated MQTT port. Port 0 is the only invalid value (the `u16`
+/// representation bounds the rest of the range), and every construction
+/// path — [`TryFrom<u16>`], [`FromStr`], and [`Deserialize`] — rejects it,
+/// so an invalid port is unrepresentable in this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Port(u16);
+
+impl Port {
+    /// The inner port number, for call sites needing a raw `u16`
+    /// (e.g. rumqttc's `MqttOptions::new`).
+    pub fn as_u16(self) -> u16 {
+        self.0
+    }
+}
+
+/// Error constructing a [`Port`] from an unvalidated input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortError {
+    /// The value 0 is not a valid TCP port.
+    Zero,
+    /// The input could not be parsed as a port number at all.
+    NotANumber(std::num::ParseIntError),
+}
+
+impl fmt::Display for PortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PortError::Zero => {
+                write!(f, "mqtt port must be between 1 and 65535, got 0")
+            }
+            PortError::NotANumber(e) => write!(f, "mqtt port must be a number: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PortError {}
+
+impl TryFrom<u16> for Port {
+    type Error = PortError;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        if value == 0 {
+            return Err(PortError::Zero);
+        }
+        Ok(Port(value))
+    }
+}
+
+impl FromStr for Port {
+    type Err = PortError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value: u16 = s.parse().map_err(PortError::NotANumber)?;
+        Self::try_from(value)
+    }
+}
+
+impl<'de> Deserialize<'de> for Port {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = u16::deserialize(deserializer)?;
+        Self::try_from(value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for Port {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
 }
 
 /// MQTT topic filter from a topic rule's `match` field. Never
@@ -759,6 +841,10 @@ mod tests {
 
     fn p(s: &str) -> DottedPath {
         s.into()
+    }
+
+    fn port(v: u16) -> Port {
+        Port::try_from(v).expect("test port should be valid")
     }
 
     // MQTT topic validation
@@ -1168,7 +1254,7 @@ mod tests {
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
         assert_eq!(config.mqtt.host, None);
-        assert_eq!(config.mqtt.port, Some(1883));
+        assert_eq!(config.mqtt.port, Some(port(1883)));
         Ok(())
     }
 
@@ -1823,7 +1909,7 @@ mod tests {
         )?;
 
         assert_eq!(rstr(&config.mqtt.host), Some("second"));
-        assert_eq!(config.mqtt.port, Some(1234)); // retained from first file
+        assert_eq!(config.mqtt.port, Some(port(1234))); // retained from first file
         Ok(())
     }
 
@@ -1851,7 +1937,7 @@ mod tests {
             Some(&serde_json::json!("yes"))
         );
         assert_eq!(rstr(&config.mqtt.host), Some("json-broker"));
-        assert_eq!(config.mqtt.port, Some(9999));
+        assert_eq!(config.mqtt.port, Some(port(9999)));
         Ok(())
     }
 
@@ -1903,7 +1989,7 @@ mod tests {
         let mqtt = RenderedMqtt::default();
         let resolved = mqtt.resolve().unwrap();
         assert_eq!(resolved.host.as_str(), "");
-        assert_eq!(resolved.port, 1883);
+        assert_eq!(resolved.port, port(1883));
         assert!(resolved.username.is_none());
         assert!(resolved.password.is_none());
     }
@@ -1912,14 +1998,14 @@ mod tests {
     fn test_mqtt_resolve_preserves_values() {
         let mqtt = RenderedMqtt {
             host: Some(r("myhost")),
-            port: Some(9999),
+            port: Some(port(9999)),
             username: Some(r("user")),
             password: Some(r("pass")),
             tls: None,
         };
         let resolved = mqtt.resolve().unwrap();
         assert_eq!(resolved.host, r("myhost"));
-        assert_eq!(resolved.port, 9999);
+        assert_eq!(resolved.port, port(9999));
         assert_eq!(rstr(&resolved.username), Some("user"));
         assert_eq!(rstr(&resolved.password), Some("pass"));
     }
@@ -1928,7 +2014,7 @@ mod tests {
     fn test_mqtt_merge_from_overrides_present_fields() {
         let mut base = RenderedMqtt {
             host: Some(r("base")),
-            port: Some(1111),
+            port: Some(port(1111)),
             username: None,
             password: None,
             tls: None,
@@ -1942,7 +2028,7 @@ mod tests {
         };
         base.merge_from(other);
         assert_eq!(rstr(&base.host), Some("other"));
-        assert_eq!(base.port, Some(1111)); // retained
+        assert_eq!(base.port, Some(port(1111))); // retained
         assert_eq!(rstr(&base.username), Some("u"));
     }
 
@@ -2090,14 +2176,14 @@ mod tests {
             }),
         };
         let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.port, 8883);
+        assert_eq!(resolved.port, port(8883));
     }
 
     #[test]
     fn test_tls_explicit_port_overrides_default() {
         let mqtt = RenderedMqtt {
             host: Some(r("broker.example.com")),
-            port: Some(9443),
+            port: Some(port(9443)),
             username: None,
             password: None,
             tls: Some(RenderedTls {
@@ -2113,7 +2199,7 @@ mod tests {
             }),
         };
         let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.port, 9443);
+        assert_eq!(resolved.port, port(9443));
     }
 
     #[test]
@@ -2126,7 +2212,81 @@ mod tests {
             tls: None,
         };
         let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.port, 1883);
+        assert_eq!(resolved.port, port(1883));
+    }
+
+    // Port validation
+
+    #[test]
+    fn test_port_try_from_accepts_valid_range() {
+        assert_eq!(Port::try_from(1u16).unwrap(), port(1));
+        assert_eq!(Port::try_from(1883u16).unwrap(), port(1883));
+        assert_eq!(Port::try_from(65535u16).unwrap(), port(65535));
+    }
+
+    #[test]
+    fn test_port_try_from_rejects_zero() {
+        let err = Port::try_from(0u16).expect_err("port 0 should be rejected");
+        assert_eq!(
+            err.to_string(),
+            "mqtt port must be between 1 and 65535, got 0"
+        );
+    }
+
+    #[test]
+    fn test_port_from_str_accepts_valid_values() {
+        assert_eq!("1".parse::<Port>().unwrap(), port(1));
+        assert_eq!("1883".parse::<Port>().unwrap(), port(1883));
+        assert_eq!("65535".parse::<Port>().unwrap(), port(65535));
+    }
+
+    #[test]
+    fn test_port_from_str_rejects_zero() {
+        let err = "0".parse::<Port>().expect_err("port 0 should be rejected");
+        assert_eq!(
+            err.to_string(),
+            "mqtt port must be between 1 and 65535, got 0"
+        );
+    }
+
+    #[test]
+    fn test_port_from_str_rejects_non_numeric() {
+        assert!("abc".parse::<Port>().is_err());
+        assert!("70000".parse::<Port>().is_err());
+    }
+
+    #[test]
+    fn test_port_serde_rejects_zero_toml() -> Result<()> {
+        let path = write_temp_config("[mqtt]\nport = 0\n");
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            .expect_err("port 0 should be rejected");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("mqtt port must be between 1 and 65535, got 0"),
+            "expected a port-range error, got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_port_serde_rejects_zero_json() -> Result<()> {
+        let path = write_temp_json_config(r#"{"mqtt": {"port": 0}}"#);
+        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            .expect_err("port 0 should be rejected");
+        let chain = err_chain(&err);
+        assert!(
+            chain.contains("mqtt port must be between 1 and 65535, got 0"),
+            "expected a port-range error, got: {chain}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_port_serde_accepts_valid_port() -> Result<()> {
+        let path = write_temp_config("[mqtt]\nport = 8883\n");
+        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+        assert_eq!(config.mqtt.port, Some(port(8883)));
+        Ok(())
     }
 
     #[test]
