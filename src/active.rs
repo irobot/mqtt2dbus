@@ -59,8 +59,8 @@ impl ActiveEvents {
     /// Record an observation (emit or suppression) of `payload` for
     /// resolved event key `key`.
     ///
-    /// Called by the event-loop task after the dedup decision for every
-    /// message with a resolved key on a rule that has actions. Under
+    /// Called by the event-loop task for every observed message with a
+    /// resolved key on a rule that has actions, before the dedup decision. Under
     /// [`RetainStrategy::Last`] this is what makes clicks render against
     /// the newest observed payload — including payloads whose own
     /// notification was suppressed.

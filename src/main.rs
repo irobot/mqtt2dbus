@@ -197,6 +197,17 @@ fn handle_payload_input(
         .as_ref()
         .and_then(|path| key_at(&json_value, path));
 
+    // Record the observation for click-time rendering (`Last` retention
+    // resolves clicks against the newest observed payload). Runs for every
+    // observed payload — emits and suppressions alike; suppression affects
+    // popup policy only, not retention. Skipped for rules without actions:
+    // nothing can ever read the recorded payload.
+    if !rule.actions.is_empty()
+        && let Some(key) = &resolved_key
+    {
+        active.record_observation(key, &json_value);
+    }
+
     // Dedup check: runs on the single event-loop task before any spawn,
     // so check-then-act on the store is race-free. A suppressed message skips
     // rendering, image fetch, and D-Bus dispatch entirely.
@@ -212,15 +223,6 @@ fn handle_payload_input(
             );
             return Ok(None);
         }
-    }
-
-    // Record the observation for click-time rendering (`Last` retention
-    // resolves clicks against the newest observed payload). Skipped for
-    // rules without actions: nothing can ever read the recorded payload.
-    if !rule.actions.is_empty()
-        && let Some(key) = &resolved_key
-    {
-        active.record_observation(key, &json_value);
     }
 
     Ok(Some((json_value, resolved_key)))
@@ -951,6 +953,63 @@ mod tests {
         // Identical repeat is suppressed before rendering.
         let repeat = handle_payload_input(&mut rt, &active, "frigate/events", &payload);
         assert!(repeat.unwrap().is_none());
+    }
+
+    #[test]
+    fn suppressed_observation_is_still_recorded() {
+        let mut rt = runtime(Topic {
+            pattern: "frigate/events".into(),
+            title: "{{ after.camera }}".into(),
+            body: "{{ after.severity }}".into(),
+            image: None,
+            actions: vec![config::LabeledAction {
+                label: "Open".into(),
+                config: Action::Url(config::UrlAction {
+                    url: "https://example.com".into(),
+                }),
+            }],
+            app_name: None,
+            icon: None,
+            event_key: Some("after.id".into()),
+            renotify_on: Vec::new(),
+            retain: None,
+        });
+        let active = ActiveEvents::default();
+
+        // First sighting emits; the payload differs in a non-key field so
+        // the suppressed repeat below is distinguishable in the registry.
+        let first = to_bytes(&json!({"after":{"id":"abc","severity":"alert"}}));
+        assert!(
+            handle_payload_input(&mut rt, &active, "frigate/events", &first)
+                .unwrap()
+                .is_some()
+        );
+
+        // Same event key: suppressed (no notification), but the observation
+        // is still recorded so `Last` retention clicks render against it.
+        let repeat = json!({"after":{"id":"abc","severity":"info"}});
+        let repeat_bytes = to_bytes(&repeat);
+        assert!(
+            handle_payload_input(&mut rt, &active, "frigate/events", &repeat_bytes)
+                .unwrap()
+                .is_none(),
+            "repeat with unchanged renotify paths should be suppressed"
+        );
+
+        active.insert(
+            1,
+            ActiveEvent {
+                event_key: Some("abc".into()),
+                payload: json!({"stale": true}),
+                actions: HashMap::new(),
+                retain: RetainStrategy::Last,
+            },
+        );
+        let taken = active.take(1).expect("entry should exist");
+        assert_eq!(
+            taken.payload, repeat,
+            "suppressed observation should refresh latest_payloads"
+        );
     }
 
     #[test]
