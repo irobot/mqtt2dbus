@@ -27,6 +27,10 @@
     }:
       pkgs.rustPlatform.buildRustPackage {
         inherit pname version doCheck;
+        # The nixpkgs cargo setup hook exports AWS_LC_SYS_USE_SYSTEM=1, which
+        # fails when no system AWS-LC is present; this builds aws-lc-sys from
+        # source instead.
+        dontCargoUseSystemLibs = true;
         src = pkgs.lib.cleanSource ./.;
         meta.mainProgram = "mqtt2dbus";
 
