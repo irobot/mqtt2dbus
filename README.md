@@ -325,7 +325,7 @@ An OpenSSL-based native-tls variant is available for setups that need one
 
 ```sh
 nix build .#nativeTls            # package
-nix develop .#native-tls         # dev shell
+nix develop .#nativeTls          # dev shell
 ```
 
 For mTLS, rustls is recommended because most Linux PKI tooling
@@ -486,7 +486,7 @@ login.
 
 ```sh
 nix develop              # dev shell with toolchain + dependencies (rustls)
-nix develop .#native-tls # dev shell using the native-tls (OpenSSL) backend
+nix develop .#nativeTls # dev shell using the native-tls (OpenSSL) backend
 cargo test               # run unit tests
 RUST_LOG=debug mqtt2dbus  # verbose logging
 ```
