@@ -306,33 +306,29 @@ If the file is not readable, `read()` returns an empty string.
 ### Nix
 
 ```sh
-nix build                # → result/bin/mqtt2dbus
+nix build                # → result/bin/mqtt2dbus (rustls TLS backend)
 nix run                  # run directly
 nix develop              # enter dev shell (rustls TLS backend)
 ```
 
-The default dev shell builds with the rustls feature set. For testing against
-the native-tls backend (OpenSSL), use:
-
-```sh
-nix develop .#native-tls
-```
-
-For non-Nix Linux distributions (where the dynamic linker path differs):
+All flake packages use the pure-Rust rustls TLS backend by default, with no
+OpenSSL system dependency. The dev shell builds with the rustls feature set
+too. For non-Nix Linux distributions (where the dynamic linker path differs),
+the default package is patched to use a standard interpreter:
 
 ```sh
 nix build .#genericLinux
 ```
 
-A pure-Rust TLS variant is also available that avoids the OpenSSL system
-dependency entirely:
+An OpenSSL-based native-tls variant is available for setups that need one
+(e.g. a PKCS12 identity file):
 
 ```sh
-nix build .#rustls              # Nix systems
-nix build .#genericLinuxRustls  # non-Nix Linux
+nix build .#nativeTls            # package
+nix develop .#native-tls         # dev shell
 ```
 
-For mTLS, the rustls variant is recommended because most Linux PKI tooling
+For mTLS, rustls is recommended because most Linux PKI tooling
 (mosquitto, Let's Encrypt) produces separate PEM cert+key files natively. The
 native-tls variant requires converting to a PKCS12 bundle
 (`openssl pkcs12 -export ...`).

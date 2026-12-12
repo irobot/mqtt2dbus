@@ -22,7 +22,7 @@
     toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
     makeRustPackage = {
       enablePatchelf ? false,
-      tlsBackend ? "native-tls",
+      tlsBackend ? "rustls",
       doCheck ? false,
     }:
       pkgs.rustPlatform.buildRustPackage {
@@ -37,8 +37,8 @@
         rustc = toolchain;
         cargo = toolchain;
 
-        # The rustls variant is pure-Rust TLS with no system dependencies; the
-        # default native-tls variant links against openssl.
+        # The default rustls backend is pure-Rust TLS with no system
+        # dependencies; the native-tls backend links against openssl.
         cargoBuildFlags = pkgs.lib.optionals (tlsBackend == "rustls") [
           "--no-default-features"
           "--features"
@@ -73,13 +73,11 @@
         };
       };
   in let
+    # The default backend is rustls (pure-Rust TLS, no OpenSSL dependency);
+    # the native-tls variant remains available for PKCS12-based setups.
     defaultPackage = makeRustPackage {};
     genericLinuxPackage = makeRustPackage {enablePatchelf = true;};
-    rustlsPackage = makeRustPackage {tlsBackend = "rustls";};
-    genericLinuxRustlsPackage = makeRustPackage {
-      enablePatchelf = true;
-      tlsBackend = "rustls";
-    };
+    nativeTlsPackage = makeRustPackage {tlsBackend = "native-tls";};
 
     # Dev shell for a given TLS backend. The default shell (rustls) wraps
     # `cargo` so compile-invoking subcommands force the rustls feature set,
@@ -119,22 +117,24 @@
       default = defaultPackage;
       # For non-Nix Linux we need to patch the binary to use a standard interpreter
       genericLinux = genericLinuxPackage;
-      # Pure-Rust TLS variants: no openssl dependency, portable without patchelf
-      rustls = rustlsPackage;
-      genericLinuxRustls = genericLinuxRustlsPackage;
+      # OpenSSL-based variant for setups that require a PKCS12 identity file
+      nativeTls = nativeTlsPackage;
+      # The default builds are rustls; kept as aliases for the historical names
+      rustls = defaultPackage;
+      genericLinuxRustls = genericLinuxPackage;
     };
     homeManagerModules.mqtt2dbus = {lib, ...}: {
       imports = [./modules/home.nix];
       config.services.mqtt2dbus.backendPackages = lib.mkDefault {
-        native-tls = defaultPackage;
-        rustls = rustlsPackage;
+        native-tls = nativeTlsPackage;
+        rustls = defaultPackage;
       };
     };
     devShells.${system} = {
       default = mkDevShell {};
       native-tls = mkDevShell {tlsBackend = "native-tls";};
     };
-    checks.x86_64-linux.default = makeRustPackage {} // {doCheck = true;};
-    checks.x86_64-linux.rustls = rustlsPackage // {doCheck = true;};
+    checks.x86_64-linux.default = defaultPackage // {doCheck = true;};
+    checks.x86_64-linux.nativeTls = nativeTlsPackage // {doCheck = true;};
   };
 }
