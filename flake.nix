@@ -136,7 +136,7 @@
     };
     devShells.${system} = {
       default = mkDevShell {};
-      native-tls = mkDevShell {tlsBackend = "native-tls";};
+      nativeTls = mkDevShell {tlsBackend = "native-tls";};
     };
     checks.x86_64-linux.default = defaultPackage // {doCheck = true;};
     checks.x86_64-linux.nativeTls = nativeTlsPackage // {doCheck = true;};
