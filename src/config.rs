@@ -159,13 +159,31 @@ impl MqttSettings {
 
 /// MQTT settings after template rendering, before CLI overrides, merge,
 /// validation, and defaulting.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct RenderedMqtt {
     pub host: Option<Rendered>,
     pub port: Option<Port>,
     pub username: Option<Rendered>,
     pub password: Option<Rendered>,
     pub tls: Option<RenderedTls>,
+}
+
+impl fmt::Debug for RenderedMqtt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderedMqtt")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &self
+                    .password
+                    .as_ref()
+                    .map(|_| crate::secrets::REDACTED_PLACEHOLDER),
+            )
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl RenderedMqtt {
@@ -227,7 +245,7 @@ impl RenderedMqtt {
 
 /// TLS settings after template rendering (`pkcs12_password` resolved);
 /// structural validation runs on this shape.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct RenderedTls {
     /// CA certificate file (PEM). Required when TLS is enabled.
     pub ca_cert: Option<PathBuf>,
@@ -243,6 +261,28 @@ pub struct RenderedTls {
     /// Password for the PKCS12 file, rendered at load time.
     #[cfg(feature = "native-tls")]
     pub pkcs12_password: Option<Rendered>,
+}
+
+impl fmt::Debug for RenderedTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("RenderedTls");
+        debug.field("ca_cert", &self.ca_cert);
+        #[cfg(feature = "rustls")]
+        {
+            debug.field("cert", &self.cert).field("key", &self.key);
+        }
+        #[cfg(feature = "native-tls")]
+        {
+            debug.field("pkcs12", &self.pkcs12).field(
+                "pkcs12_password",
+                &self
+                    .pkcs12_password
+                    .as_ref()
+                    .map(|_| crate::secrets::REDACTED_PLACEHOLDER),
+            );
+        }
+        debug.finish()
+    }
 }
 
 impl RenderedTls {
@@ -265,7 +305,6 @@ impl RenderedTls {
 }
 
 /// Concrete MQTT connection parameters after merging and defaulting.
-#[derive(Debug)]
 pub struct ResolvedMqtt {
     pub host: Rendered,
     pub port: Port,
@@ -274,15 +313,54 @@ pub struct ResolvedMqtt {
     pub tls: Option<ResolvedTls>,
 }
 
+impl fmt::Debug for ResolvedMqtt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedMqtt")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &self
+                    .password
+                    .as_ref()
+                    .map(|_| crate::secrets::REDACTED_PLACEHOLDER),
+            )
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
 /// TLS configuration after resolution. File paths are carried as-is;
 /// file contents are read at connect time in `setup_mqtt()`.
-#[derive(Debug)]
 pub struct ResolvedTls {
     pub ca_cert: PathBuf,
     #[cfg(feature = "rustls")]
     pub client_auth: Option<(PathBuf, PathBuf)>,
     #[cfg(feature = "native-tls")]
     pub pkcs12_identity: Option<(PathBuf, Rendered)>,
+}
+
+impl fmt::Debug for ResolvedTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("ResolvedTls");
+        debug.field("ca_cert", &self.ca_cert);
+        #[cfg(feature = "rustls")]
+        {
+            debug.field("client_auth", &self.client_auth);
+        }
+        #[cfg(feature = "native-tls")]
+        {
+            debug.field(
+                "pkcs12_identity",
+                &self
+                    .pkcs12_identity
+                    .as_ref()
+                    .map(|(p, _)| (p, crate::secrets::REDACTED_PLACEHOLDER)),
+            );
+        }
+        debug.finish()
+    }
 }
 
 /// Validate structural constraints on TLS settings.
@@ -710,8 +788,11 @@ impl Cli {
             mqtt.password = Some(Rendered::literal(password.clone()));
         }
         if let Some(path) = &self.password_file {
-            let content = std::fs::read_to_string(path)
-                .with_context(|| format!("Failed to read password file: {}", path.display()))?;
+            let content =
+                crate::secrets::read_file_bounded(path, crate::secrets::MAX_READ_FILE_BYTES)
+                    .map_err(|e| {
+                        anyhow::anyhow!("Failed to read password file '{}': {e}", path.display())
+                    })?;
             mqtt.password = Some(Rendered::literal(content.trim_end_matches('\n')));
         }
 
@@ -820,6 +901,7 @@ pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Vec<P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::path::Path;
 
     fn t(s: &str) -> Template {
@@ -2391,5 +2473,153 @@ mod tests {
         let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
         assert!(config.mqtt.tls.is_some());
         Ok(())
+    }
+
+    // --mqtt-password-file via the bounded read
+
+    #[test]
+    fn apply_overrides_reads_password_file_via_bounded_path() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"s3kr3t\n")?;
+        file.flush()?;
+
+        let cli = Cli {
+            password_file: Some(file.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut mqtt = RenderedMqtt::default();
+        cli.apply_overrides(&mut mqtt)?;
+        assert_eq!(rstr(&mqtt.password), Some("s3kr3t"));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_overrides_password_file_rejects_parent_dir() {
+        let cli = Cli {
+            password_file: Some(PathBuf::from("../secret")),
+            ..Default::default()
+        };
+        let mut mqtt = RenderedMqtt::default();
+        let err = cli
+            .apply_overrides(&mut mqtt)
+            .expect_err("'..' password file path should be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Failed to read password file") && msg.contains("'..' component"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn apply_overrides_password_file_rejects_oversize() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        // One byte over the cap: rejected by the metadata size check.
+        file.write_all(&vec![
+            b'x';
+            crate::secrets::MAX_READ_FILE_BYTES as usize + 1
+        ])?;
+        file.flush()?;
+
+        let cli = Cli {
+            password_file: Some(file.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut mqtt = RenderedMqtt::default();
+        let err = cli
+            .apply_overrides(&mut mqtt)
+            .expect_err("oversize password file should be rejected");
+        assert!(
+            format!("{err:#}").contains("exceeds max"),
+            "unexpected error: {err:#}"
+        );
+        Ok(())
+    }
+
+    // Masked Debug impls
+
+    #[test]
+    fn rendered_mqtt_debug_masks_password() {
+        let mqtt = RenderedMqtt {
+            password: Some(r("hunter2")),
+            ..Default::default()
+        };
+        let debug = format!("{mqtt:?}");
+        assert!(!debug.contains("hunter2"), "password leaked: {debug}");
+        assert!(
+            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "placeholder missing: {debug}"
+        );
+    }
+
+    #[test]
+    fn resolved_mqtt_debug_masks_password() {
+        let mqtt = ResolvedMqtt {
+            host: r("broker.local"),
+            port: port(1883),
+            username: None,
+            password: Some(r("hunter2")),
+            tls: None,
+        };
+        let debug = format!("{mqtt:?}");
+        assert!(!debug.contains("hunter2"), "password leaked: {debug}");
+        assert!(
+            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "placeholder missing: {debug}"
+        );
+        // host must stay visible: over-masking breaks the useful log line.
+        assert!(debug.contains("broker.local"), "host missing: {debug}");
+    }
+
+    #[cfg(feature = "native-tls")]
+    #[test]
+    fn rendered_tls_debug_masks_pkcs12_password() {
+        let tls = RenderedTls {
+            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+            pkcs12: Some(PathBuf::from("/etc/ssl/id.p12")),
+            pkcs12_password: Some(r("p12pass")),
+        };
+        let debug = format!("{tls:?}");
+        assert!(!debug.contains("p12pass"), "password leaked: {debug}");
+        assert!(
+            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "placeholder missing: {debug}"
+        );
+        assert!(debug.contains("ca.pem"), "ca_cert path missing: {debug}");
+    }
+
+    #[cfg(feature = "native-tls")]
+    #[test]
+    fn resolved_tls_debug_masks_pkcs12_password() {
+        let tls = ResolvedTls {
+            ca_cert: PathBuf::from("/etc/ssl/ca.pem"),
+            pkcs12_identity: Some((PathBuf::from("/etc/ssl/id.p12"), r("p12pass"))),
+        };
+        let debug = format!("{tls:?}");
+        assert!(!debug.contains("p12pass"), "password leaked: {debug}");
+        assert!(
+            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "placeholder missing: {debug}"
+        );
+        assert!(
+            debug.contains("id.p12"),
+            "pkcs12 path should stay visible: {debug}"
+        );
+    }
+
+    #[test]
+    fn finalized_config_debug_masks_password() {
+        let config = FinalizedConfig {
+            mqtt: RenderedMqtt {
+                password: Some(r("hunter2")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("hunter2"), "password leaked: {debug}");
+        assert!(
+            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "placeholder missing: {debug}"
+        );
     }
 }
