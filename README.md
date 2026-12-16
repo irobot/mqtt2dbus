@@ -222,9 +222,9 @@ args    = ["{{ stream_url }}", "--no-video"]
 
 Action URLs and args are validated at click time, not at dispatch: a template
 that fails to render, a non-`http`/`https` URL, or an invalid command is
-logged and the click dropped when the button is pressed. Because `env()` and
-`read()` are available in templates, values they read are resolved at click
-time and can differ from their values at dispatch.
+logged and the click dropped when the button is pressed. Because `env()` is
+available in templates, the environment variables it reads are resolved at
+click time and can differ from their values at dispatch.
 
 #### `[mqtt]`
 
@@ -285,14 +285,21 @@ agenix, or Docker secrets:
 {{ read('/run/secrets/mqtt_pass') }}
 ```
 
-If the file is not readable, `read()` returns an empty string.
+> **Scope:** `read()` is available **only in the config-load-time rendering
+> context** — setting values and MQTT connection fields (`mqtt.username`,
+> `mqtt.password`, `mqtt.tls.pkcs12_password`). It is deliberately *not*
+> available in per-message templates (title/body/image/app_name/icon/action
+> labels/args) or action templates at click time, because the MQTT payload is
+> part of that template context and would let a publisher influence the file
+> path. A template calling `read()` outside config load fails to render (and
+> is logged/dropped like any other template error).
 
-> **Security note:** In per-message templates, `read()` is evaluated at render
-> time with the MQTT payload as template context. If you interpolate a payload
-> field into the path (e.g. `{{ read('/base/' + after.camera) }}`), a
-> compromised publisher controls which file is read and its contents appear in
-> the notification. Prefer static literal paths; use templated paths only if you
-> trust your broker and its publishers.
+Paths are sanitized and the read is bounded: paths containing `..` components
+are rejected, only regular files can be read, files larger than 1 MiB are
+rejected before reading, and non-UTF-8 content is rejected. If the file is
+unreadable for any of these reasons (or does not exist), `read()` logs a
+warning and returns an empty string, so
+`{{ read('/run/secrets/optional') | default('fallback') }}` keeps working.
 
 ### Topic matching
 

@@ -9,8 +9,10 @@
 
 use anyhow::{Context, Result, bail};
 use minijinja::{Environment, Value};
+use tracing::warn;
 
 use crate::config::{Action, CommandAction, LabeledAction, Topic, UrlAction};
+use crate::secrets::read_file_bounded;
 use crate::template::Rendered;
 
 /// Maximum allowed length (in bytes) for a command or any single argument.
@@ -19,10 +21,10 @@ pub const MAX_COMMAND_LEN: usize = 4096;
 /// Schemes permitted for action-button URLs.
 const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https"];
 
-/// Builds the shared minijinja template environment with the `env()` and
-/// `read()` render-time functions registered. Callers add any additional
-/// globals (e.g. `settings`) on the returned environment.
-pub fn build_environment() -> Environment<'static> {
+/// Builds the base minijinja template environment with the `env()` function
+/// registered. Callers add any additional globals (e.g. `settings`) on the
+/// returned environment.
+fn build_base_environment() -> Environment<'static> {
     let mut env = Environment::new();
 
     // Register `env()` as a render-time function. Templates can call
@@ -35,21 +37,42 @@ pub fn build_environment() -> Environment<'static> {
             .unwrap_or(Value::UNDEFINED)
     });
 
-    // Register `read()` as a render-time function. Templates can call
-    // {{ read('/path/to/file') }} to read a file's contents (e.g. secrets files).
-    // Returns undefined (renders as empty string) if the file cannot be read.
-    //
-    // Note: this function is available in ALL rendering contexts — both
-    // config-load-time (settings, credentials) and per-message (title, body,
-    // image, actions). In per-message templates the MQTT payload is spread into
-    // the context, so a user could write e.g. `read('/base/' + after.camera)`
-    // which makes the path payload-influenced. This is accepted by design:
-    // the project's trust model is "trust your broker". The intended pattern
-    // is static literal paths.
+    env
+}
+
+/// Per-message and click-time template environment: `env()` only.
+///
+/// `read()` is deliberately not registered here: in these contexts the MQTT
+/// payload is part of the template context, which would let a publisher
+/// influence the file path passed to `read()`. Callers add any additional
+/// globals (e.g. `settings`) on the returned environment.
+pub fn build_message_environment() -> Environment<'static> {
+    build_base_environment()
+}
+
+/// Config-load-time template environment: `env()` + `read()`.
+///
+/// `read()` is scoped to this environment because config files are authored
+/// by the operator, not influenced by the MQTT payload. Callers add any
+/// additional globals on the returned environment.
+pub fn build_load_environment() -> Environment<'static> {
+    let mut env = build_base_environment();
+
+    // Register `read()` as a config-load-time function. Templates can call
+    // {{ read('/path/to/file') }} to read a file's contents (e.g. secrets
+    // files); trailing newlines are trimmed. Any failure (traversal
+    // rejection, missing file, oversize, non-UTF-8) logs a warning and
+    // returns undefined, so `{{ read('...') | default('fallback') }}` keeps
+    // working and load-time rendering never aborts startup over a file
+    // problem. The guards themselves live in `crate::secrets`.
     env.add_function("read", |path: String| -> Value {
-        std::fs::read_to_string(&path)
-            .map(|s| Value::from(s.trim_end_matches('\n')))
-            .unwrap_or(Value::UNDEFINED)
+        match read_file_bounded(&path, crate::secrets::MAX_READ_FILE_BYTES) {
+            Ok(contents) => Value::from(contents.trim_end_matches('\n')),
+            Err(reason) => {
+                warn!("read() refused for '{}': {reason}", path);
+                Value::UNDEFINED
+            }
+        }
     });
 
     env
@@ -285,16 +308,10 @@ mod tests {
         env
     }
 
-    /// Build a minijinja Environment with a `read()` function registered,
-    /// mirroring the production registration in main.rs.
+    /// Build a test environment from the production load-time factory, so
+    /// the `read()` tests exercise the real registration.
     fn test_env_with_read() -> Environment<'static> {
-        let mut env = Environment::new();
-        env.add_function("read", |path: String| -> Value {
-            std::fs::read_to_string(&path)
-                .map(|s| Value::from(s.trim_end_matches('\n')))
-                .unwrap_or(Value::UNDEFINED)
-        });
-        env
+        build_load_environment()
     }
 
     #[test]
@@ -660,6 +677,57 @@ mod tests {
         let rendered = topic.render(&env, &ctx).unwrap();
         // Only the final trailing newline is trimmed; internal newlines preserved.
         assert_eq!(rendered.title.as_str(), "[line1\nline2]");
+    }
+
+    #[test]
+    fn test_message_environment_has_env_but_not_read() {
+        let env = build_message_environment();
+        let ctx = render_ctx("{}");
+
+        // env() is registered: rendering succeeds (undefined renders empty).
+        assert!(env.render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx).is_ok());
+        // read() is not: calling an unknown function is a render error.
+        let err = env
+            .render_str("{{ read('/etc/hostname') }}", &ctx)
+            .expect_err("read() must not be callable in the message environment");
+        assert!(err.to_string().contains("unknown"), "got: {err}");
+    }
+
+    #[test]
+    fn test_load_environment_has_env_and_read() {
+        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        use std::io::Write;
+        file.write_all(b"load-secret\n")
+            .expect("failed to write temp file");
+
+        let env = build_load_environment();
+        let ctx = render_ctx("{}");
+
+        assert!(env.render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx).is_ok());
+        assert_eq!(
+            env.render_str(
+                &format!("{{{{ read('{}') }}}}", file.path().display()),
+                &ctx
+            )
+            .unwrap(),
+            "load-secret"
+        );
+    }
+
+    #[test]
+    fn test_load_environment_reads_file_via_template_render() {
+        // End-to-end load-time path: a Template rendered through the load
+        // environment picks up the file contents.
+        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        use std::io::Write;
+        file.write_all(b"secret-from-file\n")
+            .expect("failed to write temp file");
+
+        let env = build_load_environment();
+        let ctx = render_ctx("{}");
+        let template = tmpl(&format!("{{{{ read('{}') }}}}", file.path().display()));
+        let rendered = template.render(&env, &ctx).unwrap();
+        assert_eq!(rendered.as_str(), "secret-from-file");
     }
 
     #[test]
