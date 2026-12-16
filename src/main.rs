@@ -429,32 +429,26 @@ fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> 
         return Ok(rumqttc::Transport::Tcp);
     };
 
-    let ca_bytes =
-        crate::secrets::read_bytes_bounded(&tls.ca_cert, crate::secrets::MAX_READ_FILE_BYTES)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to read CA certificate file {}: {e}",
-                    tls.ca_cert.display()
-                )
-            })?;
+    let ca_bytes = crate::secrets::read_bytes_bounded(&tls.ca_cert).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to read CA certificate file {}: {e}",
+            tls.ca_cert.display()
+        )
+    })?;
 
     #[cfg(feature = "rustls")]
     {
         let client_auth = match &tls.client_auth {
             Some((cert, key)) => {
-                let cert_pem =
-                    crate::secrets::read_bytes_bounded(cert, crate::secrets::MAX_READ_FILE_BYTES)
-                        .map_err(|e| {
-                        anyhow::anyhow!(
-                            "failed to read client certificate file {}: {e}",
-                            cert.display()
-                        )
-                    })?;
-                let key_pem =
-                    crate::secrets::read_bytes_bounded(key, crate::secrets::MAX_READ_FILE_BYTES)
-                        .map_err(|e| {
-                            anyhow::anyhow!("failed to read client key file {}: {e}", key.display())
-                        })?;
+                let cert_pem = crate::secrets::read_bytes_bounded(cert).map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to read client certificate file {}: {e}",
+                        cert.display()
+                    )
+                })?;
+                let key_pem = crate::secrets::read_bytes_bounded(key).map_err(|e| {
+                    anyhow::anyhow!("failed to read client key file {}: {e}", key.display())
+                })?;
                 Some((cert_pem, key_pem))
             }
             None => None,
@@ -471,14 +465,12 @@ fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> 
     {
         let client_auth = match &tls.pkcs12_identity {
             Some((path, password)) => {
-                let der =
-                    crate::secrets::read_bytes_bounded(path, crate::secrets::MAX_READ_FILE_BYTES)
-                        .map_err(|e| {
-                        anyhow::anyhow!(
-                            "failed to read PKCS12 identity file {}: {e}",
-                            path.display()
-                        )
-                    })?;
+                let der = crate::secrets::read_bytes_bounded(path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to read PKCS12 identity file {}: {e}",
+                        path.display()
+                    )
+                })?;
                 Some((der, password.to_string()))
             }
             None => None,
