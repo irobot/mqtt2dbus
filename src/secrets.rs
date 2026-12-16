@@ -139,125 +139,163 @@ mod tests {
         file
     }
 
-    #[test]
-    fn rejects_parent_dir_components() {
-        for path in ["/a/../../etc/passwd", "../secret", "a/..", "/tmp/x/.."] {
-            let err = read_file_bounded(path).expect_err(&format!("'{path}' should be rejected"));
+    mod size_limits {
+        use super::*;
+
+        #[test]
+        fn rejects_file_exceeding_custom_cap() {
+            // Custom-cap path through the real `read_file_bounded_with_limit`
+            // that production `read_file_bounded()` delegates to.
+            let file = temp_file(b"x".repeat(TEST_MAX as usize + 1).as_slice());
+            let err = read_file_bounded_with_limit(file.path(), TEST_MAX)
+                .expect_err("oversize file should be rejected");
+            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+        }
+
+        #[test]
+        fn rejects_file_exceeding_default_cap() {
+            // Production entry point: a file above `MAX_READ_FILE_BYTES` must be
+            // rejected by `read_file_bounded()` itself, not just by a test helper.
+            let file = temp_file(&vec![b'x'; MAX_READ_FILE_BYTES as usize + 1]);
+            let err = read_file_bounded(file.path().to_str().unwrap())
+                .expect_err("oversize file should be rejected");
+            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+        }
+
+        #[test]
+        fn read_bytes_bounded_rejects_oversize() {
+            let file = temp_file(b"x".repeat(TEST_MAX as usize + 1).as_slice());
+            let err = read_bytes_bounded_with_limit(file.path(), TEST_MAX)
+                .expect_err("oversize file should be rejected");
+            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+        }
+
+        #[test]
+        fn accepts_file_exactly_at_custom_cap() {
+            let file = temp_file(b"x".repeat(TEST_MAX as usize).as_slice());
+            let contents = read_file_bounded_with_limit(file.path(), TEST_MAX).unwrap();
+            assert_eq!(contents.len(), TEST_MAX as usize);
+        }
+
+        #[test]
+        fn default_cap_is_one_mib() {
+            assert_eq!(MAX_READ_FILE_BYTES, 1 << 20);
+        }
+
+        // During-read cap enforcement (metadata under-reporting): a Linux
+        // pseudo-file reports size 0 in its metadata but yields content, so
+        // the metadata pre-check passes and the `Take`-based check during the
+        // read is what rejects it. Regular temp files always report their
+        // true size, so every other cap test triggers the pre-check instead.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn rejects_content_over_cap_when_metadata_under_reports_size() {
+            // /proc files are regular files whose metadata length is 0; this
+            // one is always well over 16 bytes.
+            let err = match read_bytes_bounded_with_limit(Path::new("/proc/self/status"), TEST_MAX)
+            {
+                Ok(_) => panic!("oversize /proc content should be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("file exceeded max"),
+                "expected during-read rejection, got: {err}"
+            );
+        }
+    }
+
+    mod traversal {
+        use super::*;
+
+        #[test]
+        fn rejects_parent_dir_components() {
+            for path in ["/a/../../etc/passwd", "../secret", "a/..", "/tmp/x/.."] {
+                let err =
+                    read_file_bounded(path).expect_err(&format!("'{path}' should be rejected"));
+                assert!(err.contains("'..' component"), "unexpected error: {err}");
+            }
+        }
+
+        #[test]
+        fn read_bytes_bounded_rejects_parent_dir() {
+            let err = read_bytes_bounded("../secret")
+                .expect_err("path with '..' component should be rejected");
             assert!(err.contains("'..' component"), "unexpected error: {err}");
         }
-    }
 
-    #[test]
-    fn allows_double_dots_inside_component_names() {
-        let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let weird_dir = dir.path().join("foo..bar");
-        std::fs::create_dir(&weird_dir).expect("failed to create weird dir");
-        let file = temp_file(b"ok\n");
-        let dest = weird_dir.join(file.path().file_name().unwrap());
-        std::fs::copy(file.path(), &dest).expect("failed to copy temp file");
+        #[test]
+        fn allows_double_dots_inside_component_names() {
+            let dir = tempfile::tempdir().expect("failed to create temp dir");
+            let weird_dir = dir.path().join("foo..bar");
+            std::fs::create_dir(&weird_dir).expect("failed to create weird dir");
+            let file = temp_file(b"ok\n");
+            let dest = weird_dir.join(file.path().file_name().unwrap());
+            std::fs::copy(file.path(), &dest).expect("failed to copy temp file");
 
-        // `foo..bar` contains ".." as a substring but is a single component,
-        // so it must not be rejected as traversal.
-        assert_eq!(read_file_bounded(dest.to_str().unwrap()).unwrap(), "ok\n");
+            // `foo..bar` contains ".." as a substring but is a single component,
+            // so it must not be rejected as traversal.
+            assert_eq!(read_file_bounded(dest.to_str().unwrap()).unwrap(), "ok\n");
 
-        // A plain relative name has no ".." component: it may legitimately
-        // fail to open, but the failure must never be a traversal rejection.
-        if let Err(err) = read_file_bounded("somefile.txt") {
-            assert!(!err.contains("'..' component"), "unexpected error: {err}");
+            // A plain relative name has no ".." component: it may legitimately
+            // fail to open, but the failure must never be a traversal rejection.
+            if let Err(err) = read_file_bounded("somefile.txt") {
+                assert!(!err.contains("'..' component"), "unexpected error: {err}");
+            }
         }
     }
 
-    #[test]
-    fn rejects_file_exceeding_custom_cap() {
-        // Custom-cap path through the real `read_file_bounded_with_limit`
-        // that production `read_file_bounded()` delegates to.
-        let file = temp_file(b"x".repeat(TEST_MAX as usize + 1).as_slice());
-        let err = read_file_bounded_with_limit(file.path(), TEST_MAX)
-            .expect_err("oversize file should be rejected");
-        assert!(err.contains("exceeds max"), "unexpected error: {err}");
+    mod file_types {
+        use super::*;
+
+        #[test]
+        fn rejects_directory() {
+            let dir = tempfile::tempdir().expect("failed to create temp dir");
+            let err = read_file_bounded(dir.path().to_str().unwrap())
+                .expect_err("directory should be rejected");
+            assert!(
+                err.contains("not a regular file"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        fn read_bytes_bounded_rejects_directory() {
+            let dir = tempfile::tempdir().expect("failed to create temp dir");
+            let err = read_bytes_bounded(dir.path()).expect_err("directory should be rejected");
+            assert!(
+                err.contains("not a regular file"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        fn rejects_nonexistent_path() {
+            let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
+            let path = temp.path().to_path_buf();
+            std::fs::remove_file(&path).expect("failed to remove temp file");
+            assert!(read_file_bounded(path.to_str().unwrap()).is_err());
+        }
     }
 
-    #[test]
-    fn rejects_file_exceeding_default_cap() {
-        // Production entry point: a file above `MAX_READ_FILE_BYTES` must be
-        // rejected by `read_file_bounded()` itself, not just by a test helper.
-        let file = temp_file(&vec![b'x'; MAX_READ_FILE_BYTES as usize + 1]);
-        let err = read_file_bounded(file.path().to_str().unwrap())
-            .expect_err("oversize file should be rejected");
-        assert!(err.contains("exceeds max"), "unexpected error: {err}");
-    }
+    mod content {
+        use super::*;
 
-    #[test]
-    fn accepts_file_exactly_at_custom_cap() {
-        let file = temp_file(b"x".repeat(TEST_MAX as usize).as_slice());
-        let contents = read_file_bounded_with_limit(file.path(), TEST_MAX).unwrap();
-        assert_eq!(contents.len(), TEST_MAX as usize);
-    }
+        #[test]
+        fn rejects_non_utf8_content() {
+            let file = temp_file(&[0xFF, 0xFE]);
+            let err = read_file_bounded(file.path().to_str().unwrap())
+                .expect_err("non-UTF-8 content should be rejected");
+            assert!(err.contains("not valid UTF-8"), "unexpected error: {err}");
+        }
 
-    #[test]
-    fn rejects_non_utf8_content() {
-        let file = temp_file(&[0xFF, 0xFE]);
-        let err = read_file_bounded(file.path().to_str().unwrap())
-            .expect_err("non-UTF-8 content should be rejected");
-        assert!(err.contains("not valid UTF-8"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn rejects_directory() {
-        let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let err = read_file_bounded(dir.path().to_str().unwrap())
-            .expect_err("directory should be rejected");
-        assert!(
-            err.contains("not a regular file"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn rejects_nonexistent_path() {
-        let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        let path = temp.path().to_path_buf();
-        std::fs::remove_file(&path).expect("failed to remove temp file");
-        assert!(read_file_bounded(path.to_str().unwrap()).is_err());
-    }
-
-    #[test]
-    fn default_cap_is_one_mib() {
-        assert_eq!(MAX_READ_FILE_BYTES, 1 << 20);
-    }
-
-    // Byte-oriented core (used for TLS material)
-
-    #[test]
-    fn read_bytes_bounded_accepts_binary_content() {
-        let file = temp_file(&[0xFF, 0xFE, 0x00]);
-        let bytes = read_bytes_bounded(file.path()).expect("binary content should be accepted");
-        assert_eq!(bytes, vec![0xFF, 0xFE, 0x00]);
-    }
-
-    #[test]
-    fn read_bytes_bounded_rejects_parent_dir() {
-        let err = read_bytes_bounded("../secret")
-            .expect_err("path with '..' component should be rejected");
-        assert!(err.contains("'..' component"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn read_bytes_bounded_rejects_oversize() {
-        let file = temp_file(b"x".repeat(TEST_MAX as usize + 1).as_slice());
-        let err = read_bytes_bounded_with_limit(file.path(), TEST_MAX)
-            .expect_err("oversize file should be rejected");
-        assert!(err.contains("exceeds max"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn read_bytes_bounded_rejects_directory() {
-        let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let err = read_bytes_bounded(dir.path()).expect_err("directory should be rejected");
-        assert!(
-            err.contains("not a regular file"),
-            "unexpected error: {err}"
-        );
+        // The byte-oriented core (used for TLS material) accepts what the
+        // text reader rejects.
+        #[test]
+        fn read_bytes_bounded_accepts_binary_content() {
+            let file = temp_file(&[0xFF, 0xFE, 0x00]);
+            let bytes = read_bytes_bounded(file.path()).expect("binary content should be accepted");
+            assert_eq!(bytes, vec![0xFF, 0xFE, 0x00]);
+        }
     }
 
     // Redaction helper
