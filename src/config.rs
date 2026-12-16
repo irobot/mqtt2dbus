@@ -1472,6 +1472,43 @@ mod tests {
     }
 
     #[test]
+    fn test_load_resolves_settings_read_ref_via_load_environment() -> Result<()> {
+        // Integration test for the production `read()` registration: setting
+        // values are rendered through the load environment, which has
+        // `read()` available.
+        let mut secret = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        use std::io::Write;
+        secret
+            .write_all(b"file-secret-value\n")
+            .expect("failed to write temp file");
+
+        let path = write_temp_config(&format!(
+            r#"
+                [settings]
+                api_key = "{{{{ read('{}') }}}}"
+
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            secret.path().display()
+        ));
+        let env = crate::render::build_load_environment();
+        let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+
+        // Trailing newline is trimmed by the read() registration.
+        assert_eq!(
+            config.settings.get("api_key"),
+            Some(&serde_json::json!("file-secret-value"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_load_resolves_mqtt_password_env_ref() -> Result<()> {
         let path = write_temp_config(
             r#"

@@ -5,6 +5,7 @@ mod emit;
 mod image;
 mod path;
 mod render;
+mod secrets;
 mod template;
 
 use clap::Parser;
@@ -32,7 +33,7 @@ use crate::{
     emit::{EmitDecision, EventStore},
     image::fetch_image_as_dbus_hint,
     path::{EventKey, key_at},
-    render::build_environment,
+    render::{build_load_environment, build_message_environment},
     template::Rendered,
 };
 
@@ -548,9 +549,12 @@ async fn main() -> Result<()> {
             .join(", ")
     );
 
-    let mut env = build_environment();
+    // Config-load-time environment: `env()` + `read()`. Dropped after
+    // config loading; the event loop and click-time listener use separate
+    // message environments without `read()`.
+    let load_env = build_load_environment();
 
-    let mut config = load_config_files(&config_paths, &env)?;
+    let mut config = load_config_files(&config_paths, &load_env)?;
     cli.apply_overrides(&mut config.mqtt)?;
 
     // Structural TLS validation must run post-merge: fields may be split
@@ -601,6 +605,9 @@ async fn main() -> Result<()> {
         anyhow::bail!("config contains no topic rules; add at least one [[topics]] entry");
     }
 
+    // Per-message environment: `env()` only (no `read()` — the MQTT payload
+    // is part of the template context here).
+    let mut env = build_message_environment();
     let settings_value = Value::from(minijinja::value::Serde(settings.clone()));
     env.add_global("settings", settings_value.clone());
 
@@ -740,10 +747,11 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Click-time rendering gets its own environment from the shared factory;
-    // env()/read() results can differ between dispatch and click by design.
+    // Click-time rendering gets its own message environment (same factory as
+    // the event loop: `env()` only, no `read()`); `env()` results can differ
+    // between dispatch and click by design.
     let click_env = {
-        let mut click_env = build_environment();
+        let mut click_env = build_message_environment();
         click_env.add_global("settings", settings_value);
         click_env
     };
@@ -783,7 +791,7 @@ mod tests {
     use serde_json::json;
 
     fn test_env() -> Environment<'static> {
-        let mut env = build_environment();
+        let mut env = build_message_environment();
         env.add_global(
             "settings",
             minijinja::Value::from_pairs([("host", "10.0.0.1")]),
@@ -892,6 +900,36 @@ mod tests {
         assert_eq!(prepared.spec.title.as_str(), "front");
         assert_eq!(prepared.spec.body.as_str(), "detected 3");
         assert!(prepared.image_url.is_none());
+    }
+
+    #[test]
+    fn read_function_unavailable_in_message_environment() {
+        // `read()` is scoped to the config-load environment; per-message
+        // rendering with the message environment must not read the file
+        // (calling an unregistered template function is a render error).
+        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        use std::io::Write;
+        file.write_all(b"secret-from-file\n")
+            .expect("failed to write temp file");
+
+        let rt = runtime(Topic {
+            pattern: "t".into(),
+            title: format!("{{{{ read('{}') }}}}", file.path().display()).into(),
+            body: "B".into(),
+            image: None,
+            actions: vec![],
+            app_name: None,
+            icon: None,
+            event_key: None,
+            renotify_on: Vec::new(),
+            retain: None,
+        });
+        let payload = json!({});
+        let result = render_notification(&rt.rule, &test_env(), &payload);
+        assert!(
+            result.is_err(),
+            "read() must not be callable in the message environment"
+        );
     }
 
     #[test]
