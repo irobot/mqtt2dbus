@@ -49,6 +49,12 @@ const MAX_MQTT_PACKET_SIZE: usize = 1024 * 1024;
 /// and drops.
 const ROLLBACK_CHANNEL_CAPACITY: usize = 256;
 
+/// Maximum number of concurrently in-flight dispatch tasks (D-Bus proxy
+/// creation + image fetch + dispatch). A message that finds the limit
+/// saturated is dropped before dedup state is committed, so no rollback
+/// is needed for dropped notifications.
+const MAX_CONCURRENT_DISPATCHES: usize = 8;
+
 /// One dedup-state rollback request: the owning rule's [`RuleIndex`] in
 /// the config-order `TopicRuntime` slice (the same stable namespace
 /// [`ActiveEvents`] uses, and thus the same event store to roll back) and
@@ -93,6 +99,8 @@ struct NotificationContext<'a> {
     /// task cannot touch those directly, so dispatch failures hand the
     /// resolved event key back through this channel.
     rollback_tx: &'a tokio::sync::mpsc::Sender<RollbackRequest>,
+    /// Caps concurrent dispatch tasks (see MAX_CONCURRENT_DISPATCHES).
+    dispatch_sem: &'a Arc<tokio::sync::Semaphore>,
 }
 
 /// Output of the pure decision phase: everything needed to dispatch a
@@ -332,6 +340,19 @@ fn render_or_rollback(
 
 /// MQTT Message Handling
 async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
+    // Acquiring the dispatch permit before input handling means a rejected
+    // message neither commits dedup state nor records an observation, so no
+    // rollback request is needed (unlike render/dispatch failures, which
+    // roll back after the commit).
+    let Ok(dispatch_permit) = ctx.dispatch_sem.clone().try_acquire_owned() else {
+        warn!(
+            "dispatch concurrency limit reached ({MAX_CONCURRENT_DISPATCHES} in flight); \
+             dropped notification on topic '{}'",
+            ctx.topic
+        );
+        return Ok(());
+    };
+
     let Some((json_value, resolved_key)) = handle_payload_input(
         ctx.runtime,
         ctx.rule_idx,
@@ -361,6 +382,8 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let rollback_tx = ctx.rollback_tx.clone();
     let rule_idx = ctx.rule_idx;
     tokio::spawn(async move {
+        // Held for the lifetime of the task; released when it completes.
+        let _dispatch_permit = dispatch_permit;
         let Ok(proxy) = NotificationsProxy::new(&bus).await.inspect_err(|e| {
             error!("failed to create D-Bus proxy: {e}");
             // The dedup commit stands for a notification that was never
@@ -647,6 +670,7 @@ async fn main() -> Result<()> {
 
     let active = Arc::new(ActiveEvents::default());
     let active_for_event_loop = Arc::clone(&active);
+    let dispatch_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISPATCHES));
 
     // Clone client to be able to resubscribe on reconnect.
     let mqtt_client = client.clone();
@@ -728,6 +752,7 @@ async fn main() -> Result<()> {
                         env: &env,
                         active_events: &active,
                         rollback_tx: &rollback_tx,
+                        dispatch_sem: &dispatch_sem,
                     };
 
                     if let Err(e) = handle_mqtt_payload(ctx).await {
