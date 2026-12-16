@@ -66,7 +66,7 @@ pub fn build_load_environment() -> Environment<'static> {
     // working and load-time rendering never aborts startup over a file
     // problem. The guards themselves live in `crate::secrets`.
     env.add_function("read", |path: String| -> Value {
-        match read_file_bounded(&path, crate::secrets::MAX_READ_FILE_BYTES) {
+        match read_file_bounded(&path) {
             Ok(contents) => Value::from(contents.trim_end_matches('\n')),
             Err(reason) => {
                 warn!("read() refused for '{}': {reason}", path);

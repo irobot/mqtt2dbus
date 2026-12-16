@@ -788,11 +788,9 @@ impl Cli {
             mqtt.password = Some(Rendered::literal(password.clone()));
         }
         if let Some(path) = &self.password_file {
-            let content =
-                crate::secrets::read_file_bounded(path, crate::secrets::MAX_READ_FILE_BYTES)
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to read password file '{}': {e}", path.display())
-                    })?;
+            let content = crate::secrets::read_file_bounded(path).map_err(|e| {
+                anyhow::anyhow!("Failed to read password file '{}': {e}", path.display())
+            })?;
             mqtt.password = Some(Rendered::literal(content.trim_end_matches('\n')));
         }
 

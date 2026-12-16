@@ -6,8 +6,10 @@
 //! read, and the TLS material reads (CA cert, client cert/key, PKCS12
 //! identity). [`read_bytes_bounded`] applies the guards that make reading
 //! untrusted or operator-supplied paths safe enough: `..`-component
-//! rejection, a regular-file check, and a pre-allocation size cap.
-//! [`read_file_bounded`] adds strict UTF-8 validation for text content.
+//! rejection, a regular-file check, and a pre-allocation size cap
+//! ([`MAX_READ_FILE_BYTES`]). [`read_file_bounded`] adds strict UTF-8
+//! validation for text content. The cap is fixed for all production callers;
+//! tests that need a custom cap use the `_with_limit` variants below.
 
 use std::fs::File;
 use std::io::Read;
@@ -29,16 +31,28 @@ pub(crate) fn redacted_or_none<T>(value: &Option<T>) -> &'static str {
     }
 }
 
-/// Read a file up to `max_bytes`, rejecting paths that contain `..`
-/// components. Byte-oriented: no encoding validation, so it works for both
-/// text and binary material (TLS certs/keys, PKCS12 identity). Returns
+/// Read a file up to [`MAX_READ_FILE_BYTES`], rejecting paths that contain
+/// `..` components. Byte-oriented: no encoding validation, so it works for
+/// both text and binary material (TLS certs/keys, PKCS12 identity). Returns
 /// `Err(reason)` for every rejection so callers can log the specific cause.
-pub(crate) fn read_bytes_bounded(
-    path: impl AsRef<Path>,
-    max_bytes: u64,
-) -> Result<Vec<u8>, String> {
-    let path = path.as_ref();
+pub(crate) fn read_bytes_bounded(path: impl AsRef<Path>) -> Result<Vec<u8>, String> {
+    read_bytes_bounded_with_limit(path.as_ref(), MAX_READ_FILE_BYTES)
+}
 
+/// Read a UTF-8 text file up to [`MAX_READ_FILE_BYTES`], rejecting paths
+/// that contain `..` components. Same guards as [`read_bytes_bounded`], plus
+/// strict UTF-8 validation: binary content is a rejection, not a lossy
+/// conversion. Returns `Err(reason)` for every rejection so callers can log
+/// the specific cause.
+pub(crate) fn read_file_bounded(path: impl AsRef<Path>) -> Result<String, String> {
+    let buf = read_bytes_bounded(path)?;
+    String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
+}
+
+/// Core bounded read with an explicit cap. Production code goes through
+/// [`read_bytes_bounded`] / [`read_file_bounded`]; only tests use the
+/// `_with_limit` variants.
+fn read_bytes_bounded_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     // Path traversal rejection: refuse any path with a `..` component. This
     // is lexical footgun prevention (catching accidental or template-built
     // escaping paths like `/secrets/../etc/shadow`); it is not a sandbox, so
@@ -91,16 +105,6 @@ pub(crate) fn read_bytes_bounded(
     Ok(buf)
 }
 
-/// Read a UTF-8 text file up to `max_bytes`, rejecting paths that contain
-/// `..` components. Same guards as [`read_bytes_bounded`], plus strict
-/// UTF-8 validation: binary content is a rejection, not a lossy conversion.
-/// Returns `Err(reason)` for every rejection so callers can log the specific
-/// cause.
-pub(crate) fn read_file_bounded(path: impl AsRef<Path>, max_bytes: u64) -> Result<String, String> {
-    let buf = read_bytes_bounded(path, max_bytes)?;
-    String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,11 +120,20 @@ mod tests {
         file
     }
 
+    /// UTF-8-validating counterpart of [`read_bytes_bounded_with_limit`]
+    /// for tests.
+    fn read_file_bounded_with_limit(
+        path: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<String, String> {
+        let buf = read_bytes_bounded_with_limit(path.as_ref(), max_bytes)?;
+        String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
+    }
+
     #[test]
     fn rejects_parent_dir_components() {
         for path in ["/a/../../etc/passwd", "../secret", "a/..", "/tmp/x/.."] {
-            let err = read_file_bounded(path, TEST_MAX)
-                .expect_err(&format!("'{path}' should be rejected"));
+            let err = read_file_bounded(path).expect_err(&format!("'{path}' should be rejected"));
             assert!(err.contains("'..' component"), "unexpected error: {err}");
         }
     }
@@ -136,14 +149,11 @@ mod tests {
 
         // `foo..bar` contains ".." as a substring but is a single component,
         // so it must not be rejected as traversal.
-        assert_eq!(
-            read_file_bounded(dest.to_str().unwrap(), TEST_MAX).unwrap(),
-            "ok\n"
-        );
+        assert_eq!(read_file_bounded(dest.to_str().unwrap()).unwrap(), "ok\n");
 
         // A plain relative name has no ".." component: it may legitimately
         // fail to open, but the failure must never be a traversal rejection.
-        if let Err(err) = read_file_bounded("somefile.txt", TEST_MAX) {
+        if let Err(err) = read_file_bounded("somefile.txt") {
             assert!(!err.contains("'..' component"), "unexpected error: {err}");
         }
     }
@@ -151,7 +161,7 @@ mod tests {
     #[test]
     fn rejects_file_exceeding_cap() {
         let file = temp_file(b"x".repeat(TEST_MAX as usize + 1).as_slice());
-        let err = read_file_bounded(file.path().to_str().unwrap(), TEST_MAX)
+        let err = read_file_bounded_with_limit(file.path().to_str().unwrap(), TEST_MAX)
             .expect_err("oversize file should be rejected");
         assert!(err.contains("exceeds max"), "unexpected error: {err}");
     }
@@ -159,14 +169,15 @@ mod tests {
     #[test]
     fn accepts_file_exactly_at_cap() {
         let file = temp_file(b"x".repeat(TEST_MAX as usize).as_slice());
-        let contents = read_file_bounded(file.path().to_str().unwrap(), TEST_MAX).unwrap();
+        let contents =
+            read_file_bounded_with_limit(file.path().to_str().unwrap(), TEST_MAX).unwrap();
         assert_eq!(contents.len(), TEST_MAX as usize);
     }
 
     #[test]
     fn rejects_non_utf8_content() {
         let file = temp_file(&[0xFF, 0xFE]);
-        let err = read_file_bounded(file.path().to_str().unwrap(), TEST_MAX)
+        let err = read_file_bounded(file.path().to_str().unwrap())
             .expect_err("non-UTF-8 content should be rejected");
         assert!(err.contains("not valid UTF-8"), "unexpected error: {err}");
     }
@@ -174,7 +185,7 @@ mod tests {
     #[test]
     fn rejects_directory() {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let err = read_file_bounded(dir.path().to_str().unwrap(), TEST_MAX)
+        let err = read_file_bounded(dir.path().to_str().unwrap())
             .expect_err("directory should be rejected");
         assert!(
             err.contains("not a regular file"),
@@ -187,7 +198,7 @@ mod tests {
         let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
         let path = temp.path().to_path_buf();
         std::fs::remove_file(&path).expect("failed to remove temp file");
-        assert!(read_file_bounded(path.to_str().unwrap(), TEST_MAX).is_err());
+        assert!(read_file_bounded(path.to_str().unwrap()).is_err());
     }
 
     #[test]
@@ -200,14 +211,13 @@ mod tests {
     #[test]
     fn read_bytes_bounded_accepts_binary_content() {
         let file = temp_file(&[0xFF, 0xFE, 0x00]);
-        let bytes =
-            read_bytes_bounded(file.path(), TEST_MAX).expect("binary content should be accepted");
+        let bytes = read_bytes_bounded(file.path()).expect("binary content should be accepted");
         assert_eq!(bytes, vec![0xFF, 0xFE, 0x00]);
     }
 
     #[test]
     fn read_bytes_bounded_rejects_parent_dir() {
-        let err = read_bytes_bounded("../secret", TEST_MAX)
+        let err = read_bytes_bounded("../secret")
             .expect_err("path with '..' component should be rejected");
         assert!(err.contains("'..' component"), "unexpected error: {err}");
     }
@@ -215,7 +225,7 @@ mod tests {
     #[test]
     fn read_bytes_bounded_rejects_oversize() {
         let file = temp_file(b"x".repeat(TEST_MAX as usize + 1).as_slice());
-        let err = read_bytes_bounded(file.path(), TEST_MAX)
+        let err = read_bytes_bounded_with_limit(file.path(), TEST_MAX)
             .expect_err("oversize file should be rejected");
         assert!(err.contains("exceeds max"), "unexpected error: {err}");
     }
@@ -223,8 +233,7 @@ mod tests {
     #[test]
     fn read_bytes_bounded_rejects_directory() {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let err =
-            read_bytes_bounded(dir.path(), TEST_MAX).expect_err("directory should be rejected");
+        let err = read_bytes_bounded(dir.path()).expect_err("directory should be rejected");
         assert!(
             err.contains("not a regular file"),
             "unexpected error: {err}"
