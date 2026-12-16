@@ -429,23 +429,32 @@ fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> 
         return Ok(rumqttc::Transport::Tcp);
     };
 
-    let ca_bytes = std::fs::read(&tls.ca_cert).with_context(|| {
-        format!(
-            "failed to read CA certificate file: {}",
-            tls.ca_cert.display()
-        )
-    })?;
+    let ca_bytes =
+        crate::secrets::read_bytes_bounded(&tls.ca_cert, crate::secrets::MAX_READ_FILE_BYTES)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to read CA certificate file {}: {e}",
+                    tls.ca_cert.display()
+                )
+            })?;
 
     #[cfg(feature = "rustls")]
     {
         let client_auth = match &tls.client_auth {
             Some((cert, key)) => {
-                let cert_pem = std::fs::read(cert).with_context(|| {
-                    format!("failed to read client certificate file: {}", cert.display())
-                })?;
-                let key_pem = std::fs::read(key).with_context(|| {
-                    format!("failed to read client key file: {}", key.display())
-                })?;
+                let cert_pem =
+                    crate::secrets::read_bytes_bounded(cert, crate::secrets::MAX_READ_FILE_BYTES)
+                        .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to read client certificate file {}: {e}",
+                            cert.display()
+                        )
+                    })?;
+                let key_pem =
+                    crate::secrets::read_bytes_bounded(key, crate::secrets::MAX_READ_FILE_BYTES)
+                        .map_err(|e| {
+                            anyhow::anyhow!("failed to read client key file {}: {e}", key.display())
+                        })?;
                 Some((cert_pem, key_pem))
             }
             None => None,
@@ -462,9 +471,14 @@ fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> 
     {
         let client_auth = match &tls.pkcs12_identity {
             Some((path, password)) => {
-                let der = std::fs::read(path).with_context(|| {
-                    format!("failed to read PKCS12 identity file: {}", path.display())
-                })?;
+                let der =
+                    crate::secrets::read_bytes_bounded(path, crate::secrets::MAX_READ_FILE_BYTES)
+                        .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to read PKCS12 identity file {}: {e}",
+                            path.display()
+                        )
+                    })?;
                 Some((der, password.to_string()))
             }
             None => None,
@@ -575,14 +589,12 @@ async fn main() -> Result<()> {
         info!("port not set in config and TLS enabled; using default 8883");
     }
 
-    let pass_display = mqtt
-        .password
-        .as_ref()
-        .map(|_| "**********")
-        .unwrap_or("(none)");
     info!(
         "mqtt config: host={}, port={}, username={:?}, password={}",
-        mqtt.host, mqtt.port, mqtt.username, pass_display
+        mqtt.host,
+        mqtt.port,
+        mqtt.username,
+        crate::secrets::redacted_or_none(&mqtt.password)
     );
     if let Some(tls) = &mqtt.tls {
         let client_auth_desc = if tls_has_client_auth(tls) {

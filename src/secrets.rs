@@ -1,10 +1,13 @@
-//! Bounded, path-sanitized file reading for the `read()` template function.
+//! Bounded, path-sanitized file reading for secret material.
 //!
-//! The `read()` template function is registered only in the config-load-time
-//! minijinja environment (see `crate::render::build_load_environment`), where
-//! templates reference secrets files by path. [`read_file_bounded`] applies
-//! the guards that make that safe enough for its purpose: `..`-component
+//! This module backs the `read()` template function (registered only in the
+//! config-load-time minijinja environment, see
+//! [`crate::render::build_load_environment`]), the `--mqtt-password-file`
+//! read, and the TLS material reads (CA cert, client cert/key, PKCS12
+//! identity). [`read_bytes_bounded`] applies the guards that make reading
+//! untrusted or operator-supplied paths safe enough: `..`-component
 //! rejection, a regular-file check, and a pre-allocation size cap.
+//! [`read_file_bounded`] adds strict UTF-8 validation for text content.
 
 use std::fs::File;
 use std::io::Read;
@@ -14,17 +17,38 @@ use std::path::{Component, Path};
 /// metadata before allocation and enforced with `Take` during the read.
 pub(crate) const MAX_READ_FILE_BYTES: u64 = 1 << 20; // 1 MiB
 
-/// Read a UTF-8 text file up to `max_bytes`, rejecting paths that contain
-/// `..` components. Returns `Err(reason)` for every rejection so callers can
-/// log the specific cause.
-pub(crate) fn read_file_bounded(path: &str, max_bytes: u64) -> Result<String, String> {
+/// Placeholder printed in place of secret values in logs and Debug output.
+pub(crate) const REDACTED_PLACEHOLDER: &str = "**********";
+
+/// `"**********"` when `value` is `Some`, `"(none)"` when `None`.
+pub(crate) fn redacted_or_none<T>(value: &Option<T>) -> &'static str {
+    if value.is_some() {
+        REDACTED_PLACEHOLDER
+    } else {
+        "(none)"
+    }
+}
+
+/// Read a file up to `max_bytes`, rejecting paths that contain `..`
+/// components. Byte-oriented: no encoding validation, so it works for both
+/// text and binary material (TLS certs/keys, PKCS12 identity). Returns
+/// `Err(reason)` for every rejection so callers can log the specific cause.
+pub(crate) fn read_bytes_bounded(
+    path: impl AsRef<Path>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let path = path.as_ref();
+
     // Path traversal rejection: refuse any path with a `..` component. This
     // is lexical footgun prevention (catching accidental or template-built
     // escaping paths like `/secrets/../etc/shadow`); it is not a sandbox, so
     // symlink targets are not resolved or checked.
-    for component in Path::new(path).components() {
+    for component in path.components() {
         if matches!(component, Component::ParentDir) {
-            return Err(format!("path contains '..' component: '{path}'"));
+            return Err(format!(
+                "path contains '..' component: '{}'",
+                path.display()
+            ));
         }
     }
 
@@ -37,7 +61,7 @@ pub(crate) fn read_file_bounded(path: &str, max_bytes: u64) -> Result<String, St
         .metadata()
         .map_err(|e| format!("could not stat: {e}"))?;
     if !metadata.is_file() {
-        return Err(format!("not a regular file: '{path}'"));
+        return Err(format!("not a regular file: '{}'", path.display()));
     }
 
     // Pre-allocation size cap: reject up front when the reported size exceeds
@@ -64,9 +88,16 @@ pub(crate) fn read_file_bounded(path: &str, max_bytes: u64) -> Result<String, St
         ));
     }
 
-    // Explicit non-UTF-8 handling: binary content is a rejection, not a
-    // lossy conversion, because silently mangled secrets are worse than an
-    // error.
+    Ok(buf)
+}
+
+/// Read a UTF-8 text file up to `max_bytes`, rejecting paths that contain
+/// `..` components. Same guards as [`read_bytes_bounded`], plus strict
+/// UTF-8 validation: binary content is a rejection, not a lossy conversion.
+/// Returns `Err(reason)` for every rejection so callers can log the specific
+/// cause.
+pub(crate) fn read_file_bounded(path: impl AsRef<Path>, max_bytes: u64) -> Result<String, String> {
+    let buf = read_bytes_bounded(path, max_bytes)?;
     String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
 }
 
@@ -162,5 +193,58 @@ mod tests {
     #[test]
     fn default_cap_is_one_mib() {
         assert_eq!(MAX_READ_FILE_BYTES, 1 << 20);
+    }
+
+    // Byte-oriented core (used for TLS material)
+
+    #[test]
+    fn read_bytes_bounded_accepts_binary_content() {
+        let file = temp_file(&[0xFF, 0xFE, 0x00]);
+        let bytes =
+            read_bytes_bounded(file.path(), TEST_MAX).expect("binary content should be accepted");
+        assert_eq!(bytes, vec![0xFF, 0xFE, 0x00]);
+    }
+
+    #[test]
+    fn read_bytes_bounded_rejects_parent_dir() {
+        let err = read_bytes_bounded("../secret", TEST_MAX)
+            .expect_err("path with '..' component should be rejected");
+        assert!(err.contains("'..' component"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn read_bytes_bounded_rejects_oversize() {
+        let file = temp_file(b"x".repeat(TEST_MAX as usize + 1).as_slice());
+        let err = read_bytes_bounded(file.path(), TEST_MAX)
+            .expect_err("oversize file should be rejected");
+        assert!(err.contains("exceeds max"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn read_bytes_bounded_rejects_directory() {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let err =
+            read_bytes_bounded(dir.path(), TEST_MAX).expect_err("directory should be rejected");
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // Redaction helper
+
+    #[test]
+    fn redacted_or_none_some_is_placeholder() {
+        assert_eq!(redacted_or_none(&Some("secret".to_string())), "**********");
+    }
+
+    #[test]
+    fn redacted_or_none_none_is_none_marker() {
+        assert_eq!(redacted_or_none::<String>(&None), "(none)");
+    }
+
+    #[test]
+    fn placeholder_constant_is_stable() {
+        assert_eq!(REDACTED_PLACEHOLDER, "**********");
     }
 }
