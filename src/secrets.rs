@@ -4,12 +4,21 @@
 //! config-load-time minijinja environment, see
 //! [`crate::render::build_load_environment`]), the `--mqtt-password-file`
 //! read, and the TLS material reads (CA cert, client cert/key, PKCS12
-//! identity). [`read_bytes_bounded`] applies the guards that make reading
-//! untrusted or operator-supplied paths safe enough: `..`-component
-//! rejection, a regular-file check, and a pre-allocation size cap
-//! ([`MAX_READ_FILE_BYTES`]). [`read_file_bounded`] adds strict UTF-8
-//! validation for text content. The cap is fixed for all production callers;
-//! tests that need a custom cap use the `_with_limit` variants below.
+//! identity).
+//!
+//! Layering (each level adds one thing on top of the previous):
+//!
+//! 1. `read_bytes_bounded_with_limit` — core: `..`-component rejection,
+//!    regular-file check, and a size cap enforced from metadata and again
+//!    during the read.
+//! 2. `read_bytes_bounded` / `read_file_bounded_with_limit` — production
+//!    entry points pinned to [`MAX_READ_FILE_BYTES`]; the latter adds strict
+//!    UTF-8 validation for text content.
+//! 3. `read_file_bounded` — thin wrapper over
+//!    `read_file_bounded_with_limit` with the default cap.
+//!
+//! Tests that need a custom cap call the `_with_limit` functions; tests of
+//! production behavior call the default-cap entry points.
 
 use std::fs::File;
 use std::io::Read;
@@ -45,13 +54,13 @@ pub(crate) fn read_bytes_bounded(path: impl AsRef<Path>) -> Result<Vec<u8>, Stri
 /// conversion. Returns `Err(reason)` for every rejection so callers can log
 /// the specific cause.
 pub(crate) fn read_file_bounded(path: impl AsRef<Path>) -> Result<String, String> {
-    let buf = read_bytes_bounded(path)?;
-    String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
+    read_file_bounded_with_limit(path.as_ref(), MAX_READ_FILE_BYTES)
 }
 
-/// Core bounded read with an explicit cap. Production code goes through
-/// [`read_bytes_bounded`] / [`read_file_bounded`]; only tests use the
-/// `_with_limit` variants.
+/// Core bounded read with an explicit cap: `..`-component rejection,
+/// regular-file check, and size enforcement. [`read_bytes_bounded`] and
+/// [`read_file_bounded_with_limit`] are the production entry points on top
+/// of this; tests that need a custom cap call it directly.
 fn read_bytes_bounded_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     // Path traversal rejection: refuse any path with a `..` component. This
     // is lexical footgun prevention (catching accidental or template-built
@@ -105,6 +114,16 @@ fn read_bytes_bounded_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>,
     Ok(buf)
 }
 
+/// UTF-8-validating counterpart of [`read_bytes_bounded_with_limit`]: core
+/// bounded read plus strict UTF-8 validation. [`read_file_bounded`] delegates
+/// here with [`MAX_READ_FILE_BYTES`], so tests of this function exercise the
+/// exact composition production runs. Returns `Err(reason)` for every
+/// rejection so callers can log the specific cause.
+fn read_file_bounded_with_limit(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let buf = read_bytes_bounded_with_limit(path, max_bytes)?;
+    String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,16 +137,6 @@ mod tests {
         file.write_all(contents).expect("failed to write temp file");
         file.flush().expect("failed to flush temp file");
         file
-    }
-
-    /// UTF-8-validating counterpart of [`read_bytes_bounded_with_limit`]
-    /// for tests.
-    fn read_file_bounded_with_limit(
-        path: impl AsRef<Path>,
-        max_bytes: u64,
-    ) -> Result<String, String> {
-        let buf = read_bytes_bounded_with_limit(path.as_ref(), max_bytes)?;
-        String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
     }
 
     #[test]
@@ -159,18 +168,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_file_exceeding_cap() {
+    fn rejects_file_exceeding_custom_cap() {
+        // Custom-cap path through the real `read_file_bounded_with_limit`
+        // that production `read_file_bounded()` delegates to.
         let file = temp_file(b"x".repeat(TEST_MAX as usize + 1).as_slice());
-        let err = read_file_bounded_with_limit(file.path().to_str().unwrap(), TEST_MAX)
+        let err = read_file_bounded_with_limit(file.path(), TEST_MAX)
             .expect_err("oversize file should be rejected");
         assert!(err.contains("exceeds max"), "unexpected error: {err}");
     }
 
     #[test]
-    fn accepts_file_exactly_at_cap() {
+    fn rejects_file_exceeding_default_cap() {
+        // Production entry point: a file above `MAX_READ_FILE_BYTES` must be
+        // rejected by `read_file_bounded()` itself, not just by a test helper.
+        let file = temp_file(&vec![b'x'; MAX_READ_FILE_BYTES as usize + 1]);
+        let err = read_file_bounded(file.path().to_str().unwrap())
+            .expect_err("oversize file should be rejected");
+        assert!(err.contains("exceeds max"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn accepts_file_exactly_at_custom_cap() {
         let file = temp_file(b"x".repeat(TEST_MAX as usize).as_slice());
-        let contents =
-            read_file_bounded_with_limit(file.path().to_str().unwrap(), TEST_MAX).unwrap();
+        let contents = read_file_bounded_with_limit(file.path(), TEST_MAX).unwrap();
         assert_eq!(contents.len(), TEST_MAX as usize);
     }
 
