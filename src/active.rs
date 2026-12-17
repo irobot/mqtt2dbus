@@ -334,311 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn first_copies_earlier_entry_snapshot() {
-        let active = ActiveEvents::default();
-        active.insert(
-            1,
-            event(Some("k"), json!({"v": "first"}), RetainStrategy::First),
-        );
-        active.insert(
-            2,
-            event(Some("k"), json!({"v": "second"}), RetainStrategy::First),
-        );
-        assert_eq!(active.take(1).unwrap().payload, json!({"v": "first"}));
-        assert_eq!(active.take(2).unwrap().payload, json!({"v": "first"}));
-    }
-
-    #[test]
-    fn last_resolves_to_newest_observation() {
-        let active = ActiveEvents::default();
-        // The dispatch that produced the entry...
-        active.insert(
-            1,
-            event(Some("k"), json!({"v": "dispatch"}), RetainStrategy::Last),
-        );
-        // ...followed by an emit refresh and a suppressed repeat; both are
-        // recorded as observations, so the click renders against the newest.
-        active.record_observation(
-            RuleIndex(0),
-            &ek("k"),
-            &json!({"v": "refresh"}),
-            len(&json!({"v": "refresh"})),
-        );
-        active.record_observation(
-            RuleIndex(0),
-            &ek("k"),
-            &json!({"v": "suppressed"}),
-            len(&json!({"v": "suppressed"})),
-        );
-        assert_eq!(active.take(1).unwrap().payload, json!({"v": "suppressed"}));
-    }
-
-    #[test]
-    fn first_ignores_latest_payloads() {
-        let active = ActiveEvents::default();
-        active.insert(
-            1,
-            event(Some("k"), json!({"v": "first"}), RetainStrategy::First),
-        );
-        active.record_observation(
-            RuleIndex(0),
-            &ek("k"),
-            &json!({"v": "newest"}),
-            len(&json!({"v": "newest"})),
-        );
-        assert_eq!(active.take(1).unwrap().payload, json!({"v": "first"}));
-    }
-
-    #[test]
-    fn unresolved_key_ignores_latest_payloads() {
-        let active = ActiveEvents::default();
-        // No event key: the entry's payload is simply its dispatch snapshot,
-        // and no observation record for it is ever consulted.
-        active.insert(
-            1,
-            event(None, json!({"v": "dispatch"}), RetainStrategy::Last),
-        );
-        active.record_observation(
-            RuleIndex(0),
-            &ek("k"),
-            &json!({"v": "newest"}),
-            len(&json!({"v": "newest"})),
-        );
-        assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
-    }
-
-    #[test]
-    fn last_falls_back_to_snapshot_when_key_absent() {
-        let active = ActiveEvents::default();
-        active.insert(
-            1,
-            event(
-                Some("evicted"),
-                json!({"v": "dispatch"}),
-                RetainStrategy::Last,
-            ),
-        );
-        // No record for "evicted" in latest_payloads: snapshot stands.
-        assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
-    }
-
-    #[test]
-    fn first_retention_scan_ignores_other_keys() {
-        let active = ActiveEvents::default();
-        active.insert(
-            1,
-            event(Some("a"), json!({"v": "a-first"}), RetainStrategy::First),
-        );
-        active.insert(
-            2,
-            event(Some("b"), json!({"v": "b-own"}), RetainStrategy::First),
-        );
-        assert_eq!(active.take(2).unwrap().payload, json!({"v": "b-own"}));
-    }
-
-    #[test]
-    fn record_observation_fifo_evicts_at_cap() {
-        let active = ActiveEvents::default();
-        for i in 0..=MAX_LATEST_PAYLOADS {
-            let payload = json!({"i": i});
-            active.record_observation(
-                RuleIndex(0),
-                &EventKey::from(format!("k{i:05}")),
-                &payload,
-                len(&payload),
-            );
-        }
-        let store = active.latest_payloads.lock().unwrap();
-        assert!(
-            !store
-                .map
-                .contains_key(&(RuleIndex(0), EventKey::from("k00000")))
-        );
-        assert!(store.map.contains_key(&(
-            RuleIndex(0),
-            EventKey::from(format!("k{:05}", MAX_LATEST_PAYLOADS))
-        )));
-        assert_eq!(
-            store.map[&(RuleIndex(0), EventKey::from("k00001"))].value,
-            json!({"i": 1})
-        );
-        assert_eq!(store.map.len(), MAX_LATEST_PAYLOADS);
-        // Default budget (64 MiB) is far above the sum, so the record cap is
-        // the only binding constraint and accounting stays exact.
-        let expected: usize = store.map.values().map(|r| r.bytes).sum();
-        assert_eq!(store.total_bytes, expected);
-    }
-
-    #[test]
-    fn budget_eviction_evicts_oldest_over_threshold() {
-        let active = ActiveEvents {
-            budget_bytes: 100,
-            ..Default::default()
-        };
-        // Five records of 30 bytes each: 150 > 100, so the oldest records
-        // must be evicted until the budget is met.
-        for i in 0..5 {
-            active.record_observation(RuleIndex(0), &ek(&format!("k{i}")), &json!({"i": i}), 30);
-        }
-        let store = active.latest_payloads.lock().unwrap();
-        assert!(!store.map.contains_key(&(RuleIndex(0), ek("k0"))));
-        assert!(!store.map.contains_key(&(RuleIndex(0), ek("k1"))));
-        assert!(store.map.contains_key(&(RuleIndex(0), ek("k4"))));
-        assert!(store.total_bytes <= 100);
-        let expected: usize = store.map.values().map(|r| r.bytes).sum();
-        assert_eq!(store.total_bytes, expected);
-    }
-
-    #[test]
-    fn budget_eviction_handles_mixed_sizes() {
-        let active = ActiveEvents {
-            budget_bytes: 100,
-            ..Default::default()
-        };
-        // Large record first (90 bytes); small records push the total over,
-        // and evicting the single large record restores the budget in one step.
-        active.record_observation(RuleIndex(0), &ek("big"), &json!({"v": 0}), 90);
-        for i in 0..3 {
-            active.record_observation(RuleIndex(0), &ek(&format!("s{i}")), &json!({"i": i}), 10);
-        }
-        let store = active.latest_payloads.lock().unwrap();
-        assert!(!store.map.contains_key(&(RuleIndex(0), ek("big"))));
-        assert!(store.total_bytes <= 100);
-        let expected: usize = store.map.values().map(|r| r.bytes).sum();
-        assert_eq!(store.total_bytes, expected);
-        // Second wave: another large record forces out the oldest small one
-        // plus itself is kept only if within budget; verify exact accounting.
-        drop(store);
-        active.record_observation(RuleIndex(0), &ek("big2"), &json!({"v": 1}), 90);
-        let store = active.latest_payloads.lock().unwrap();
-        // 30 (s0..s2 = 10 each) + 90 = 120 > 100: oldest (s0, seq 1) evicted,
-        // still 100, budget met without touching big2.
-        assert!(store.map.contains_key(&(RuleIndex(0), ek("big2"))));
-        assert!(!store.map.contains_key(&(RuleIndex(0), ek("s0"))));
-        assert!(store.total_bytes <= 100);
-        let expected: usize = store.map.values().map(|r| r.bytes).sum();
-        assert_eq!(store.total_bytes, expected);
-    }
-
-    #[test]
-    fn budget_and_record_cap_both_apply() {
-        // (a) Tiny budget: evictions happen well before the record cap.
-        let active = ActiveEvents {
-            budget_bytes: 25,
-            ..Default::default()
-        };
-        for i in 0..100 {
-            active.record_observation(
-                RuleIndex(0),
-                &EventKey::from(format!("k{i}")),
-                &json!({"i": i}),
-                10,
-            );
-        }
-        let store = active.latest_payloads.lock().unwrap();
-        assert!(store.map.len() < MAX_LATEST_PAYLOADS);
-        assert!(store.total_bytes <= 25);
-        let expected: usize = store.map.values().map(|r| r.bytes).sum();
-        assert_eq!(store.total_bytes, expected);
-        // (b) Default budget: record_observation_fifo_evicts_at_cap covers
-        // the case where the 4096-record cap binds first.
-    }
-
-    #[test]
-    fn refresh_same_key_replaces_size_accounting() {
-        let active = ActiveEvents::default();
-        let large = json!({"blob": "x".repeat(100)});
-        let small = json!({"v": 1});
-        active.record_observation(RuleIndex(0), &ek("k"), &large, len(&large));
-        active.record_observation(RuleIndex(0), &ek("k"), &small, len(&small));
-        let store = active.latest_payloads.lock().unwrap();
-        assert_eq!(store.map.len(), 1);
-        assert_eq!(store.total_bytes, len(&small));
-        assert_eq!(store.map[&(RuleIndex(0), ek("k"))].value, small);
-    }
-
-    #[test]
-    fn take_falls_back_to_snapshot_after_budget_eviction() {
-        let active = ActiveEvents {
-            budget_bytes: 50,
-            ..Default::default()
-        };
-        active.insert(
-            1,
-            event(Some("k"), json!({"v": "dispatch"}), RetainStrategy::Last),
-        );
-        // A newer observation for the pair, then enough other keys to evict it.
-        active.record_observation(RuleIndex(0), &ek("k"), &json!({"v": "newest"}), 30);
-        for i in 0..3 {
-            active.record_observation(RuleIndex(0), &ek(&format!("x{i}")), &json!({}), 30);
-        }
-        // Click after eviction: the pair is gone, so the dispatch snapshot stands.
-        assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
-    }
-
-    #[test]
-    fn latest_payloads_are_namespaced_by_topic_rule() {
-        let active = ActiveEvents::default();
-        // Two rules whose event keys resolve to the same string stay
-        // separate: rule 1's observation must not substitute into rule 0's
-        // entry at take() time.
-        active.insert(1, event_for(RuleIndex(0), "k", json!({"v": "dispatch-a"})));
-        active.insert(2, event_for(RuleIndex(1), "k", json!({"v": "dispatch-b"})));
-        active.record_observation(
-            RuleIndex(0),
-            &ek("k"),
-            &json!({"v": "rule-a-newest"}),
-            len(&json!({"v": "rule-a-newest"})),
-        );
-        active.record_observation(
-            RuleIndex(1),
-            &ek("k"),
-            &json!({"v": "rule-b-newest"}),
-            len(&json!({"v": "rule-b-newest"})),
-        );
-        assert_eq!(
-            active.take(1).unwrap().payload,
-            json!({"v": "rule-a-newest"})
-        );
-        assert_eq!(
-            active.take(2).unwrap().payload,
-            json!({"v": "rule-b-newest"})
-        );
-    }
-
-    #[test]
-    fn first_retention_scan_ignores_other_topic_rules() {
-        let active = ActiveEvents::default();
-        active.insert(
-            1,
-            ActiveEvent {
-                rule_idx: RuleIndex(0),
-                event_key: Some(EventKey::from("k")),
-                payload: json!({"v": "rule-a-first"}),
-                actions: actions(),
-                retain: RetainStrategy::First,
-            },
-        );
-        // Rule 1 resolves the same key string but is a different rule: it
-        // keeps its own snapshot instead of copying rule 0's.
-        active.insert(
-            2,
-            ActiveEvent {
-                rule_idx: RuleIndex(1),
-                event_key: Some(EventKey::from("k")),
-                payload: json!({"v": "rule-b-own"}),
-                actions: actions(),
-                retain: RetainStrategy::First,
-            },
-        );
-        assert_eq!(
-            active.take(1).unwrap().payload,
-            json!({"v": "rule-a-first"})
-        );
-        assert_eq!(active.take(2).unwrap().payload, json!({"v": "rule-b-own"}));
-    }
-
-    #[test]
     fn take_removes_entry() {
         let active = ActiveEvents::default();
         active.insert(1, event(Some("k"), json!({}), RetainStrategy::Last));
@@ -646,5 +341,332 @@ mod tests {
         assert!(active.take(1).is_none());
         // Unknown ids are a no-op.
         assert!(active.take(99).is_none());
+    }
+
+    mod retention {
+        use super::*;
+
+        #[test]
+        fn first_copies_earlier_entry_snapshot() {
+            let active = ActiveEvents::default();
+            active.insert(
+                1,
+                event(Some("k"), json!({"v": "first"}), RetainStrategy::First),
+            );
+            active.insert(
+                2,
+                event(Some("k"), json!({"v": "second"}), RetainStrategy::First),
+            );
+            assert_eq!(active.take(1).unwrap().payload, json!({"v": "first"}));
+            assert_eq!(active.take(2).unwrap().payload, json!({"v": "first"}));
+        }
+
+        #[test]
+        fn last_resolves_to_newest_observation() {
+            let active = ActiveEvents::default();
+            // The dispatch that produced the entry...
+            active.insert(
+                1,
+                event(Some("k"), json!({"v": "dispatch"}), RetainStrategy::Last),
+            );
+            // ...followed by an emit refresh and a suppressed repeat; both are
+            // recorded as observations, so the click renders against the newest.
+            active.record_observation(
+                RuleIndex(0),
+                &ek("k"),
+                &json!({"v": "refresh"}),
+                len(&json!({"v": "refresh"})),
+            );
+            active.record_observation(
+                RuleIndex(0),
+                &ek("k"),
+                &json!({"v": "suppressed"}),
+                len(&json!({"v": "suppressed"})),
+            );
+            assert_eq!(active.take(1).unwrap().payload, json!({"v": "suppressed"}));
+        }
+
+        #[test]
+        fn first_ignores_latest_payloads() {
+            let active = ActiveEvents::default();
+            active.insert(
+                1,
+                event(Some("k"), json!({"v": "first"}), RetainStrategy::First),
+            );
+            active.record_observation(
+                RuleIndex(0),
+                &ek("k"),
+                &json!({"v": "newest"}),
+                len(&json!({"v": "newest"})),
+            );
+            assert_eq!(active.take(1).unwrap().payload, json!({"v": "first"}));
+        }
+
+        #[test]
+        fn unresolved_key_ignores_latest_payloads() {
+            let active = ActiveEvents::default();
+            // No event key: the entry's payload is simply its dispatch snapshot,
+            // and no observation record for it is ever consulted.
+            active.insert(
+                1,
+                event(None, json!({"v": "dispatch"}), RetainStrategy::Last),
+            );
+            active.record_observation(
+                RuleIndex(0),
+                &ek("k"),
+                &json!({"v": "newest"}),
+                len(&json!({"v": "newest"})),
+            );
+            assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
+        }
+
+        #[test]
+        fn last_falls_back_to_snapshot_when_key_absent() {
+            let active = ActiveEvents::default();
+            active.insert(
+                1,
+                event(
+                    Some("evicted"),
+                    json!({"v": "dispatch"}),
+                    RetainStrategy::Last,
+                ),
+            );
+            // No record for "evicted" in latest_payloads: snapshot stands.
+            assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
+        }
+
+        #[test]
+        fn first_retention_scan_ignores_other_keys() {
+            let active = ActiveEvents::default();
+            active.insert(
+                1,
+                event(Some("a"), json!({"v": "a-first"}), RetainStrategy::First),
+            );
+            active.insert(
+                2,
+                event(Some("b"), json!({"v": "b-own"}), RetainStrategy::First),
+            );
+            assert_eq!(active.take(2).unwrap().payload, json!({"v": "b-own"}));
+        }
+    }
+
+    mod eviction {
+        use super::*;
+
+        #[test]
+        fn record_observation_fifo_evicts_at_cap() {
+            let active = ActiveEvents::default();
+            for i in 0..=MAX_LATEST_PAYLOADS {
+                let payload = json!({"i": i});
+                active.record_observation(
+                    RuleIndex(0),
+                    &EventKey::from(format!("k{i:05}")),
+                    &payload,
+                    len(&payload),
+                );
+            }
+            let store = active.latest_payloads.lock().unwrap();
+            assert!(
+                !store
+                    .map
+                    .contains_key(&(RuleIndex(0), EventKey::from("k00000")))
+            );
+            assert!(store.map.contains_key(&(
+                RuleIndex(0),
+                EventKey::from(format!("k{:05}", MAX_LATEST_PAYLOADS))
+            )));
+            assert_eq!(
+                store.map[&(RuleIndex(0), EventKey::from("k00001"))].value,
+                json!({"i": 1})
+            );
+            assert_eq!(store.map.len(), MAX_LATEST_PAYLOADS);
+            // Default budget (64 MiB) is far above the sum, so the record cap is
+            // the only binding constraint and accounting stays exact.
+            let expected: usize = store.map.values().map(|r| r.bytes).sum();
+            assert_eq!(store.total_bytes, expected);
+        }
+
+        #[test]
+        fn budget_eviction_evicts_oldest_over_threshold() {
+            let active = ActiveEvents {
+                budget_bytes: 100,
+                ..Default::default()
+            };
+            // Five records of 30 bytes each: 150 > 100, so the oldest records
+            // must be evicted until the budget is met.
+            for i in 0..5 {
+                active.record_observation(
+                    RuleIndex(0),
+                    &ek(&format!("k{i}")),
+                    &json!({"i": i}),
+                    30,
+                );
+            }
+            let store = active.latest_payloads.lock().unwrap();
+            assert!(!store.map.contains_key(&(RuleIndex(0), ek("k0"))));
+            assert!(!store.map.contains_key(&(RuleIndex(0), ek("k1"))));
+            assert!(store.map.contains_key(&(RuleIndex(0), ek("k4"))));
+            assert!(store.total_bytes <= 100);
+            let expected: usize = store.map.values().map(|r| r.bytes).sum();
+            assert_eq!(store.total_bytes, expected);
+        }
+
+        #[test]
+        fn budget_eviction_handles_mixed_sizes() {
+            let active = ActiveEvents {
+                budget_bytes: 100,
+                ..Default::default()
+            };
+            // Large record first (90 bytes); small records push the total over,
+            // and evicting the single large record restores the budget in one step.
+            active.record_observation(RuleIndex(0), &ek("big"), &json!({"v": 0}), 90);
+            for i in 0..3 {
+                active.record_observation(
+                    RuleIndex(0),
+                    &ek(&format!("s{i}")),
+                    &json!({"i": i}),
+                    10,
+                );
+            }
+            let store = active.latest_payloads.lock().unwrap();
+            assert!(!store.map.contains_key(&(RuleIndex(0), ek("big"))));
+            assert!(store.total_bytes <= 100);
+            let expected: usize = store.map.values().map(|r| r.bytes).sum();
+            assert_eq!(store.total_bytes, expected);
+            // Second wave: another large record forces out the oldest small one
+            // plus itself is kept only if within budget; verify exact accounting.
+            drop(store);
+            active.record_observation(RuleIndex(0), &ek("big2"), &json!({"v": 1}), 90);
+            let store = active.latest_payloads.lock().unwrap();
+            // 30 (s0..s2 = 10 each) + 90 = 120 > 100: oldest (s0, seq 1) evicted,
+            // still 100, budget met without touching big2.
+            assert!(store.map.contains_key(&(RuleIndex(0), ek("big2"))));
+            assert!(!store.map.contains_key(&(RuleIndex(0), ek("s0"))));
+            assert!(store.total_bytes <= 100);
+            let expected: usize = store.map.values().map(|r| r.bytes).sum();
+            assert_eq!(store.total_bytes, expected);
+        }
+
+        #[test]
+        fn budget_and_record_cap_both_apply() {
+            // (a) Tiny budget: evictions happen well before the record cap.
+            let active = ActiveEvents {
+                budget_bytes: 25,
+                ..Default::default()
+            };
+            for i in 0..100 {
+                active.record_observation(
+                    RuleIndex(0),
+                    &EventKey::from(format!("k{i}")),
+                    &json!({"i": i}),
+                    10,
+                );
+            }
+            let store = active.latest_payloads.lock().unwrap();
+            assert!(store.map.len() < MAX_LATEST_PAYLOADS);
+            assert!(store.total_bytes <= 25);
+            let expected: usize = store.map.values().map(|r| r.bytes).sum();
+            assert_eq!(store.total_bytes, expected);
+            // (b) Default budget: record_observation_fifo_evicts_at_cap covers
+            // the case where the 4096-record cap binds first.
+        }
+
+        #[test]
+        fn refresh_same_key_replaces_size_accounting() {
+            let active = ActiveEvents::default();
+            let large = json!({"blob": "x".repeat(100)});
+            let small = json!({"v": 1});
+            active.record_observation(RuleIndex(0), &ek("k"), &large, len(&large));
+            active.record_observation(RuleIndex(0), &ek("k"), &small, len(&small));
+            let store = active.latest_payloads.lock().unwrap();
+            assert_eq!(store.map.len(), 1);
+            assert_eq!(store.total_bytes, len(&small));
+            assert_eq!(store.map[&(RuleIndex(0), ek("k"))].value, small);
+        }
+
+        #[test]
+        fn take_falls_back_to_snapshot_after_budget_eviction() {
+            let active = ActiveEvents {
+                budget_bytes: 50,
+                ..Default::default()
+            };
+            active.insert(
+                1,
+                event(Some("k"), json!({"v": "dispatch"}), RetainStrategy::Last),
+            );
+            // A newer observation for the pair, then enough other keys to evict it.
+            active.record_observation(RuleIndex(0), &ek("k"), &json!({"v": "newest"}), 30);
+            for i in 0..3 {
+                active.record_observation(RuleIndex(0), &ek(&format!("x{i}")), &json!({}), 30);
+            }
+            // Click after eviction: the pair is gone, so the dispatch snapshot stands.
+            assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
+        }
+    }
+
+    mod namespacing {
+        use super::*;
+
+        #[test]
+        fn latest_payloads_are_namespaced_by_topic_rule() {
+            let active = ActiveEvents::default();
+            // Two rules whose event keys resolve to the same string stay
+            // separate: rule 1's observation must not substitute into rule 0's
+            // entry at take() time.
+            active.insert(1, event_for(RuleIndex(0), "k", json!({"v": "dispatch-a"})));
+            active.insert(2, event_for(RuleIndex(1), "k", json!({"v": "dispatch-b"})));
+            active.record_observation(
+                RuleIndex(0),
+                &ek("k"),
+                &json!({"v": "rule-a-newest"}),
+                len(&json!({"v": "rule-a-newest"})),
+            );
+            active.record_observation(
+                RuleIndex(1),
+                &ek("k"),
+                &json!({"v": "rule-b-newest"}),
+                len(&json!({"v": "rule-b-newest"})),
+            );
+            assert_eq!(
+                active.take(1).unwrap().payload,
+                json!({"v": "rule-a-newest"})
+            );
+            assert_eq!(
+                active.take(2).unwrap().payload,
+                json!({"v": "rule-b-newest"})
+            );
+        }
+
+        #[test]
+        fn first_retention_scan_ignores_other_topic_rules() {
+            let active = ActiveEvents::default();
+            active.insert(
+                1,
+                ActiveEvent {
+                    rule_idx: RuleIndex(0),
+                    event_key: Some(EventKey::from("k")),
+                    payload: json!({"v": "rule-a-first"}),
+                    actions: actions(),
+                    retain: RetainStrategy::First,
+                },
+            );
+            // Rule 1 resolves the same key string but is a different rule: it
+            // keeps its own snapshot instead of copying rule 0's.
+            active.insert(
+                2,
+                ActiveEvent {
+                    rule_idx: RuleIndex(1),
+                    event_key: Some(EventKey::from("k")),
+                    payload: json!({"v": "rule-b-own"}),
+                    actions: actions(),
+                    retain: RetainStrategy::First,
+                },
+            );
+            assert_eq!(
+                active.take(1).unwrap().payload,
+                json!({"v": "rule-a-first"})
+            );
+            assert_eq!(active.take(2).unwrap().payload, json!({"v": "rule-b-own"}));
+        }
     }
 }
