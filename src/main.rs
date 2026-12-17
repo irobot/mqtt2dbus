@@ -839,596 +839,613 @@ mod tests {
         }
     }
 
-    #[test]
-    fn select_rule_returns_none_when_no_rule_matches() {
-        let mut runtimes: Vec<TopicRuntime> = vec![];
-        assert!(select_rule(&mut runtimes, "some/topic").is_none());
-    }
+    mod selection {
+        use super::*;
 
-    #[test]
-    fn select_rule_picks_first_match_in_config_order() {
-        let make_topic = |pattern: &str| Topic {
-            pattern: pattern.into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-        let mut runtimes: Vec<TopicRuntime> = vec![
-            runtime(make_topic("cam/#")),
-            runtime(make_topic("cam/1")),
-            runtime(make_topic("other/#")),
-        ];
-        // Both "cam/#" and "cam/1" match "cam/1"; the first in config order
-        // wins, and the returned index identifies the rule.
-        let (idx, selected) = select_rule(&mut runtimes, "cam/1").expect("should match");
-        assert_eq!(idx, RuleIndex::from(0));
-        assert_eq!(selected.rule.pattern.as_str(), "cam/#");
-    }
-
-    #[test]
-    fn non_object_payload_returns_none() {
-        let mut rt = runtime(Topic {
-            pattern: "cam/#".into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let active = ActiveEvents::default();
-        let result =
-            handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/1", b"[1,2,3]");
-        assert!(result.unwrap().is_none());
-    }
-
-    #[test]
-    fn invalid_json_returns_err() {
-        let mut rt = runtime(Topic {
-            pattern: "t".into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let active = ActiveEvents::default();
-        let result = handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", b"not json");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn valid_payload_produces_prepared() {
-        let rt = runtime(Topic {
-            pattern: "cam/#".into(),
-            title: "{{ name }}".into(),
-            body: "detected {{ count }}".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let payload = json!({"name": "front", "count": 3});
-        let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
-        assert_eq!(prepared.spec.title.as_str(), "front");
-        assert_eq!(prepared.spec.body.as_str(), "detected 3");
-        assert!(prepared.image_url.is_none());
-    }
-
-    #[test]
-    fn read_function_unavailable_in_message_environment() {
-        // `read()` is scoped to the config-load environment; per-message
-        // rendering with the message environment must not read the file
-        // (calling an unregistered template function is a render error).
-        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        use std::io::Write;
-        file.write_all(b"secret-from-file\n")
-            .expect("failed to write temp file");
-
-        let rt = runtime(Topic {
-            pattern: "t".into(),
-            title: format!("{{{{ read('{}') }}}}", file.path().display()).into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let payload = json!({});
-        let result = render_notification(&rt.rule, &test_env(), &payload);
-        assert!(
-            result.is_err(),
-            "read() must not be callable in the message environment"
-        );
-    }
-
-    #[test]
-    fn actions_are_mapped_correctly() {
-        let rt = runtime(Topic {
-            pattern: "t".into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![config::LabeledAction {
-                label: "Open".into(),
-                config: Action::Url(config::UrlAction {
-                    url: "https://example.com/{{ id }}".into(),
-                }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let payload = json!({"id": "42"});
-        let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
-        assert_eq!(
-            prepared.spec.actions,
-            vec!["action_0".to_string(), "Open".to_string()]
-        );
-        // The raw template is retained for click-time rendering.
-        match &prepared.actions["action_0"] {
-            Action::Url(url_action) => {
-                assert_eq!(url_action.url, "https://example.com/{{ id }}".into())
-            }
-            other => panic!("expected Action::Url, got: {other:?}"),
+        #[test]
+        fn select_rule_returns_none_when_no_rule_matches() {
+            let mut runtimes: Vec<TopicRuntime> = vec![];
+            assert!(select_rule(&mut runtimes, "some/topic").is_none());
         }
-        assert!(prepared.event_key.is_none());
-        assert_eq!(prepared.retain, RetainStrategy::Last);
+
+        #[test]
+        fn select_rule_picks_first_match_in_config_order() {
+            let make_topic = |pattern: &str| Topic {
+                pattern: pattern.into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+            let mut runtimes: Vec<TopicRuntime> = vec![
+                runtime(make_topic("cam/#")),
+                runtime(make_topic("cam/1")),
+                runtime(make_topic("other/#")),
+            ];
+            // Both "cam/#" and "cam/1" match "cam/1"; the first in config order
+            // wins, and the returned index identifies the rule.
+            let (idx, selected) = select_rule(&mut runtimes, "cam/1").expect("should match");
+            assert_eq!(idx, RuleIndex::from(0));
+            assert_eq!(selected.rule.pattern.as_str(), "cam/#");
+        }
     }
 
-    #[test]
-    fn broken_action_template_still_produces_prepared() {
-        // Action payload templates are not evaluated at dispatch time; a
-        // broken template only surfaces at click time.
-        let rt = runtime(Topic {
-            pattern: "t".into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![config::LabeledAction {
-                label: "Open".into(),
-                config: Action::Url(config::UrlAction {
-                    url: "https://example.com/{{ unclosed".into(),
-                }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let payload = json!({});
-        let prepared = render_notification(&rt.rule, &test_env(), &payload)
-            .expect("dispatch-time rendering should not fail on action templates");
-        assert!(prepared.actions.contains_key("action_0"));
-    }
+    mod input {
+        use super::*;
 
-    #[test]
-    fn event_key_resolved_and_observation_recorded() {
-        let mut rt = runtime(Topic {
-            pattern: "t".into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![config::LabeledAction {
-                label: "Open".into(),
-                config: Action::Url(config::UrlAction {
-                    url: "https://example.com".into(),
-                }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: Some("after.id".into()),
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let active = ActiveEvents::default();
-        let payload = json!({"after": {"id": "abc", "severity": "alert"}});
+        #[test]
+        fn non_object_payload_returns_none() {
+            let mut rt = runtime(Topic {
+                pattern: "cam/#".into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let active = ActiveEvents::default();
+            let result =
+                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/1", b"[1,2,3]");
+            assert!(result.unwrap().is_none());
+        }
 
-        // decide → commit → record sequence: the key resolves and the
-        // observation lands in the registry.
-        let (_, resolved_key) = handle_payload_input(
-            &mut rt,
-            RuleIndex::from(0),
-            &active,
-            "t",
-            &to_bytes(&payload),
-        )
-        .unwrap()
-        .expect("first sighting should proceed");
-        assert_eq!(resolved_key, Some(EventKey::from("abc")));
+        #[test]
+        fn invalid_json_returns_err() {
+            let mut rt = runtime(Topic {
+                pattern: "t".into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let active = ActiveEvents::default();
+            let result =
+                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", b"not json");
+            assert!(result.is_err());
+        }
 
-        // A Last-retention entry with a stale snapshot resolves to the
-        // recorded observation at take() time.
-        active.insert(
-            1,
-            ActiveEvent {
-                rule_idx: RuleIndex::from(0),
-                event_key: Some(EventKey::from("abc")),
-                payload: json!({"stale": true}),
-                actions: HashMap::new(),
-                retain: RetainStrategy::Last,
-            },
-        );
-        let taken = active.take(1).expect("entry should exist");
-        assert_eq!(taken.payload, payload);
-    }
+        #[test]
+        fn event_key_resolved_and_observation_recorded() {
+            let mut rt = runtime(Topic {
+                pattern: "t".into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![config::LabeledAction {
+                    label: "Open".into(),
+                    config: Action::Url(config::UrlAction {
+                        url: "https://example.com".into(),
+                    }),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: Some("after.id".into()),
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let active = ActiveEvents::default();
+            let payload = json!({"after": {"id": "abc", "severity": "alert"}});
 
-    #[test]
-    fn dedup_suppresses_repeat_payload() {
-        let mut rt = runtime(Topic {
-            pattern: "frigate/events".into(),
-            title: "{{ after.camera }}".into(),
-            body: "{{ after.severity }}".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: Some("after.id".into()),
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let payload =
-            to_bytes(&json!({"after":{"id":"abc","camera":"Backyard","severity":"alert"}}));
-        let active = ActiveEvents::default();
+            // decide → commit → record sequence: the key resolves and the
+            // observation lands in the registry.
+            let (_, resolved_key) = handle_payload_input(
+                &mut rt,
+                RuleIndex::from(0),
+                &active,
+                "t",
+                &to_bytes(&payload),
+            )
+            .unwrap()
+            .expect("first sighting should proceed");
+            assert_eq!(resolved_key, Some(EventKey::from("abc")));
 
-        // First sighting emits.
-        let first = handle_payload_input(
-            &mut rt,
-            RuleIndex::from(0),
-            &active,
-            "frigate/events",
-            &payload,
-        );
-        assert!(first.unwrap().is_some());
+            // A Last-retention entry with a stale snapshot resolves to the
+            // recorded observation at take() time.
+            active.insert(
+                1,
+                ActiveEvent {
+                    rule_idx: RuleIndex::from(0),
+                    event_key: Some(EventKey::from("abc")),
+                    payload: json!({"stale": true}),
+                    actions: HashMap::new(),
+                    retain: RetainStrategy::Last,
+                },
+            );
+            let taken = active.take(1).expect("entry should exist");
+            assert_eq!(taken.payload, payload);
+        }
 
-        // Identical repeat is suppressed before rendering.
-        let repeat = handle_payload_input(
-            &mut rt,
-            RuleIndex::from(0),
-            &active,
-            "frigate/events",
-            &payload,
-        );
-        assert!(repeat.unwrap().is_none());
-    }
+        #[test]
+        fn dedup_suppresses_repeat_payload() {
+            let mut rt = runtime(Topic {
+                pattern: "frigate/events".into(),
+                title: "{{ after.camera }}".into(),
+                body: "{{ after.severity }}".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: Some("after.id".into()),
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let payload =
+                to_bytes(&json!({"after":{"id":"abc","camera":"Backyard","severity":"alert"}}));
+            let active = ActiveEvents::default();
 
-    #[test]
-    fn suppressed_observation_is_still_recorded() {
-        let mut rt = runtime(Topic {
-            pattern: "frigate/events".into(),
-            title: "{{ after.camera }}".into(),
-            body: "{{ after.severity }}".into(),
-            image: None,
-            actions: vec![config::LabeledAction {
-                label: "Open".into(),
-                config: Action::Url(config::UrlAction {
-                    url: "https://example.com".into(),
-                }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: Some("after.id".into()),
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let active = ActiveEvents::default();
-
-        // First sighting emits; the payload differs in a non-key field so
-        // the suppressed repeat below is distinguishable in the registry.
-        let first = to_bytes(&json!({"after":{"id":"abc","severity":"alert"}}));
-        assert!(
-            handle_payload_input(
+            // First sighting emits.
+            let first = handle_payload_input(
                 &mut rt,
                 RuleIndex::from(0),
                 &active,
                 "frigate/events",
-                &first
-            )
-            .unwrap()
-            .is_some()
-        );
+                &payload,
+            );
+            assert!(first.unwrap().is_some());
 
-        // Same event key: suppressed (no notification), but the observation
-        // is still recorded so `Last` retention clicks render against it.
-        let repeat = json!({"after":{"id":"abc","severity":"info"}});
-        let repeat_bytes = to_bytes(&repeat);
-        assert!(
-            handle_payload_input(
+            // Identical repeat is suppressed before rendering.
+            let repeat = handle_payload_input(
                 &mut rt,
                 RuleIndex::from(0),
                 &active,
                 "frigate/events",
-                &repeat_bytes
-            )
-            .unwrap()
-            .is_none(),
-            "repeat with unchanged renotify paths should be suppressed"
-        );
+                &payload,
+            );
+            assert!(repeat.unwrap().is_none());
+        }
 
-        active.insert(
-            1,
-            ActiveEvent {
-                rule_idx: RuleIndex::from(0),
-                event_key: Some(EventKey::from("abc")),
-                payload: json!({"stale": true}),
-                actions: HashMap::new(),
-                retain: RetainStrategy::Last,
-            },
-        );
-        let taken = active.take(1).expect("entry should exist");
-        assert_eq!(
-            taken.payload, repeat,
-            "suppressed observation should refresh latest_payloads"
-        );
-    }
+        #[test]
+        fn suppressed_observation_is_still_recorded() {
+            let mut rt = runtime(Topic {
+                pattern: "frigate/events".into(),
+                title: "{{ after.camera }}".into(),
+                body: "{{ after.severity }}".into(),
+                image: None,
+                actions: vec![config::LabeledAction {
+                    label: "Open".into(),
+                    config: Action::Url(config::UrlAction {
+                        url: "https://example.com".into(),
+                    }),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: Some("after.id".into()),
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let active = ActiveEvents::default();
 
-    #[test]
-    fn rollback_drain_forgets_key_on_the_arriving_rules_store() {
-        let make_topic = |pattern: &str| Topic {
-            pattern: pattern.into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: Some("after.id".into()),
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-        let mut runtimes = vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
-        let payload = to_bytes(&json!({"after":{"id":"shared-id"}}));
-        let active = ActiveEvents::default();
-
-        // Both rules commit the same event key value; each store sees it.
-        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        assert!(
-            handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
+            // First sighting emits; the payload differs in a non-key field so
+            // the suppressed repeat below is distinguishable in the registry.
+            let first = to_bytes(&json!({"after":{"id":"abc","severity":"alert"}}));
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "frigate/events",
+                    &first
+                )
                 .unwrap()
                 .is_some()
-        );
-        let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-        assert!(
-            handle_payload_input(rt, idx_b, &active, "cam/b", &payload)
-                .unwrap()
-                .is_some()
-        );
+            );
 
-        // A failed dispatch on cam/a rolls back only cam/a's store, even
-        // though rule B holds an entry for the same event key value.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
-        request_rollback(&tx, idx_a, Some(&EventKey::from("shared-id")));
-        drop(tx);
-        drain_rollbacks(&mut rx, &mut runtimes);
-
-        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        assert!(
-            handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
-                .unwrap()
-                .is_some(),
-            "cam/a should re-emit after rollback"
-        );
-        let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-        assert!(
-            handle_payload_input(rt, idx_b, &active, "cam/b", &payload)
+            // Same event key: suppressed (no notification), but the observation
+            // is still recorded so `Last` retention clicks render against it.
+            let repeat = json!({"after":{"id":"abc","severity":"info"}});
+            let repeat_bytes = to_bytes(&repeat);
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "frigate/events",
+                    &repeat_bytes
+                )
                 .unwrap()
                 .is_none(),
-            "cam/b should stay suppressed"
-        );
+                "repeat with unchanged renotify paths should be suppressed"
+            );
+
+            active.insert(
+                1,
+                ActiveEvent {
+                    rule_idx: RuleIndex::from(0),
+                    event_key: Some(EventKey::from("abc")),
+                    payload: json!({"stale": true}),
+                    actions: HashMap::new(),
+                    retain: RetainStrategy::Last,
+                },
+            );
+            let taken = active.take(1).expect("entry should exist");
+            assert_eq!(
+                taken.payload, repeat,
+                "suppressed observation should refresh latest_payloads"
+            );
+        }
+
+        #[test]
+        fn event_stores_are_per_topic_rule() {
+            let make_topic = |pattern: &str| Topic {
+                pattern: pattern.into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: Some("after.id".into()),
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+            let mut runtimes: Vec<TopicRuntime> =
+                vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
+            // Same event key value under both rules; each rule's store must
+            // decide independently.
+            let payload = to_bytes(&json!({"after":{"id":"shared-id","camera":"Backyard"}}));
+            let active = ActiveEvents::default();
+
+            // First sighting under rule A emits.
+            let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+            let first = handle_payload_input(rt, idx_a, &active, "cam/a", &payload);
+            assert!(first.unwrap().is_some());
+
+            // Repeat under rule A is suppressed by rule A's store.
+            let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+            let repeat_a = handle_payload_input(rt, idx_a, &active, "cam/a", &payload);
+            assert!(repeat_a.unwrap().is_none());
+
+            // Same key value under rule B emits: rule B's store has not seen it.
+            let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+            let first_b = handle_payload_input(rt, idx_b, &active, "cam/b", &payload);
+            assert!(first_b.unwrap().is_some());
+
+            // Repeat under rule B is suppressed by rule B's store.
+            let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+            let repeat_b = handle_payload_input(rt, idx_b, &active, "cam/b", &payload);
+            assert!(repeat_b.unwrap().is_none());
+        }
+
+        #[test]
+        fn observations_are_namespaced_by_rule_index() {
+            // Two rules whose event keys resolve to the same string: an
+            // observation recorded through rule A must not substitute into
+            // rule B's entry at take() time.
+            let make_topic = |pattern: &str| Topic {
+                pattern: pattern.into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![config::LabeledAction {
+                    label: "Open".into(),
+                    config: Action::Url(config::UrlAction {
+                        url: "https://example.com".into(),
+                    }),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: Some("after.id".into()),
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+            let mut runtimes = vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
+            let payload = to_bytes(&json!({"after":{"id":"shared"}}));
+            let active = ActiveEvents::default();
+
+            // Rule A observes and commits the key.
+            let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+            assert!(
+                handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
+                    .unwrap()
+                    .is_some()
+            );
+
+            // Rule B's entry (different rule index, same key string) keeps its
+            // own snapshot: rule A's observation record is not consulted.
+            active.insert(
+                1,
+                ActiveEvent {
+                    rule_idx: RuleIndex::from(1),
+                    event_key: Some(EventKey::from("shared")),
+                    payload: json!({"stale": true}),
+                    actions: HashMap::new(),
+                    retain: RetainStrategy::Last,
+                },
+            );
+            let taken = active.take(1).expect("entry should exist");
+            assert_eq!(
+                taken.payload,
+                json!({"stale": true}),
+                "rule B's take() must not substitute rule A's observation"
+            );
+        }
     }
 
-    #[test]
-    fn rollback_drain_drops_requests_for_out_of_range_indices() {
-        let mut runtimes: Vec<TopicRuntime> = vec![runtime(Topic {
-            pattern: "cam/a".into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: Some("after.id".into()),
-            renotify_on: Vec::new(),
-            retain: None,
-        })];
-        let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
-        request_rollback(
-            &tx,
-            RuleIndex::from(usize::MAX),
-            Some(&EventKey::from("shared-id")),
-        );
-        drop(tx);
-        // Out-of-range index: warn + drop, no panic, store untouched.
-        drain_rollbacks(&mut rx, &mut runtimes);
+    mod rendering {
+        use super::*;
+
+        #[test]
+        fn valid_payload_produces_prepared() {
+            let rt = runtime(Topic {
+                pattern: "cam/#".into(),
+                title: "{{ name }}".into(),
+                body: "detected {{ count }}".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let payload = json!({"name": "front", "count": 3});
+            let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
+            assert_eq!(prepared.spec.title.as_str(), "front");
+            assert_eq!(prepared.spec.body.as_str(), "detected 3");
+            assert!(prepared.image_url.is_none());
+        }
+
+        #[test]
+        fn read_function_unavailable_in_message_environment() {
+            // `read()` is scoped to the config-load environment; per-message
+            // rendering with the message environment must not read the file
+            // (calling an unregistered template function is a render error).
+            let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+            use std::io::Write;
+            file.write_all(b"secret-from-file\n")
+                .expect("failed to write temp file");
+
+            let rt = runtime(Topic {
+                pattern: "t".into(),
+                title: format!("{{{{ read('{}') }}}}", file.path().display()).into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let payload = json!({});
+            let result = render_notification(&rt.rule, &test_env(), &payload);
+            assert!(
+                result.is_err(),
+                "read() must not be callable in the message environment"
+            );
+        }
+
+        #[test]
+        fn actions_are_mapped_correctly() {
+            let rt = runtime(Topic {
+                pattern: "t".into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![config::LabeledAction {
+                    label: "Open".into(),
+                    config: Action::Url(config::UrlAction {
+                        url: "https://example.com/{{ id }}".into(),
+                    }),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let payload = json!({"id": "42"});
+            let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
+            assert_eq!(
+                prepared.spec.actions,
+                vec!["action_0".to_string(), "Open".to_string()]
+            );
+            // The raw template is retained for click-time rendering.
+            match &prepared.actions["action_0"] {
+                Action::Url(url_action) => {
+                    assert_eq!(url_action.url, "https://example.com/{{ id }}".into())
+                }
+                other => panic!("expected Action::Url, got: {other:?}"),
+            }
+            assert!(prepared.event_key.is_none());
+            assert_eq!(prepared.retain, RetainStrategy::Last);
+        }
+
+        #[test]
+        fn broken_action_template_still_produces_prepared() {
+            // Action payload templates are not evaluated at dispatch time; a
+            // broken template only surfaces at click time.
+            let rt = runtime(Topic {
+                pattern: "t".into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![config::LabeledAction {
+                    label: "Open".into(),
+                    config: Action::Url(config::UrlAction {
+                        url: "https://example.com/{{ unclosed".into(),
+                    }),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let payload = json!({});
+            let prepared = render_notification(&rt.rule, &test_env(), &payload)
+                .expect("dispatch-time rendering should not fail on action templates");
+            assert!(prepared.actions.contains_key("action_0"));
+        }
     }
 
-    #[test]
-    fn request_rollback_is_best_effort_when_channel_is_full() {
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(RollbackRequest {
-            rule_idx: RuleIndex::from(0),
-            event_key: "other".into(),
-        })
-        .expect("first send should fit");
-        // Channel full: warn + drop, no panic.
-        request_rollback(&tx, RuleIndex::from(0), Some(&EventKey::from("shared-id")));
-        // No resolved key (rule without event_key): no-op.
-        request_rollback(&tx, RuleIndex::from(0), None);
-    }
+    mod rollback {
+        use super::*;
 
-    #[test]
-    fn event_stores_are_per_topic_rule() {
-        let make_topic = |pattern: &str| Topic {
-            pattern: pattern.into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![],
-            app_name: None,
-            icon: None,
-            event_key: Some("after.id".into()),
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-        let mut runtimes: Vec<TopicRuntime> =
-            vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
-        // Same event key value under both rules; each rule's store must
-        // decide independently.
-        let payload = to_bytes(&json!({"after":{"id":"shared-id","camera":"Backyard"}}));
-        let active = ActiveEvents::default();
+        #[test]
+        fn rollback_drain_forgets_key_on_the_arriving_rules_store() {
+            let make_topic = |pattern: &str| Topic {
+                pattern: pattern.into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: Some("after.id".into()),
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+            let mut runtimes = vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
+            let payload = to_bytes(&json!({"after":{"id":"shared-id"}}));
+            let active = ActiveEvents::default();
 
-        // First sighting under rule A emits.
-        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        let first = handle_payload_input(rt, idx_a, &active, "cam/a", &payload);
-        assert!(first.unwrap().is_some());
+            // Both rules commit the same event key value; each store sees it.
+            let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+            assert!(
+                handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
+                    .unwrap()
+                    .is_some()
+            );
+            let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+            assert!(
+                handle_payload_input(rt, idx_b, &active, "cam/b", &payload)
+                    .unwrap()
+                    .is_some()
+            );
 
-        // Repeat under rule A is suppressed by rule A's store.
-        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        let repeat_a = handle_payload_input(rt, idx_a, &active, "cam/a", &payload);
-        assert!(repeat_a.unwrap().is_none());
+            // A failed dispatch on cam/a rolls back only cam/a's store, even
+            // though rule B holds an entry for the same event key value.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
+            request_rollback(&tx, idx_a, Some(&EventKey::from("shared-id")));
+            drop(tx);
+            drain_rollbacks(&mut rx, &mut runtimes);
 
-        // Same key value under rule B emits: rule B's store has not seen it.
-        let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-        let first_b = handle_payload_input(rt, idx_b, &active, "cam/b", &payload);
-        assert!(first_b.unwrap().is_some());
+            let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
+            assert!(
+                handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
+                    .unwrap()
+                    .is_some(),
+                "cam/a should re-emit after rollback"
+            );
+            let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
+            assert!(
+                handle_payload_input(rt, idx_b, &active, "cam/b", &payload)
+                    .unwrap()
+                    .is_none(),
+                "cam/b should stay suppressed"
+            );
+        }
 
-        // Repeat under rule B is suppressed by rule B's store.
-        let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-        let repeat_b = handle_payload_input(rt, idx_b, &active, "cam/b", &payload);
-        assert!(repeat_b.unwrap().is_none());
-    }
+        #[test]
+        fn rollback_drain_drops_requests_for_out_of_range_indices() {
+            let mut runtimes: Vec<TopicRuntime> = vec![runtime(Topic {
+                pattern: "cam/a".into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: Some("after.id".into()),
+                renotify_on: Vec::new(),
+                retain: None,
+            })];
+            let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
+            request_rollback(
+                &tx,
+                RuleIndex::from(usize::MAX),
+                Some(&EventKey::from("shared-id")),
+            );
+            drop(tx);
+            // Out-of-range index: warn + drop, no panic, store untouched.
+            drain_rollbacks(&mut rx, &mut runtimes);
+        }
 
-    #[test]
-    fn render_failure_after_commit_rolls_back_dedup_state() {
-        // Broken title template: dedup commits, then rendering fails, so no
-        // notification is ever dispatched for the key.
-        let mut rt = runtime(Topic {
-            pattern: "cam/a".into(),
-            title: "{{ unclosed".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![config::LabeledAction {
-                label: "Open".into(),
-                config: Action::Url(config::UrlAction {
-                    url: "https://example.com".into(),
-                }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: Some("after.id".into()),
-            renotify_on: Vec::new(),
-            retain: None,
-        });
-        let payload = to_bytes(&json!({"after":{"id":"abc"}}));
-        let json_value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-        let active = ActiveEvents::default();
+        #[test]
+        fn request_rollback_is_best_effort_when_channel_is_full() {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            tx.try_send(RollbackRequest {
+                rule_idx: RuleIndex::from(0),
+                event_key: "other".into(),
+            })
+            .expect("first send should fit");
+            // Channel full: warn + drop, no panic.
+            request_rollback(&tx, RuleIndex::from(0), Some(&EventKey::from("shared-id")));
+            // No resolved key (rule without event_key): no-op.
+            request_rollback(&tx, RuleIndex::from(0), None);
+        }
 
-        // The dedup commit happens before rendering.
-        assert!(
-            handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
-                .unwrap()
-                .is_some()
-        );
+        #[test]
+        fn render_failure_after_commit_rolls_back_dedup_state() {
+            // Broken title template: dedup commits, then rendering fails, so no
+            // notification is ever dispatched for the key.
+            let mut rt = runtime(Topic {
+                pattern: "cam/a".into(),
+                title: "{{ unclosed".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![config::LabeledAction {
+                    label: "Open".into(),
+                    config: Action::Url(config::UrlAction {
+                        url: "https://example.com".into(),
+                    }),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: Some("after.id".into()),
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            let payload = to_bytes(&json!({"after":{"id":"abc"}}));
+            let json_value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            let active = ActiveEvents::default();
 
-        // Render failure requests rollback for the committed key.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
-        let result = render_or_rollback(
-            &rt.rule,
-            &test_env(),
-            &json_value,
-            RuleIndex::from(0),
-            Some(&EventKey::from("abc")),
-            &tx,
-        );
-        assert!(result.is_err(), "broken template should fail rendering");
-        drop(tx);
-        let mut runtimes = vec![rt];
-        drain_rollbacks(&mut rx, &mut runtimes);
-        let mut rt = runtimes.swap_remove(0);
+            // The dedup commit happens before rendering.
+            assert!(
+                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
+                    .unwrap()
+                    .is_some()
+            );
 
-        // The key re-emits after rollback instead of staying suppressed
-        // forever.
-        assert!(
-            handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
-                .unwrap()
-                .is_some(),
-            "key should re-emit after render-failure rollback"
-        );
-    }
+            // Render failure requests rollback for the committed key.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
+            let result = render_or_rollback(
+                &rt.rule,
+                &test_env(),
+                &json_value,
+                RuleIndex::from(0),
+                Some(&EventKey::from("abc")),
+                &tx,
+            );
+            assert!(result.is_err(), "broken template should fail rendering");
+            drop(tx);
+            let mut runtimes = vec![rt];
+            drain_rollbacks(&mut rx, &mut runtimes);
+            let mut rt = runtimes.swap_remove(0);
 
-    #[test]
-    fn observations_are_namespaced_by_rule_index() {
-        // Two rules whose event keys resolve to the same string: an
-        // observation recorded through rule A must not substitute into
-        // rule B's entry at take() time.
-        let make_topic = |pattern: &str| Topic {
-            pattern: pattern.into(),
-            title: "T".into(),
-            body: "B".into(),
-            image: None,
-            actions: vec![config::LabeledAction {
-                label: "Open".into(),
-                config: Action::Url(config::UrlAction {
-                    url: "https://example.com".into(),
-                }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: Some("after.id".into()),
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-        let mut runtimes = vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
-        let payload = to_bytes(&json!({"after":{"id":"shared"}}));
-        let active = ActiveEvents::default();
-
-        // Rule A observes and commits the key.
-        let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-        assert!(
-            handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
-                .unwrap()
-                .is_some()
-        );
-
-        // Rule B's entry (different rule index, same key string) keeps its
-        // own snapshot: rule A's observation record is not consulted.
-        active.insert(
-            1,
-            ActiveEvent {
-                rule_idx: RuleIndex::from(1),
-                event_key: Some(EventKey::from("shared")),
-                payload: json!({"stale": true}),
-                actions: HashMap::new(),
-                retain: RetainStrategy::Last,
-            },
-        );
-        let taken = active.take(1).expect("entry should exist");
-        assert_eq!(
-            taken.payload,
-            json!({"stale": true}),
-            "rule B's take() must not substitute rule A's observation"
-        );
+            // The key re-emits after rollback instead of staying suppressed
+            // forever.
+            assert!(
+                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
+                    .unwrap()
+                    .is_some(),
+                "key should re-emit after render-failure rollback"
+            );
+        }
     }
 }
