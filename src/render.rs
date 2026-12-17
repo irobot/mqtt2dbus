@@ -314,697 +314,712 @@ mod tests {
         build_load_environment()
     }
 
-    #[test]
-    fn test_render_drops_empty_image() {
-        let env = Environment::new();
-        let ctx = render_ctx("{}");
+    mod topic {
+        use super::*;
 
-        let topic = Topic {
-            pattern: "frigate/events".into(),
-            title: tmpl("Title"),
-            body: tmpl("Body"),
-            image: Some(tmpl("")),
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
+        #[test]
+        fn test_render_drops_empty_image() {
+            let env = Environment::new();
+            let ctx = render_ctx("{}");
 
-        let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.image, None);
-    }
+            let topic = Topic {
+                pattern: "frigate/events".into(),
+                title: tmpl("Title"),
+                body: tmpl("Body"),
+                image: Some(tmpl("")),
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
 
-    #[test]
-    fn test_render_propagates_error() {
-        let env = Environment::new();
-        let ctx = render_ctx("{}");
-
-        let topic = Topic {
-            pattern: "frigate/events".into(),
-            title: tmpl("{{ "),
-            body: tmpl("Body"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        assert!(topic.render(&env, &ctx).is_err());
-    }
-
-    #[test]
-    fn test_render_action_command_renders_args() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
-
-        let action = Action::Command(CommandAction {
-            command: "mpv".to_string(),
-            args: vec![
-                tmpl("{{ camera_name }}/index.m3u8"),
-                tmpl("--gpu-api=opengl"),
-            ],
-        });
-
-        let rendered = action.to_executable(&env, &ctx).unwrap();
-        match rendered {
-            ExecutableAction::Command(ExecutableCommandAction { command, args }) => {
-                assert_eq!(command, "mpv");
-                assert_eq!(args.len(), 2);
-                assert_eq!(args[0].as_str(), "front_door/index.m3u8");
-                assert_eq!(args[1].as_str(), "--gpu-api=opengl");
-            }
-            _ => panic!("expected an ExecutableAction::Command"),
+            let rendered = topic.render(&env, &ctx).unwrap();
+            assert_eq!(rendered.image, None);
         }
-    }
 
-    #[test]
-    fn test_render_action_command_does_not_render_command_field() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"camera_name": "evil"}"#);
-        let action = Action::Command(CommandAction {
-            command: "{{ camera_name }}".to_string(), // would be dangerous if rendered
-            args: vec![],
-        });
-        let rendered = action.to_executable(&env, &ctx).unwrap();
-        match rendered {
-            ExecutableAction::Command(ExecutableCommandAction { command, .. }) => {
-                assert_eq!(command, "{{ camera_name }}"); // must remain unrendered
-            }
-            _ => panic!("expected an ExecutableAction::Command"),
+        #[test]
+        fn test_render_propagates_error() {
+            let env = Environment::new();
+            let ctx = render_ctx("{}");
+
+            let topic = Topic {
+                pattern: "frigate/events".into(),
+                title: tmpl("{{ "),
+                body: tmpl("Body"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            assert!(topic.render(&env, &ctx).is_err());
         }
-    }
 
-    #[test]
-    fn test_render_action_url() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+        #[test]
+        fn test_render_replaces_template_variables() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
-        let action = Action::Url(UrlAction {
-            url: tmpl("https://example.com/{{ camera_name }}"),
-        });
+            let topic = Topic {
+                pattern: "frigate/events".into(),
+                title: tmpl("{{ camera_name }} snapshot"),
+                body: tmpl("Motion detected on {{ camera_name }}"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
 
-        let rendered = action.to_executable(&env, &ctx).unwrap();
-        match rendered {
-            ExecutableAction::Url(url) => {
-                assert_eq!(url.as_str(), "https://example.com/front_door")
-            }
-            _ => panic!("expected an ExecutableAction::Url"),
+            let rendered = topic.render(&env, &ctx).unwrap();
+            assert_eq!(rendered.title.as_str(), "front_door snapshot");
+            assert_eq!(rendered.body.as_str(), "Motion detected on front_door");
         }
-    }
 
-    #[test]
-    fn test_render_labeled_action() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+        #[test]
+        fn test_render_replaces_nested_template_variables() {
+            let env = Environment::new();
+            let ctx = render_ctx(
+                r#"{
+                    "after": {
+                        "id": 42,
+                        "camera": "front_door",
+                        "severity": "record",
+                        "data": { "objects": ["person", "car"] }
+                    }
+                }"#,
+            );
 
-        let labeled = LabeledAction {
-            label: tmpl("Open {{ camera_name }}"),
-            config: Action::Url(UrlAction {
-                url: tmpl("https://example.com/{{ camera_name }}"),
-            }),
-        };
+            let topic = Topic {
+                pattern: "frigate/reviews".into(),
+                title: tmpl("{{ after.severity | capitalize }}"),
+                body: tmpl("A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
 
-        let label = labeled.render_label(&env, &ctx).unwrap();
-        assert_eq!(label.as_str(), "Open front_door");
-        // The action config is untouched by label rendering.
-        match &labeled.config {
-            Action::Url(UrlAction { url }) => {
-                assert_eq!(url, &tmpl("https://example.com/{{ camera_name }}"))
-            }
-            _ => panic!("expected an Action::Url"),
+            let rendered = topic.render(&env, &ctx).unwrap();
+            assert_eq!(rendered.title.as_str(), "Record");
+            assert_eq!(rendered.body.as_str(), "A person, car detected: front_door");
         }
-    }
 
-    #[test]
-    fn test_render_replaces_template_variables() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+        #[test]
+        fn test_render_image_template_with_settings() {
+            let mut env = Environment::new();
+            env.add_global(
+                "settings",
+                Value::from_pairs([("frigate_base_url", "https://frigate.example.com")]),
+            );
+            let ctx = render_ctx(
+                r#"{"after": {"camera": "front_door", "id": "1718987128.947436-g92ztx"}}"#,
+            );
 
-        let topic = Topic {
-            pattern: "frigate/events".into(),
-            title: tmpl("{{ camera_name }} snapshot"),
-            body: tmpl("Motion detected on {{ camera_name }}"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
+            let topic = Topic {
+                pattern: "frigate/reviews".into(),
+                title: tmpl("Event"),
+                body: tmpl("Body"),
+                image: Some(tmpl(
+                    "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg",
+                )),
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
 
-        let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.title.as_str(), "front_door snapshot");
-        assert_eq!(rendered.body.as_str(), "Motion detected on front_door");
-    }
+            let rendered = topic.render(&env, &ctx).unwrap();
+            assert_eq!(
+                rendered.image.as_ref().map(Rendered::as_str),
+                Some(
+                    "https://frigate.example.com/api/events/1718987128.947436-g92ztx/thumbnail.jpg"
+                )
+            );
+        }
 
-    #[test]
-    fn test_render_replaces_nested_template_variables() {
-        let env = Environment::new();
-        let ctx = render_ctx(
-            r#"{
-                "after": {
-                    "id": 42,
-                    "camera": "front_door",
-                    "severity": "record",
-                    "data": { "objects": ["person", "car"] }
+        #[test]
+        fn test_render_topic_with_valid_actions() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"camera": "front"}"#);
+
+            let topic = Topic {
+                pattern: "test".into(),
+                title: tmpl("T"),
+                body: tmpl("B"),
+                image: None,
+                actions: vec![
+                    LabeledAction {
+                        label: tmpl("Open {{ camera }}"),
+                        config: Action::Url(UrlAction {
+                            url: "https://ex.com/{{ camera }}".into(),
+                        }),
+                    },
+                    LabeledAction {
+                        label: tmpl("Play"),
+                        config: Action::Command(CommandAction {
+                            command: "mpv".into(),
+                            args: vec![tmpl("{{ camera }}.m3u8")],
+                        }),
+                    },
+                ],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).unwrap();
+            assert_eq!(rendered.actions.len(), 2);
+            // Labels are rendered at dispatch time...
+            assert_eq!(rendered.actions[0].label.as_str(), "Open front");
+            // ...action payloads stay raw (templates intact) for click time.
+            match &rendered.actions[0].action {
+                Action::Url(UrlAction { url }) => {
+                    assert_eq!(url, &tmpl("https://ex.com/{{ camera }}"))
                 }
-            }"#,
-        );
-
-        let topic = Topic {
-            pattern: "frigate/reviews".into(),
-            title: tmpl("{{ after.severity | capitalize }}"),
-            body: tmpl("A {{ after.data.objects | join(', ') }} detected: {{ after.camera }}"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.title.as_str(), "Record");
-        assert_eq!(rendered.body.as_str(), "A person, car detected: front_door");
-    }
-
-    #[test]
-    fn test_render_image_template_with_settings() {
-        let mut env = Environment::new();
-        env.add_global(
-            "settings",
-            Value::from_pairs([("frigate_base_url", "https://frigate.example.com")]),
-        );
-        let ctx =
-            render_ctx(r#"{"after": {"camera": "front_door", "id": "1718987128.947436-g92ztx"}}"#);
-
-        let topic = Topic {
-            pattern: "frigate/reviews".into(),
-            title: tmpl("Event"),
-            body: tmpl("Body"),
-            image: Some(tmpl(
-                "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg",
-            )),
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(
-            rendered.image.as_ref().map(Rendered::as_str),
-            Some("https://frigate.example.com/api/events/1718987128.947436-g92ztx/thumbnail.jpg")
-        );
-    }
-
-    #[test]
-    fn test_render_env_function_resolves_var() {
-        let env = test_env(&[("MY_VAR", "render_value")]);
-        let ctx = render_ctx("{}");
-
-        let topic = Topic {
-            pattern: "t".into(),
-            title: tmpl("{{ env('MY_VAR') }}"),
-            body: tmpl("b"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.title.as_str(), "render_value");
-    }
-
-    #[test]
-    fn test_render_env_function_missing_var_empty() {
-        let env = test_env(&[]);
-        let ctx = render_ctx("{}");
-
-        let topic = Topic {
-            pattern: "t".into(),
-            title: tmpl("[{{ env('DOES_NOT_EXIST') }}]"),
-            body: tmpl("b"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        // Missing var → UNDEFINED → renders as empty string.
-        assert_eq!(rendered.title.as_str(), "[]");
-    }
-
-    #[test]
-    fn test_render_env_function_no_recursion() {
-        let env = test_env(&[("RECUR", "{{ env('OTHER') }}")]);
-        let ctx = render_ctx("{}");
-
-        let topic = Topic {
-            pattern: "t".into(),
-            title: tmpl("{{ env('RECUR') }}"),
-            body: tmpl("b"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        // The function returns the raw string; it is NOT re-parsed as a template.
-        assert_eq!(rendered.title.as_str(), "{{ env('OTHER') }}");
-    }
-
-    #[test]
-    fn test_render_read_function_reads_file() {
-        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        use std::io::Write;
-        file.write_all(b"my_secret_value\n")
-            .expect("failed to write temp file");
-
-        let env = test_env_with_read();
-        let ctx = render_ctx("{}");
-
-        let topic = Topic {
-            pattern: "t".into(),
-            title: tmpl(&format!("{{{{ read('{}') }}}}", file.path().display())),
-            body: tmpl("b"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        // Trailing newline is trimmed.
-        assert_eq!(rendered.title.as_str(), "my_secret_value");
-    }
-
-    #[test]
-    fn test_render_read_function_missing_file_empty() {
-        // Create a temp file then delete it, leaving a unique non-existent path.
-        let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        let path = temp.path().to_path_buf();
-        std::fs::remove_file(&path).expect("failed to remove temp file");
-
-        let env = test_env_with_read();
-        let ctx = render_ctx("{}");
-
-        let topic = Topic {
-            pattern: "t".into(),
-            title: tmpl(&format!("[{{{{ read('{}') }}}}]", path.display())),
-            body: tmpl("b"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        // Missing file → UNDEFINED → renders as empty string.
-        assert_eq!(rendered.title.as_str(), "[]");
-    }
-
-    #[test]
-    fn test_render_read_function_trims_trailing_newline() {
-        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        use std::io::Write;
-        file.write_all(b"line1\nline2\n")
-            .expect("failed to write temp file");
-
-        let env = test_env_with_read();
-        let ctx = render_ctx("{}");
-
-        let topic = Topic {
-            pattern: "t".into(),
-            title: tmpl(&format!("[{{{{ read('{}') }}}}]", file.path().display())),
-            body: tmpl("b"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        // Only the final trailing newline is trimmed; internal newlines preserved.
-        assert_eq!(rendered.title.as_str(), "[line1\nline2]");
-    }
-
-    #[test]
-    fn test_message_environment_has_env_but_not_read() {
-        let env = build_message_environment();
-        let ctx = render_ctx("{}");
-
-        // env() is registered: rendering succeeds (undefined renders empty).
-        assert!(env.render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx).is_ok());
-        // read() is not: calling an unknown function is a render error.
-        let err = env
-            .render_str("{{ read('/etc/hostname') }}", &ctx)
-            .expect_err("read() must not be callable in the message environment");
-        assert!(err.to_string().contains("unknown"), "got: {err}");
-    }
-
-    #[test]
-    fn test_load_environment_has_env_and_read() {
-        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        use std::io::Write;
-        file.write_all(b"load-secret\n")
-            .expect("failed to write temp file");
-
-        let env = build_load_environment();
-        let ctx = render_ctx("{}");
-
-        assert!(env.render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx).is_ok());
-        assert_eq!(
-            env.render_str(
-                &format!("{{{{ read('{}') }}}}", file.path().display()),
-                &ctx
-            )
-            .unwrap(),
-            "load-secret"
-        );
-    }
-
-    #[test]
-    fn test_load_environment_reads_file_via_template_render() {
-        // End-to-end load-time path: a Template rendered through the load
-        // environment picks up the file contents.
-        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        use std::io::Write;
-        file.write_all(b"secret-from-file\n")
-            .expect("failed to write temp file");
-
-        let env = build_load_environment();
-        let ctx = render_ctx("{}");
-        let template = tmpl(&format!("{{{{ read('{}') }}}}", file.path().display()));
-        let rendered = template.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.as_str(), "secret-from-file");
-    }
-
-    #[test]
-    fn test_executable_command_new_rejects_empty() {
-        let err = ExecutableCommandAction::new(String::new(), vec![]).unwrap_err();
-        assert!(err.contains("must not be empty"));
-    }
-
-    #[test]
-    fn test_executable_command_new_rejects_null_byte_in_command() {
-        let err = ExecutableCommandAction::new("bad\0cmd".into(), vec![]).unwrap_err();
-        assert!(err.contains("null byte"));
-    }
-
-    #[test]
-    fn test_executable_command_new_rejects_null_byte_in_arg() {
-        let err =
-            ExecutableCommandAction::new("ok".into(), vec![Rendered::literal("a\0b")]).unwrap_err();
-        assert!(err.contains("null byte"));
-    }
-
-    #[test]
-    fn test_executable_command_new_rejects_long_command() {
-        let long = "x".repeat(MAX_COMMAND_LEN + 1);
-        let err = ExecutableCommandAction::new(long, vec![]).unwrap_err();
-        assert!(err.contains("max"));
-    }
-
-    #[test]
-    fn test_executable_command_new_rejects_long_arg() {
-        let long = "x".repeat(MAX_COMMAND_LEN + 1);
-        let err =
-            ExecutableCommandAction::new("ok".into(), vec![Rendered::literal(long)]).unwrap_err();
-        assert!(err.contains("max"));
-    }
-
-    #[test]
-    fn test_executable_command_new_accepts_valid() {
-        let exec =
-            ExecutableCommandAction::new("mpv".into(), vec![Rendered::literal("-q")]).unwrap();
-        assert_eq!(exec.command, "mpv");
-        assert_eq!(exec.args, vec![Rendered::literal("-q")]);
-    }
-
-    #[test]
-    fn test_render_topic_with_valid_actions() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"camera": "front"}"#);
-
-        let topic = Topic {
-            pattern: "test".into(),
-            title: tmpl("T"),
-            body: tmpl("B"),
-            image: None,
-            actions: vec![
-                LabeledAction {
-                    label: tmpl("Open {{ camera }}"),
-                    config: Action::Url(UrlAction {
-                        url: "https://ex.com/{{ camera }}".into(),
-                    }),
-                },
-                LabeledAction {
-                    label: tmpl("Play"),
-                    config: Action::Command(CommandAction {
-                        command: "mpv".into(),
-                        args: vec![tmpl("{{ camera }}.m3u8")],
-                    }),
-                },
-            ],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.actions.len(), 2);
-        // Labels are rendered at dispatch time...
-        assert_eq!(rendered.actions[0].label.as_str(), "Open front");
-        // ...action payloads stay raw (templates intact) for click time.
-        match &rendered.actions[0].action {
-            Action::Url(UrlAction { url }) => {
-                assert_eq!(url, &tmpl("https://ex.com/{{ camera }}"))
+                _ => panic!("expected Url"),
             }
-            _ => panic!("expected Url"),
-        }
-        assert_eq!(rendered.actions[1].label.as_str(), "Play");
-        match &rendered.actions[1].action {
-            Action::Command(cmd) => {
-                assert_eq!(cmd.command, "mpv");
-                assert_eq!(cmd.args, vec![tmpl("{{ camera }}.m3u8")]);
+            assert_eq!(rendered.actions[1].label.as_str(), "Play");
+            match &rendered.actions[1].action {
+                Action::Command(cmd) => {
+                    assert_eq!(cmd.command, "mpv");
+                    assert_eq!(cmd.args, vec![tmpl("{{ camera }}.m3u8")]);
+                }
+                _ => panic!("expected Command"),
             }
-            _ => panic!("expected Command"),
+        }
+
+        #[test]
+        fn test_render_app_name_and_icon_defaults() {
+            let env = Environment::new();
+            let ctx = render_ctx("{}");
+
+            let topic = Topic {
+                pattern: "frigate/events".into(),
+                title: tmpl("T"),
+                body: tmpl("B"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).unwrap();
+            assert_eq!(rendered.app_name.as_str(), "mqtt2dbus");
+            assert_eq!(rendered.icon.as_str(), "");
+        }
+
+        #[test]
+        fn test_render_app_name_and_icon_custom() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"camera": "front_door"}"#);
+
+            let topic = Topic {
+                pattern: "frigate/events".into(),
+                title: tmpl("T"),
+                body: tmpl("B"),
+                image: None,
+                actions: Vec::new(),
+                app_name: Some(tmpl("Frigate {{ camera }}")),
+                icon: Some(tmpl("video-camera")),
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).unwrap();
+            assert_eq!(rendered.app_name.as_str(), "Frigate front_door");
+            assert_eq!(rendered.icon.as_str(), "video-camera");
         }
     }
 
-    #[test]
-    fn test_url_scheme_http_allowed() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{}"#);
-        let action = Action::Url(UrlAction {
-            url: tmpl("http://example.com"),
-        });
-        let rendered = action.to_executable(&env, &ctx).unwrap();
-        match rendered {
-            ExecutableAction::Url(url) => assert_eq!(url.as_str(), "http://example.com"),
-            _ => panic!("expected Url variant"),
-        }
-    }
+    mod actions {
+        use super::*;
 
-    #[test]
-    fn test_url_scheme_https_allowed() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{}"#);
-        let action = Action::Url(UrlAction {
-            url: tmpl("https://example.com"),
-        });
-        let rendered = action.to_executable(&env, &ctx).unwrap();
-        match rendered {
-            ExecutableAction::Url(url) => assert_eq!(url.as_str(), "https://example.com"),
-            _ => panic!("expected Url variant"),
-        }
-    }
+        #[test]
+        fn test_render_labeled_action() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
-    #[test]
-    fn test_url_scheme_file_rejected() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{}"#);
-        let action = Action::Url(UrlAction {
-            url: tmpl("file:///etc/passwd"),
-        });
-        assert!(action.to_executable(&env, &ctx).is_err());
-    }
-
-    #[test]
-    fn test_url_scheme_custom_app_rejected() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{}"#);
-        let action = Action::Url(UrlAction {
-            url: tmpl("myapp://open/something"),
-        });
-        assert!(action.to_executable(&env, &ctx).is_err());
-    }
-
-    #[test]
-    fn test_url_scheme_payload_controlled_rejected() {
-        // Simulates a compromised publisher injecting a file:// URL via template
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
-        let action = Action::Url(UrlAction {
-            url: tmpl("{{ url }}"),
-        });
-        assert!(action.to_executable(&env, &ctx).is_err());
-    }
-
-    #[test]
-    fn test_url_scheme_invalid_url_rejected() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{}"#);
-        let action = Action::Url(UrlAction {
-            url: tmpl("not a url"),
-        });
-        assert!(action.to_executable(&env, &ctx).is_err());
-    }
-
-    #[test]
-    fn test_render_topic_with_invalid_command_fails_at_click_time() {
-        let env = Environment::new();
-        let ctx = render_ctx("{}");
-
-        let topic = Topic {
-            pattern: "test".into(),
-            title: tmpl("T"),
-            body: tmpl("B"),
-            image: None,
-            actions: vec![LabeledAction {
-                label: tmpl("Bad"),
-                config: Action::Command(CommandAction {
-                    command: String::new(), // empty → invalid
-                    args: vec![],
-                }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
-
-        // Dispatch-time rendering no longer validates action payloads...
-        let rendered = topic.render(&env, &ctx).expect("render should succeed");
-        // ...the invalid command only fails when the action is executed.
-        let err = rendered.actions[0]
-            .action
-            .to_executable(&env, &ctx)
-            .expect_err("click-time validation should reject the empty command");
-        assert!(err.to_string().contains("must not be empty"));
-    }
-
-    #[test]
-    fn test_payload_controlled_file_url_passes_render_rejected_at_click() {
-        // A compromised publisher injects a file:// URL via the payload.
-        // Dispatch-time rendering keeps the template verbatim; the scheme
-        // allow-list only applies when the action is rendered at click time.
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
-
-        let topic = Topic {
-            pattern: "test".into(),
-            title: tmpl("T"),
-            body: tmpl("B"),
-            image: None,
-            actions: vec![LabeledAction {
-                label: tmpl("Open"),
+            let labeled = LabeledAction {
+                label: tmpl("Open {{ camera_name }}"),
                 config: Action::Url(UrlAction {
-                    url: tmpl("{{ url }}"),
+                    url: tmpl("https://example.com/{{ camera_name }}"),
                 }),
-            }],
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
+            };
 
-        let rendered = topic.render(&env, &ctx).expect("render should succeed");
-        let action = &rendered.actions[0].action;
-        assert!(
-            action.to_executable(&env, &ctx).is_err(),
-            "click-time validation should reject the file:// URL"
-        );
+            let label = labeled.render_label(&env, &ctx).unwrap();
+            assert_eq!(label.as_str(), "Open front_door");
+            // The action config is untouched by label rendering.
+            match &labeled.config {
+                Action::Url(UrlAction { url }) => {
+                    assert_eq!(url, &tmpl("https://example.com/{{ camera_name }}"))
+                }
+                _ => panic!("expected an Action::Url"),
+            }
+        }
+
+        #[test]
+        fn test_render_action_command_renders_args() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+
+            let action = Action::Command(CommandAction {
+                command: "mpv".to_string(),
+                args: vec![
+                    tmpl("{{ camera_name }}/index.m3u8"),
+                    tmpl("--gpu-api=opengl"),
+                ],
+            });
+
+            let rendered = action.to_executable(&env, &ctx).unwrap();
+            match rendered {
+                ExecutableAction::Command(ExecutableCommandAction { command, args }) => {
+                    assert_eq!(command, "mpv");
+                    assert_eq!(args.len(), 2);
+                    assert_eq!(args[0].as_str(), "front_door/index.m3u8");
+                    assert_eq!(args[1].as_str(), "--gpu-api=opengl");
+                }
+                _ => panic!("expected an ExecutableAction::Command"),
+            }
+        }
+
+        #[test]
+        fn test_render_action_command_does_not_render_command_field() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"camera_name": "evil"}"#);
+            let action = Action::Command(CommandAction {
+                command: "{{ camera_name }}".to_string(), // would be dangerous if rendered
+                args: vec![],
+            });
+            let rendered = action.to_executable(&env, &ctx).unwrap();
+            match rendered {
+                ExecutableAction::Command(ExecutableCommandAction { command, .. }) => {
+                    assert_eq!(command, "{{ camera_name }}"); // must remain unrendered
+                }
+                _ => panic!("expected an ExecutableAction::Command"),
+            }
+        }
+
+        #[test]
+        fn test_render_action_url() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
+
+            let action = Action::Url(UrlAction {
+                url: tmpl("https://example.com/{{ camera_name }}"),
+            });
+
+            let rendered = action.to_executable(&env, &ctx).unwrap();
+            match rendered {
+                ExecutableAction::Url(url) => {
+                    assert_eq!(url.as_str(), "https://example.com/front_door")
+                }
+                _ => panic!("expected an ExecutableAction::Url"),
+            }
+        }
+
+        #[test]
+        fn test_executable_command_new_rejects_empty() {
+            let err = ExecutableCommandAction::new(String::new(), vec![]).unwrap_err();
+            assert!(err.contains("must not be empty"));
+        }
+
+        #[test]
+        fn test_executable_command_new_rejects_null_byte_in_command() {
+            let err = ExecutableCommandAction::new("bad\0cmd".into(), vec![]).unwrap_err();
+            assert!(err.contains("null byte"));
+        }
+
+        #[test]
+        fn test_executable_command_new_rejects_null_byte_in_arg() {
+            let err = ExecutableCommandAction::new("ok".into(), vec![Rendered::literal("a\0b")])
+                .unwrap_err();
+            assert!(err.contains("null byte"));
+        }
+
+        #[test]
+        fn test_executable_command_new_rejects_long_command() {
+            let long = "x".repeat(MAX_COMMAND_LEN + 1);
+            let err = ExecutableCommandAction::new(long, vec![]).unwrap_err();
+            assert!(err.contains("max"));
+        }
+
+        #[test]
+        fn test_executable_command_new_rejects_long_arg() {
+            let long = "x".repeat(MAX_COMMAND_LEN + 1);
+            let err = ExecutableCommandAction::new("ok".into(), vec![Rendered::literal(long)])
+                .unwrap_err();
+            assert!(err.contains("max"));
+        }
+
+        #[test]
+        fn test_executable_command_new_accepts_valid() {
+            let exec =
+                ExecutableCommandAction::new("mpv".into(), vec![Rendered::literal("-q")]).unwrap();
+            assert_eq!(exec.command, "mpv");
+            assert_eq!(exec.args, vec![Rendered::literal("-q")]);
+        }
+
+        #[test]
+        fn test_url_scheme_http_allowed() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{}"#);
+            let action = Action::Url(UrlAction {
+                url: tmpl("http://example.com"),
+            });
+            let rendered = action.to_executable(&env, &ctx).unwrap();
+            match rendered {
+                ExecutableAction::Url(url) => assert_eq!(url.as_str(), "http://example.com"),
+                _ => panic!("expected Url variant"),
+            }
+        }
+
+        #[test]
+        fn test_url_scheme_https_allowed() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{}"#);
+            let action = Action::Url(UrlAction {
+                url: tmpl("https://example.com"),
+            });
+            let rendered = action.to_executable(&env, &ctx).unwrap();
+            match rendered {
+                ExecutableAction::Url(url) => assert_eq!(url.as_str(), "https://example.com"),
+                _ => panic!("expected Url variant"),
+            }
+        }
+
+        #[test]
+        fn test_url_scheme_file_rejected() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{}"#);
+            let action = Action::Url(UrlAction {
+                url: tmpl("file:///etc/passwd"),
+            });
+            assert!(action.to_executable(&env, &ctx).is_err());
+        }
+
+        #[test]
+        fn test_url_scheme_custom_app_rejected() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{}"#);
+            let action = Action::Url(UrlAction {
+                url: tmpl("myapp://open/something"),
+            });
+            assert!(action.to_executable(&env, &ctx).is_err());
+        }
+
+        #[test]
+        fn test_url_scheme_payload_controlled_rejected() {
+            // Simulates a compromised publisher injecting a file:// URL via template
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
+            let action = Action::Url(UrlAction {
+                url: tmpl("{{ url }}"),
+            });
+            assert!(action.to_executable(&env, &ctx).is_err());
+        }
+
+        #[test]
+        fn test_url_scheme_invalid_url_rejected() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{}"#);
+            let action = Action::Url(UrlAction {
+                url: tmpl("not a url"),
+            });
+            assert!(action.to_executable(&env, &ctx).is_err());
+        }
+
+        #[test]
+        fn test_render_topic_with_invalid_command_fails_at_click_time() {
+            let env = Environment::new();
+            let ctx = render_ctx("{}");
+
+            let topic = Topic {
+                pattern: "test".into(),
+                title: tmpl("T"),
+                body: tmpl("B"),
+                image: None,
+                actions: vec![LabeledAction {
+                    label: tmpl("Bad"),
+                    config: Action::Command(CommandAction {
+                        command: String::new(), // empty → invalid
+                        args: vec![],
+                    }),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            // Dispatch-time rendering no longer validates action payloads...
+            let rendered = topic.render(&env, &ctx).expect("render should succeed");
+            // ...the invalid command only fails when the action is executed.
+            let err = rendered.actions[0]
+                .action
+                .to_executable(&env, &ctx)
+                .expect_err("click-time validation should reject the empty command");
+            assert!(err.to_string().contains("must not be empty"));
+        }
+
+        #[test]
+        fn test_payload_controlled_file_url_passes_render_rejected_at_click() {
+            // A compromised publisher injects a file:// URL via the payload.
+            // Dispatch-time rendering keeps the template verbatim; the scheme
+            // allow-list only applies when the action is rendered at click time.
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
+
+            let topic = Topic {
+                pattern: "test".into(),
+                title: tmpl("T"),
+                body: tmpl("B"),
+                image: None,
+                actions: vec![LabeledAction {
+                    label: tmpl("Open"),
+                    config: Action::Url(UrlAction {
+                        url: tmpl("{{ url }}"),
+                    }),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).expect("render should succeed");
+            let action = &rendered.actions[0].action;
+            assert!(
+                action.to_executable(&env, &ctx).is_err(),
+                "click-time validation should reject the file:// URL"
+            );
+        }
     }
 
-    #[test]
-    fn test_render_app_name_and_icon_defaults() {
-        let env = Environment::new();
-        let ctx = render_ctx("{}");
+    mod environments {
+        use super::*;
 
-        let topic = Topic {
-            pattern: "frigate/events".into(),
-            title: tmpl("T"),
-            body: tmpl("B"),
-            image: None,
-            actions: Vec::new(),
-            app_name: None,
-            icon: None,
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
+        #[test]
+        fn test_render_env_function_resolves_var() {
+            let env = test_env(&[("MY_VAR", "render_value")]);
+            let ctx = render_ctx("{}");
 
-        let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.app_name.as_str(), "mqtt2dbus");
-        assert_eq!(rendered.icon.as_str(), "");
-    }
+            let topic = Topic {
+                pattern: "t".into(),
+                title: tmpl("{{ env('MY_VAR') }}"),
+                body: tmpl("b"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
 
-    #[test]
-    fn test_render_app_name_and_icon_custom() {
-        let env = Environment::new();
-        let ctx = render_ctx(r#"{"camera": "front_door"}"#);
+            let rendered = topic.render(&env, &ctx).unwrap();
+            assert_eq!(rendered.title.as_str(), "render_value");
+        }
 
-        let topic = Topic {
-            pattern: "frigate/events".into(),
-            title: tmpl("T"),
-            body: tmpl("B"),
-            image: None,
-            actions: Vec::new(),
-            app_name: Some(tmpl("Frigate {{ camera }}")),
-            icon: Some(tmpl("video-camera")),
-            event_key: None,
-            renotify_on: Vec::new(),
-            retain: None,
-        };
+        #[test]
+        fn test_render_env_function_missing_var_empty() {
+            let env = test_env(&[]);
+            let ctx = render_ctx("{}");
 
-        let rendered = topic.render(&env, &ctx).unwrap();
-        assert_eq!(rendered.app_name.as_str(), "Frigate front_door");
-        assert_eq!(rendered.icon.as_str(), "video-camera");
+            let topic = Topic {
+                pattern: "t".into(),
+                title: tmpl("[{{ env('DOES_NOT_EXIST') }}]"),
+                body: tmpl("b"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).unwrap();
+            // Missing var → UNDEFINED → renders as empty string.
+            assert_eq!(rendered.title.as_str(), "[]");
+        }
+
+        #[test]
+        fn test_render_env_function_no_recursion() {
+            let env = test_env(&[("RECUR", "{{ env('OTHER') }}")]);
+            let ctx = render_ctx("{}");
+
+            let topic = Topic {
+                pattern: "t".into(),
+                title: tmpl("{{ env('RECUR') }}"),
+                body: tmpl("b"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).unwrap();
+            // The function returns the raw string; it is NOT re-parsed as a template.
+            assert_eq!(rendered.title.as_str(), "{{ env('OTHER') }}");
+        }
+
+        #[test]
+        fn test_render_read_function_reads_file() {
+            let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+            use std::io::Write;
+            file.write_all(b"my_secret_value\n")
+                .expect("failed to write temp file");
+
+            let env = test_env_with_read();
+            let ctx = render_ctx("{}");
+
+            let topic = Topic {
+                pattern: "t".into(),
+                title: tmpl(&format!("{{{{ read('{}') }}}}", file.path().display())),
+                body: tmpl("b"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).unwrap();
+            // Trailing newline is trimmed.
+            assert_eq!(rendered.title.as_str(), "my_secret_value");
+        }
+
+        #[test]
+        fn test_render_read_function_missing_file_empty() {
+            // Create a temp file then delete it, leaving a unique non-existent path.
+            let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
+            let path = temp.path().to_path_buf();
+            std::fs::remove_file(&path).expect("failed to remove temp file");
+
+            let env = test_env_with_read();
+            let ctx = render_ctx("{}");
+
+            let topic = Topic {
+                pattern: "t".into(),
+                title: tmpl(&format!("[{{{{ read('{}') }}}}]", path.display())),
+                body: tmpl("b"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).unwrap();
+            // Missing file → UNDEFINED → renders as empty string.
+            assert_eq!(rendered.title.as_str(), "[]");
+        }
+
+        #[test]
+        fn test_render_read_function_trims_trailing_newline() {
+            let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+            use std::io::Write;
+            file.write_all(b"line1\nline2\n")
+                .expect("failed to write temp file");
+
+            let env = test_env_with_read();
+            let ctx = render_ctx("{}");
+
+            let topic = Topic {
+                pattern: "t".into(),
+                title: tmpl(&format!("[{{{{ read('{}') }}}}]", file.path().display())),
+                body: tmpl("b"),
+                image: None,
+                actions: Vec::new(),
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            };
+
+            let rendered = topic.render(&env, &ctx).unwrap();
+            // Only the final trailing newline is trimmed; internal newlines preserved.
+            assert_eq!(rendered.title.as_str(), "[line1\nline2]");
+        }
+
+        #[test]
+        fn test_message_environment_has_env_but_not_read() {
+            let env = build_message_environment();
+            let ctx = render_ctx("{}");
+
+            // env() is registered: rendering succeeds (undefined renders empty).
+            assert!(env.render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx).is_ok());
+            // read() is not: calling an unknown function is a render error.
+            let err = env
+                .render_str("{{ read('/etc/hostname') }}", &ctx)
+                .expect_err("read() must not be callable in the message environment");
+            assert!(err.to_string().contains("unknown"), "got: {err}");
+        }
+
+        #[test]
+        fn test_load_environment_has_env_and_read() {
+            let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+            use std::io::Write;
+            file.write_all(b"load-secret\n")
+                .expect("failed to write temp file");
+
+            let env = build_load_environment();
+            let ctx = render_ctx("{}");
+
+            assert!(env.render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx).is_ok());
+            assert_eq!(
+                env.render_str(
+                    &format!("{{{{ read('{}') }}}}", file.path().display()),
+                    &ctx
+                )
+                .unwrap(),
+                "load-secret"
+            );
+        }
+
+        #[test]
+        fn test_load_environment_reads_file_via_template_render() {
+            // End-to-end load-time path: a Template rendered through the load
+            // environment picks up the file contents.
+            let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+            use std::io::Write;
+            file.write_all(b"secret-from-file\n")
+                .expect("failed to write temp file");
+
+            let env = build_load_environment();
+            let ctx = render_ctx("{}");
+            let template = tmpl(&format!("{{{{ read('{}') }}}}", file.path().display()));
+            let rendered = template.render(&env, &ctx).unwrap();
+            assert_eq!(rendered.as_str(), "secret-from-file");
+        }
     }
 }
