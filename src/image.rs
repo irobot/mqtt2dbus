@@ -17,6 +17,15 @@ const MAX_PIXELS: u64 = 50_000_000; // ~50 MP
 /// Maximum longest-side dimension (in pixels) for notification images.
 /// Images larger than this are downscaled to fit, preserving aspect ratio.
 const MAX_IMAGE_DIMENSION: u32 = 256;
+/// Maximum per-side dimension (in pixels) accepted by the decoder.
+/// 4K camera snapshots (3840x2160) fit, while header-declared bombs such as
+/// 20000x20000 are rejected before their pixel data is allocated.
+const MAX_DECODE_DIMENSION: u32 = 10_000;
+/// Maximum decoder allocation in bytes (64 MiB, roughly 16.7 MP of RGBA).
+/// Notification images are downscaled to 256 px anyway, so this is far above
+/// legitimate sources; combined with the dispatch concurrency cap in
+/// `main.rs` it bounds worst-case concurrent decode memory.
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, OwnedValue, Type, Serialize, Deserialize)]
 pub struct ImageData {
@@ -34,7 +43,8 @@ pub struct ImageData {
 /// Returns `Ok(None)` if neither dimension exceeds `MAX_IMAGE_DIMENSION` (no resize needed).
 /// Returns `Err` if the image area exceeds `MAX_PIXELS` (decompression bomb guard).
 fn resize_target(width: u32, height: u32) -> Result<Option<(u32, u32)>> {
-    // Guard against decompression bomb before allocating RGBA buffer
+    // Allocation during decode is bounded by the decoder limits in
+    // decode_image(); this is a post-decode pixel-count guard.
     if (width as u64) * (height as u64) > MAX_PIXELS {
         anyhow::bail!("image dimensions too large ({width}x{height}, max {MAX_PIXELS} pixels)");
     }
@@ -98,8 +108,8 @@ pub async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<Im
     }
 
     // Decode and convert to RGBA
-    let img = image::load_from_memory(&body)
-        .with_context(|| format!("failed to decode image from {url_str}"))?;
+    let img =
+        decode_image(&body).with_context(|| format!("failed to decode image from {url_str}"))?;
 
     let rgba = if let Some((new_w, new_h)) =
         resize_target(img.width(), img.height()).with_context(|| format!("image url: {url_str}"))?
@@ -133,9 +143,102 @@ pub async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<Im
     })
 }
 
+/// Decode image bytes with strict decoder resource limits, rejecting
+/// decompression bombs before their pixel data is allocated.
+fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Assemble a PNG chunk with a correct CRC-32 over type + data.
+    fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let mut crc_input = chunk_type.to_vec();
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32fast::hash(&crc_input).to_be_bytes());
+        out
+    }
+
+    /// Build a PNG signature + IHDR chunk (8-bit grayscale) with the given
+    /// declared dimensions. The chunk CRCs are correct, so decoder rejection
+    /// is attributable to the declared dimensions rather than corruption.
+    /// Hand-rolled because bomb fixtures need an IHDR that declares
+    /// dimensions with no matching pixel data; a real encoder would have to
+    /// allocate that data first.
+    fn crafted_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(0); // color type: grayscale
+        ihdr.extend_from_slice(&[0, 0, 0]); // compression, filter, interlace
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        png
+    }
+
+    fn limits_kind(err: &anyhow::Error) -> image::error::LimitErrorKind {
+        let img_err = err
+            .downcast_ref::<image::ImageError>()
+            .expect("expected an image::ImageError");
+        match img_err {
+            image::ImageError::Limits(e) => e.kind(),
+            other => panic!("expected a Limits error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_rejects_dimensions_over_limit() {
+        // 20001x20001 grayscale would decode to ~400 MB; exceeds both
+        // max_image_width and max_image_height, and the PNG decoder checks
+        // header dimensions before allocating pixel data.
+        let png = crafted_png_header(20_001, 20_001);
+        let err = decode_image(&png).unwrap_err();
+        assert_eq!(
+            limits_kind(&err),
+            image::error::LimitErrorKind::DimensionError
+        );
+    }
+
+    #[test]
+    fn decode_rejects_allocation_over_limit() {
+        // 9000x9000 grayscale is within the 10 000 px per-side limit but
+        // declares ~81 MB of decoded pixels, over the 64 MiB allocation cap.
+        // The IDAT payload is never decompressed: the decoder consults the
+        // declared header size before allocating.
+        let mut png = crafted_png_header(9_000, 9_000);
+        png.extend_from_slice(&png_chunk(b"IDAT", &[0u8; 8]));
+        let err = decode_image(&png).unwrap_err();
+        assert_eq!(
+            limits_kind(&err),
+            image::error::LimitErrorKind::InsufficientMemory
+        );
+    }
+
+    #[test]
+    fn decode_accepts_normal_image() {
+        // Positive control: a small image encoded by the crate's own PNG
+        // encoder must pass the decode limits untouched.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(64, 32)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        let img = decode_image(&buf.into_inner()).unwrap();
+        assert_eq!((img.width(), img.height()), (64, 32));
+    }
 
     #[test]
     fn exactly_at_threshold_no_resize() {

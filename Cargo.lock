@@ -1342,6 +1342,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "crc32fast",
  "dirs",
  "futures-util",
  "image",
