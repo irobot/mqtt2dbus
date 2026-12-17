@@ -898,6 +898,7 @@ pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Vec<P
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use std::io::Write;
     use std::path::Path;
@@ -926,313 +927,6 @@ mod tests {
     fn port(v: u16) -> Port {
         Port::try_from(v).expect("test port should be valid")
     }
-
-    // MQTT topic validation
-
-    #[test]
-    fn test_exact_match() {
-        assert!(pat("frigate/events").matches("frigate/events"));
-        assert!(!pat("frigate/events").matches("frigate/other"));
-    }
-
-    #[test]
-    fn test_wildcard_match() {
-        assert!(
-            pat("homeassistant/notifications/#").matches("homeassistant/notifications/kitchen")
-        );
-        assert!(pat("homeassistant/notifications/#").matches("homeassistant/notifications"));
-        assert!(!pat("homeassistant/notifications/#").matches("homeassistant/something/else"));
-    }
-
-    #[test]
-    fn test_wildcard_nested_match() {
-        // `/#` should match all descendants, not just direct children
-        assert!(pat("frigate/events/#").matches("frigate/events/camera1"));
-        assert!(pat("frigate/events/#").matches("frigate/events/camera1/subdir"));
-    }
-
-    #[test]
-    fn test_wildcard_prefix_boundary() {
-        // Must not match similarly-prefixed topics that aren't real children
-        assert!(!pat("frigate/events/#").matches("frigate/events-other"));
-        assert!(!pat("frigate/events/#").matches("frigate"));
-    }
-
-    // Path resolution
-
-    #[test]
-    fn test_resolve_paths_cli_wins_over_env() {
-        let cli = Cli {
-            config_files: vec![PathBuf::from("/cli/a.toml"), PathBuf::from("/cli/b.json")],
-            ..Default::default()
-        };
-        let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()));
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("/cli/a.toml"), PathBuf::from("/cli/b.json")]
-        );
-    }
-
-    #[test]
-    fn test_resolve_paths_env_when_no_cli() {
-        let cli = Cli::default();
-        let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()));
-        assert_eq!(paths, vec![PathBuf::from("/env/config.toml")]);
-    }
-
-    #[test]
-    fn test_resolve_paths_default_when_nothing() {
-        if dirs::config_dir().is_none() {
-            return;
-        }
-        let cli = Cli::default();
-        let paths = resolve_config_paths(&cli, None);
-        assert_eq!(paths.len(), 1);
-        assert!(
-            paths[0].ends_with("mqtt2dbus/config.toml"),
-            "expected default path to end with mqtt2dbus/config.toml, got: {}",
-            paths[0].display()
-        );
-    }
-
-    // Topic deserialization
-    #[test]
-    fn test_topic_parses_match_key() {
-        let raw = r#"
-            match = "frigate/events"
-            title = "Front door"
-            body = "Someone is home"
-        "#;
-        let topic: Topic = toml::from_str(raw).unwrap();
-
-        assert_eq!(topic.pattern.as_str(), "frigate/events");
-        assert_eq!(topic.title, t("Front door"));
-        assert_eq!(topic.body, t("Someone is home"));
-    }
-
-    #[test]
-    fn test_topic_missing_required_fields_error() {
-        let no_match = r#"
-        title = "t"
-        body = "b"
-        "#;
-
-        let no_title = r#"
-        match = "t"
-        body = "b"
-        "#;
-
-        let no_body = r#"
-        match = "t"
-        title = "s"
-        "#;
-
-        assert!(toml::from_str::<Topic>(no_match).is_err());
-        assert!(toml::from_str::<Topic>(no_title).is_err());
-        assert!(toml::from_str::<Topic>(no_body).is_err());
-    }
-
-    #[test]
-    fn test_topic_optional_fields_default() {
-        let raw = r#"
-        match = "a"
-        title = "t"
-        body = "b"
-        "#;
-        let topic: Topic = toml::from_str(raw).unwrap();
-
-        assert!(topic.image.is_none());
-        assert!(topic.actions.is_empty());
-    }
-
-    #[test]
-    fn test_topic_reject_unknown_fields() {
-        let raw = r#"
-        match = "a"
-        title = "t"
-        body = "b"
-        pattern = "e"
-        "#;
-
-        let result = toml::from_str::<Topic>(raw);
-        let err = result.expect_err("unknown field should be rejected by deny_unknown_fields");
-        assert!(
-            err.to_string().contains("pattern"),
-            "error message should mention the unknown field name, got: {err}"
-        );
-    }
-
-    // Event key / renotify / retain fields
-    #[test]
-    fn test_topic_event_fields_parse() {
-        let raw = r#"
-        match = "frigate/events"
-        title = "t"
-        body = "b"
-        event_key = "after.id"
-        renotify_on = ["after.severity"]
-        retain = "first"
-        "#;
-        let topic: Topic = toml::from_str(raw).unwrap();
-
-        assert_eq!(topic.event_key, Some(p("after.id")));
-        assert_eq!(topic.renotify_on, vec![p("after.severity")]);
-        assert_eq!(topic.retain, Some(RetainStrategy::First));
-        assert_eq!(topic.retain_strategy(), RetainStrategy::First);
-
-        let raw_last = r#"
-        match = "frigate/events"
-        title = "t"
-        body = "b"
-        event_key = "after.id"
-        retain = "last"
-        "#;
-        let topic: Topic = toml::from_str(raw_last).unwrap();
-        assert_eq!(topic.retain, Some(RetainStrategy::Last));
-        assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
-    }
-
-    #[test]
-    fn test_topic_event_fields_default() {
-        let raw = r#"
-        match = "a"
-        title = "t"
-        body = "b"
-        "#;
-        let topic: Topic = toml::from_str(raw).unwrap();
-
-        assert_eq!(topic.event_key, None);
-        assert!(topic.renotify_on.is_empty());
-        assert_eq!(topic.retain, None);
-        assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
-    }
-
-    #[test]
-    fn test_retain_strategy_unknown_variant_rejected() {
-        // `merge` is a planned future strategy; it must be rejected today
-        // rather than silently ignored.
-        let raw = r#"
-        match = "a"
-        title = "t"
-        body = "b"
-        event_key = "after.id"
-        retain = "merge"
-        "#;
-        let err =
-            toml::from_str::<Topic>(raw).expect_err("unknown retain strategy should be rejected");
-        assert!(
-            err.to_string().contains("merge"),
-            "error should mention the unknown variant, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_topic_event_field_typo_rejected() {
-        let raw = r#"
-        match = "a"
-        title = "t"
-        body = "b"
-        eventkey = "after.id"
-        "#;
-        let err = toml::from_str::<Topic>(raw)
-            .expect_err("typo'd field should be rejected by deny_unknown_fields");
-        assert!(
-            err.to_string().contains("eventkey"),
-            "error should mention the unknown field name, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_renotify_on_without_event_key_rejected_at_load() -> Result<()> {
-        let path = write_temp_config(
-            "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nrenotify_on = [\"after.severity\"]\n",
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("renotify_on without event_key should fail to load");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("renotify_on") && chain.contains("event_key"),
-            "error should mention both fields, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_retain_without_event_key_rejected_at_load() -> Result<()> {
-        let path = write_temp_config(
-            "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nretain = \"first\"\n",
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("retain without event_key should fail to load");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("retain") && chain.contains("event_key"),
-            "error should mention both fields, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_invalid_event_paths_rejected_at_load() -> Result<()> {
-        for bad_path in ["", "a..b", "a[x]", "a[0][1]"] {
-            let topic_toml = format!(
-                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = {bad_path:?}\n"
-            );
-            let path = write_temp_config(&topic_toml);
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-                .expect_err("invalid event_key path should fail to load");
-            let chain = err_chain(&err);
-            assert!(
-                chain.contains("event_key"),
-                "error should mention the offending field, got: {chain}"
-            );
-
-            let topic_toml = format!(
-                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = \"after.id\"\nrenotify_on = [{bad_path:?}]\n"
-            );
-            let path = write_temp_config(&topic_toml);
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-                .expect_err("invalid renotify_on path should fail to load");
-            let chain = err_chain(&err);
-            assert!(
-                chain.contains("renotify_on"),
-                "error should mention the offending field, got: {chain}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_valid_event_fields_load() -> Result<()> {
-        let path = write_temp_config(
-            "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = \"after.data.detections[0]\"\nrenotify_on = [\"after.severity\", \"after.end_time\"]\nretain = \"last\"\n",
-        );
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-
-        let topic = &config.topics[0];
-        assert_eq!(topic.event_key, Some(p("after.data.detections[0]")));
-        assert_eq!(
-            topic.renotify_on,
-            vec![p("after.severity"), p("after.end_time")]
-        );
-        assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
-        Ok(())
-    }
-
-    // Config deserialization
-
-    const VALID_CONFIG: &str = r#"
-        [settings]
-        camera = "front_door"
-
-        [[topics]]
-        match = "frigate/events"
-        title = "Front door event"
-        body = "Someone is at the front door"
-
-        [mqtt]
-        host = "localhost"
-    "#;
 
     /// Format an error with its full cause chain. `Display` on an anyhow
     /// error shows only the outermost context, hiding the underlying
@@ -1272,138 +966,510 @@ mod tests {
         file
     }
 
-    #[test]
-    fn test_load_valid_config() -> Result<()> {
-        let path = write_temp_config(VALID_CONFIG);
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-
-        assert_eq!(rstr(&config.mqtt.host), Some("localhost"));
-        assert_eq!(config.mqtt.port, None);
-        assert_eq!(
-            config.settings.get("camera"),
-            Some(&serde_json::json!("front_door"))
-        );
-        assert_eq!(config.topics.len(), 1);
-        assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
-        Ok(())
+    /// Build a minijinja Environment with an `env()` function backed by
+    /// the provided map — no global process env involved.
+    fn test_env(vars: &[(&str, &str)]) -> Environment<'static> {
+        let map: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut env = Environment::new();
+        env.add_function("env", move |name: String| -> Value {
+            map.get(name.as_str())
+                .map(Value::from)
+                .unwrap_or(Value::UNDEFINED)
+        });
+        env
     }
 
-    #[test]
-    fn test_load_missing_file() -> Result<()> {
-        let temp = write_temp_config("");
-        let path = temp.path().to_path_buf();
-        std::fs::remove_file(&path).expect("failed to remove temp file");
+    const VALID_CONFIG: &str = r#"
+        [settings]
+        camera = "front_door"
 
-        let err = load_config_files(&[path], &Environment::new())
-            .expect_err("missing file should fail to load");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("failed to read config file"),
-            "expected a file-read error, got: {chain}"
-        );
-        Ok(())
+        [[topics]]
+        match = "frigate/events"
+        title = "Front door event"
+        body = "Someone is at the front door"
+
+        [mqtt]
+        host = "localhost"
+    "#;
+
+    const VALID_JSON_CONFIG: &str = r#"{
+        "settings": {"camera": "front_door"},
+        "topics": [{"match": "frigate/events", "title": "Front door event", "body": "Someone is at the front door"}],
+        "mqtt": {"host": "localhost"}
+    }"#;
+
+    const TOPICS_ONLY_JSON: &str = r#"{
+        "topics": [{"match": "frigate/events", "title": "Front door event", "body": "Someone is at the front door"}]
+    }"#;
+
+    mod patterns {
+        use super::*;
+
+        #[test]
+        fn test_exact_match() {
+            assert!(pat("frigate/events").matches("frigate/events"));
+            assert!(!pat("frigate/events").matches("frigate/other"));
+        }
+
+        #[test]
+        fn test_wildcard_match() {
+            assert!(
+                pat("homeassistant/notifications/#").matches("homeassistant/notifications/kitchen")
+            );
+            assert!(pat("homeassistant/notifications/#").matches("homeassistant/notifications"));
+            assert!(!pat("homeassistant/notifications/#").matches("homeassistant/something/else"));
+        }
+
+        #[test]
+        fn test_wildcard_nested_match() {
+            // `/#` should match all descendants, not just direct children
+            assert!(pat("frigate/events/#").matches("frigate/events/camera1"));
+            assert!(pat("frigate/events/#").matches("frigate/events/camera1/subdir"));
+        }
+
+        #[test]
+        fn test_wildcard_prefix_boundary() {
+            // Must not match similarly-prefixed topics that aren't real children
+            assert!(!pat("frigate/events/#").matches("frigate/events-other"));
+            assert!(!pat("frigate/events/#").matches("frigate"));
+        }
+
+        #[test]
+        fn test_validate_pattern_exact_ok() {
+            assert!(validate_topic_pattern(&pat("frigate/events")).is_ok());
+            assert!(validate_topic_pattern(&pat("a/b/c")).is_ok());
+            assert!(validate_topic_pattern(&pat("single")).is_ok());
+        }
+
+        #[test]
+        fn test_validate_pattern_trailing_hash_ok() {
+            assert!(validate_topic_pattern(&pat("frigate/#")).is_ok());
+            assert!(validate_topic_pattern(&pat("a/b/c/#")).is_ok());
+        }
+
+        #[test]
+        fn test_validate_pattern_plus_rejected() {
+            assert!(validate_topic_pattern(&pat("frigate/+")).is_err());
+            assert!(validate_topic_pattern(&pat("+/events")).is_err());
+            assert!(validate_topic_pattern(&pat("a/+/c")).is_err());
+        }
+
+        #[test]
+        fn test_validate_pattern_bare_hash_rejected() {
+            assert!(validate_topic_pattern(&pat("#")).is_err());
+        }
+
+        #[test]
+        fn test_validate_pattern_mid_hash_rejected() {
+            assert!(validate_topic_pattern(&pat("frigate/#/events")).is_err());
+            assert!(validate_topic_pattern(&pat("#/frigate/events")).is_err());
+        }
+
+        #[test]
+        fn test_validate_pattern_multiple_hash_rejected() {
+            assert!(validate_topic_pattern(&pat("a/#/b/#")).is_err());
+            assert!(validate_topic_pattern(&pat("#/#")).is_err());
+        }
+
+        #[test]
+        fn test_load_rejects_plus_wildcard() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [settings]
+
+                [[topics]]
+                match = "frigate/+"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("pattern with '+' should be rejected at load time");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("unsupported wildcard '+"),
+                "error should mention the unsupported '+', got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_rejects_bare_hash() -> Result<()> {
+            let path = write_temp_config(
+                r##"
+                [settings]
+
+                [[topics]]
+                match = "#"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+            "##,
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("bare '#' pattern should be rejected at load time");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("'#' in an unsupported position"),
+                "error should mention unsupported '#', got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_rejects_mid_pattern_hash() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [settings]
+
+                [[topics]]
+                match = "frigate/#/events"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("mid-pattern '#' should be rejected at load time");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("'#' in an unsupported position"),
+                "error should mention unsupported '#', got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_accepts_trailing_hash() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [settings]
+
+                [[topics]]
+                match = "frigate/events/#"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            assert_eq!(config.topics[0].pattern.as_str(), "frigate/events/#");
+            Ok(())
+        }
     }
 
-    #[test]
-    fn test_load_invalid_toml() -> Result<()> {
-        let path = write_temp_config("this is {{{ not valid toml");
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("invalid TOML should fail to load");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("failed to parse TOML config"),
-            "expected a TOML parse error, got: {chain}"
-        );
-        Ok(())
+    mod topics {
+        use super::*;
+
+        #[test]
+        fn test_topic_parses_match_key() {
+            let raw = r#"
+            match = "frigate/events"
+            title = "Front door"
+            body = "Someone is home"
+        "#;
+            let topic: Topic = toml::from_str(raw).unwrap();
+
+            assert_eq!(topic.pattern.as_str(), "frigate/events");
+            assert_eq!(topic.title, t("Front door"));
+            assert_eq!(topic.body, t("Someone is home"));
+        }
+
+        #[test]
+        fn test_topic_missing_required_fields_error() {
+            let no_match = r#"
+        title = "t"
+        body = "b"
+        "#;
+
+            let no_title = r#"
+        match = "t"
+        body = "b"
+        "#;
+
+            let no_body = r#"
+        match = "t"
+        title = "s"
+        "#;
+
+            assert!(toml::from_str::<Topic>(no_match).is_err());
+            assert!(toml::from_str::<Topic>(no_title).is_err());
+            assert!(toml::from_str::<Topic>(no_body).is_err());
+        }
+
+        #[test]
+        fn test_topic_optional_fields_default() {
+            let raw = r#"
+        match = "a"
+        title = "t"
+        body = "b"
+        "#;
+            let topic: Topic = toml::from_str(raw).unwrap();
+
+            assert!(topic.image.is_none());
+            assert!(topic.actions.is_empty());
+        }
+
+        #[test]
+        fn test_topic_reject_unknown_fields() {
+            let raw = r#"
+        match = "a"
+        title = "t"
+        body = "b"
+        pattern = "e"
+        "#;
+
+            let result = toml::from_str::<Topic>(raw);
+            let err = result.expect_err("unknown field should be rejected by deny_unknown_fields");
+            assert!(
+                err.to_string().contains("pattern"),
+                "error message should mention the unknown field name, got: {err}"
+            );
+        }
+
+        #[test]
+        fn test_topic_event_fields_parse() {
+            let raw = r#"
+        match = "frigate/events"
+        title = "t"
+        body = "b"
+        event_key = "after.id"
+        renotify_on = ["after.severity"]
+        retain = "first"
+        "#;
+            let topic: Topic = toml::from_str(raw).unwrap();
+
+            assert_eq!(topic.event_key, Some(p("after.id")));
+            assert_eq!(topic.renotify_on, vec![p("after.severity")]);
+            assert_eq!(topic.retain, Some(RetainStrategy::First));
+            assert_eq!(topic.retain_strategy(), RetainStrategy::First);
+
+            let raw_last = r#"
+        match = "frigate/events"
+        title = "t"
+        body = "b"
+        event_key = "after.id"
+        retain = "last"
+        "#;
+            let topic: Topic = toml::from_str(raw_last).unwrap();
+            assert_eq!(topic.retain, Some(RetainStrategy::Last));
+            assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
+        }
+
+        #[test]
+        fn test_topic_event_fields_default() {
+            let raw = r#"
+        match = "a"
+        title = "t"
+        body = "b"
+        "#;
+            let topic: Topic = toml::from_str(raw).unwrap();
+
+            assert_eq!(topic.event_key, None);
+            assert!(topic.renotify_on.is_empty());
+            assert_eq!(topic.retain, None);
+            assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
+        }
+
+        #[test]
+        fn test_retain_strategy_unknown_variant_rejected() {
+            // `merge` is a planned future strategy; it must be rejected today
+            // rather than silently ignored.
+            let raw = r#"
+        match = "a"
+        title = "t"
+        body = "b"
+        event_key = "after.id"
+        retain = "merge"
+        "#;
+            let err = toml::from_str::<Topic>(raw)
+                .expect_err("unknown retain strategy should be rejected");
+            assert!(
+                err.to_string().contains("merge"),
+                "error should mention the unknown variant, got: {err}"
+            );
+        }
+
+        #[test]
+        fn test_topic_event_field_typo_rejected() {
+            let raw = r#"
+        match = "a"
+        title = "t"
+        body = "b"
+        eventkey = "after.id"
+        "#;
+            let err = toml::from_str::<Topic>(raw)
+                .expect_err("typo'd field should be rejected by deny_unknown_fields");
+            assert!(
+                err.to_string().contains("eventkey"),
+                "error should mention the unknown field name, got: {err}"
+            );
+        }
+
+        #[test]
+        fn test_renotify_on_without_event_key_rejected_at_load() -> Result<()> {
+            let path = write_temp_config(
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nrenotify_on = [\"after.severity\"]\n",
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("renotify_on without event_key should fail to load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("renotify_on") && chain.contains("event_key"),
+                "error should mention both fields, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_retain_without_event_key_rejected_at_load() -> Result<()> {
+            let path = write_temp_config(
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nretain = \"first\"\n",
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("retain without event_key should fail to load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("retain") && chain.contains("event_key"),
+                "error should mention both fields, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_invalid_event_paths_rejected_at_load() -> Result<()> {
+            for bad_path in ["", "a..b", "a[x]", "a[0][1]"] {
+                let topic_toml = format!(
+                    "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = {bad_path:?}\n"
+                );
+                let path = write_temp_config(&topic_toml);
+                let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                    .expect_err("invalid event_key path should fail to load");
+                let chain = err_chain(&err);
+                assert!(
+                    chain.contains("event_key"),
+                    "error should mention the offending field, got: {chain}"
+                );
+
+                let topic_toml = format!(
+                    "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = \"after.id\"\nrenotify_on = [{bad_path:?}]\n"
+                );
+                let path = write_temp_config(&topic_toml);
+                let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                    .expect_err("invalid renotify_on path should fail to load");
+                let chain = err_chain(&err);
+                assert!(
+                    chain.contains("renotify_on"),
+                    "error should mention the offending field, got: {chain}"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn test_valid_event_fields_load() -> Result<()> {
+            let path = write_temp_config(
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = \"after.data.detections[0]\"\nrenotify_on = [\"after.severity\", \"after.end_time\"]\nretain = \"last\"\n",
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            let topic = &config.topics[0];
+            assert_eq!(topic.event_key, Some(p("after.data.detections[0]")));
+            assert_eq!(
+                topic.renotify_on,
+                vec![p("after.severity"), p("after.end_time")]
+            );
+            assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
+            Ok(())
+        }
+
+        #[test]
+        fn test_topic_app_name_and_icon_default() {
+            let raw = r#"
+            match = "frigate/events"
+            title = "Front door"
+            body = "Someone is home"
+        "#;
+            let topic: Topic = toml::from_str(raw).unwrap();
+
+            assert!(topic.app_name.is_none());
+            assert!(topic.icon.is_none());
+        }
+
+        #[test]
+        fn test_topic_app_name_and_icon_parsed() {
+            let raw = r#"
+            match = "frigate/events"
+            title = "Front door"
+            body = "Someone is home"
+            app_name = "Frigate"
+            icon = "video-camera"
+        "#;
+            let topic: Topic = toml::from_str(raw).unwrap();
+
+            assert_eq!(topic.app_name, Some(t("Frigate")));
+            assert_eq!(topic.icon, Some(t("video-camera")));
+        }
     }
 
-    #[test]
-    fn test_load_minimal_config_defaults() -> Result<()> {
-        let path = write_temp_config("[settings]\n");
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+    mod actions {
+        use super::*;
 
-        assert!(config.topics.is_empty());
-        assert_eq!(config.mqtt.host, None);
-        assert_eq!(config.mqtt.port, None);
-        Ok(())
-    }
+        #[test]
+        fn test_action_url() {
+            let action: Action = serde_json::from_str(r#"{"url": "https://example.com"}"#).unwrap();
+            let Action::Url(UrlAction { url }) = action else {
+                panic!("expected Action::Url");
+            };
+            assert_eq!(url, t("https://example.com"));
+        }
 
-    #[test]
-    fn test_load_mqtt_without_host_defaults_to_empty() -> Result<()> {
-        let path = write_temp_config("[mqtt]\nport = 1883\n");
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+        #[test]
+        fn test_action_command_with_args() {
+            let action: Action = serde_json::from_str(
+                r#"{"command": "somecommand", "args": ["-e", "display notification"]}"#,
+            )
+            .unwrap();
+            let Action::Command(CommandAction { command, args }) = action else {
+                panic!("expected Action::Command");
+            };
+            assert_eq!(command, "somecommand");
+            assert_eq!(args, vec![t("-e"), t("display notification")]);
+        }
 
-        assert_eq!(config.mqtt.host, None);
-        assert_eq!(config.mqtt.port, Some(port(1883)));
-        Ok(())
-    }
+        #[test]
+        fn test_action_command_without_args() {
+            // Requires #[serde(default)] on args in the Command variant.
+            let action: Action = serde_json::from_str(r#"{"command": "mpv"}"#).unwrap();
+            let Action::Command(CommandAction { command, args }) = action else {
+                panic!("expected Action::Command");
+            };
+            assert_eq!(command, "mpv");
+            assert!(args.is_empty());
+        }
 
-    #[test]
-    fn test_load_topic_missing_required_fields() -> Result<()> {
-        let path = write_temp_config(
-            "[mqtt]\nhost = \"localhost\"\n\n[[topics]]\nmatch = \"frigate/events\"\nbody = \"hello\"\n",
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("topic missing `title` should fail to load");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("failed to parse TOML config"),
-            "expected a TOML parse error, got: {chain}"
-        );
-        assert!(
-            chain.contains("title"),
-            "error should mention the missing `title` field, got: {chain}"
-        );
-        Ok(())
-    }
+        #[test]
+        fn test_action_requires_url_or_command() {
+            let result: Result<Action, _> = serde_json::from_str(r#"{}"#);
+            assert!(result.is_err());
+        }
 
-    // Action parsing
-
-    #[test]
-    fn test_action_url() {
-        let action: Action = serde_json::from_str(r#"{"url": "https://example.com"}"#).unwrap();
-        let Action::Url(UrlAction { url }) = action else {
-            panic!("expected Action::Url");
-        };
-        assert_eq!(url, t("https://example.com"));
-    }
-
-    #[test]
-    fn test_action_command_with_args() {
-        let action: Action = serde_json::from_str(
-            r#"{"command": "somecommand", "args": ["-e", "display notification"]}"#,
-        )
-        .unwrap();
-        let Action::Command(CommandAction { command, args }) = action else {
-            panic!("expected Action::Command");
-        };
-        assert_eq!(command, "somecommand");
-        assert_eq!(args, vec![t("-e"), t("display notification")]);
-    }
-
-    #[test]
-    fn test_action_command_without_args() {
-        // Requires #[serde(default)] on args in the Command variant.
-        let action: Action = serde_json::from_str(r#"{"command": "mpv"}"#).unwrap();
-        let Action::Command(CommandAction { command, args }) = action else {
-            panic!("expected Action::Command");
-        };
-        assert_eq!(command, "mpv");
-        assert!(args.is_empty());
-    }
-
-    #[test]
-    fn test_action_requires_url_or_command() {
-        let result: Result<Action, _> = serde_json::from_str(r#"{}"#);
-        assert!(result.is_err());
-    }
-
-    // Action parsing — TOML (the format real configs use)
-
-    #[test]
-    fn test_load_actions_toml_both_variants() -> Result<()> {
-        let path = write_temp_config(
-            r#"
+        #[test]
+        fn test_load_actions_toml_both_variants() -> Result<()> {
+            let path = write_temp_config(
+                r#"
                 [settings]
                 camera = "front_door"
 
@@ -1424,38 +1490,38 @@ mod tests {
                 [mqtt]
                 host = "localhost"
             "#,
-        );
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.topics.len(), 1);
-        let actions = &config.topics[0].actions;
-        assert_eq!(actions.len(), 2, "expected both actions to parse");
+            assert_eq!(config.topics.len(), 1);
+            let actions = &config.topics[0].actions;
+            assert_eq!(actions.len(), 2, "expected both actions to parse");
 
-        // First action: Url variant.
-        assert_eq!(actions[0].label, t("Open"));
-        match &actions[0].config {
-            Action::Url(UrlAction { url }) => {
-                assert_eq!(url, &t("https://example.com/{{ camera }}"));
+            // First action: Url variant.
+            assert_eq!(actions[0].label, t("Open"));
+            match &actions[0].config {
+                Action::Url(UrlAction { url }) => {
+                    assert_eq!(url, &t("https://example.com/{{ camera }}"));
+                }
+                other => panic!("expected Action::Url for first action, got: {other:?}"),
             }
-            other => panic!("expected Action::Url for first action, got: {other:?}"),
+
+            // Second action: Command variant with args.
+            assert_eq!(actions[1].label, t("Play"));
+            match &actions[1].config {
+                Action::Command(CommandAction { command, args }) => {
+                    assert_eq!(command, "mpv");
+                    assert_eq!(args.as_slice(), [t("{{ camera }}")]);
+                }
+                other => panic!("expected Action::Command for second action, got: {other:?}"),
+            }
+            Ok(())
         }
 
-        // Second action: Command variant with args.
-        assert_eq!(actions[1].label, t("Play"));
-        match &actions[1].config {
-            Action::Command(CommandAction { command, args }) => {
-                assert_eq!(command, "mpv");
-                assert_eq!(args.as_slice(), [t("{{ camera }}")]);
-            }
-            other => panic!("expected Action::Command for second action, got: {other:?}"),
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_action_with_url_and_command_rejected() -> Result<()> {
-        let path = write_temp_config(
-            r#"
+        #[test]
+        fn test_load_action_with_url_and_command_rejected() -> Result<()> {
+            let path = write_temp_config(
+                r#"
                 [settings]
 
                 [[topics]]
@@ -1471,289 +1537,109 @@ mod tests {
                 [mqtt]
                 host = "localhost"
             "#,
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("an action with both `url` and `command` should be rejected");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("failed to parse TOML config"),
-            "expected a TOML parse error, got: {chain}"
-        );
-        Ok(())
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("an action with both `url` and `command` should be rejected");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to parse TOML config"),
+                "expected a TOML parse error, got: {chain}"
+            );
+            Ok(())
+        }
     }
 
-    /// Build a minijinja Environment with an `env()` function backed by
-    /// the provided map — no global process env involved.
-    fn test_env(vars: &[(&str, &str)]) -> Environment<'static> {
-        let map: HashMap<String, String> = vars
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let mut env = Environment::new();
-        env.add_function("env", move |name: String| -> Value {
-            map.get(name.as_str())
-                .map(Value::from)
-                .unwrap_or(Value::UNDEFINED)
-        });
-        env
-    }
+    mod loading {
+        use super::*;
 
-    #[test]
-    fn test_load_resolves_settings_env_refs() -> Result<()> {
-        let path = write_temp_config(
-            r#"
-                [settings]
-                api_key = "{{ env('API_KEY') }}"
-                plain = "no_ref_here"
+        #[test]
+        fn test_load_valid_config() -> Result<()> {
+            let path = write_temp_config(VALID_CONFIG);
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-                [[topics]]
-                match = "t"
-                title = "t"
-                body = "b"
+            assert_eq!(rstr(&config.mqtt.host), Some("localhost"));
+            assert_eq!(config.mqtt.port, None);
+            assert_eq!(
+                config.settings.get("camera"),
+                Some(&serde_json::json!("front_door"))
+            );
+            assert_eq!(config.topics.len(), 1);
+            assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
+            Ok(())
+        }
 
-                [mqtt]
-                host = "localhost"
-            "#,
-        );
-        let env = test_env(&[("API_KEY", "resolved_value")]);
-        let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+        #[test]
+        fn test_load_missing_file() -> Result<()> {
+            let temp = write_temp_config("");
+            let path = temp.path().to_path_buf();
+            std::fs::remove_file(&path).expect("failed to remove temp file");
 
-        assert_eq!(
-            config.settings.get("api_key"),
-            Some(&serde_json::json!("resolved_value"))
-        );
-        assert_eq!(
-            config.settings.get("plain"),
-            Some(&serde_json::json!("no_ref_here"))
-        );
-        Ok(())
-    }
+            let err = load_config_files(&[path], &Environment::new())
+                .expect_err("missing file should fail to load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to read config file"),
+                "expected a file-read error, got: {chain}"
+            );
+            Ok(())
+        }
 
-    #[test]
-    fn test_load_resolves_mqtt_host_env_ref() -> Result<()> {
-        let path = write_temp_config(
-            r#"
-                [settings]
+        #[test]
+        fn test_load_invalid_toml() -> Result<()> {
+            let path = write_temp_config("this is {{{ not valid toml");
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("invalid TOML should fail to load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to parse TOML config"),
+                "expected a TOML parse error, got: {chain}"
+            );
+            Ok(())
+        }
 
-                [[topics]]
-                match = "t"
-                title = "t"
-                body = "b"
+        #[test]
+        fn test_load_minimal_config_defaults() -> Result<()> {
+            let path = write_temp_config("[settings]\n");
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-                [mqtt]
-                host = "{{ env('MQTT_HOST') }}"
-            "#,
-        );
-        let env = test_env(&[("MQTT_HOST", "broker.example.com")]);
-        let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+            assert!(config.topics.is_empty());
+            assert_eq!(config.mqtt.host, None);
+            assert_eq!(config.mqtt.port, None);
+            Ok(())
+        }
 
-        assert_eq!(rstr(&config.mqtt.host), Some("broker.example.com"));
-        Ok(())
-    }
+        #[test]
+        fn test_load_mqtt_without_host_defaults_to_empty() -> Result<()> {
+            let path = write_temp_config("[mqtt]\nport = 1883\n");
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-    #[test]
-    fn test_load_resolves_settings_read_ref_via_load_environment() -> Result<()> {
-        // Integration test for the production `read()` registration: setting
-        // values are rendered through the load environment, which has
-        // `read()` available.
-        let mut secret = tempfile::NamedTempFile::new().expect("failed to create temp file");
-        use std::io::Write;
-        secret
-            .write_all(b"file-secret-value\n")
-            .expect("failed to write temp file");
+            assert_eq!(config.mqtt.host, None);
+            assert_eq!(config.mqtt.port, Some(port(1883)));
+            Ok(())
+        }
 
-        let path = write_temp_config(&format!(
-            r#"
-                [settings]
-                api_key = "{{{{ read('{}') }}}}"
+        #[test]
+        fn test_load_topic_missing_required_fields() -> Result<()> {
+            let path = write_temp_config(
+                "[mqtt]\nhost = \"localhost\"\n\n[[topics]]\nmatch = \"frigate/events\"\nbody = \"hello\"\n",
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("topic missing `title` should fail to load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to parse TOML config"),
+                "expected a TOML parse error, got: {chain}"
+            );
+            assert!(
+                chain.contains("title"),
+                "error should mention the missing `title` field, got: {chain}"
+            );
+            Ok(())
+        }
 
-                [[topics]]
-                match = "t"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-            "#,
-            secret.path().display()
-        ));
-        let env = crate::render::build_load_environment();
-        let config = load_config_files(&[path.path().to_path_buf()], &env)?;
-
-        // Trailing newline is trimmed by the read() registration.
-        assert_eq!(
-            config.settings.get("api_key"),
-            Some(&serde_json::json!("file-secret-value"))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_resolves_mqtt_password_env_ref() -> Result<()> {
-        let path = write_temp_config(
-            r#"
-                [settings]
-
-                [[topics]]
-                match = "t"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-                password = "{{ env('MQTT_PASS') }}"
-            "#,
-        );
-        let env = test_env(&[("MQTT_PASS", "s3cret")]);
-        let config = load_config_files(&[path.path().to_path_buf()], &env)?;
-
-        assert_eq!(rstr(&config.mqtt.password), Some("s3cret"));
-        Ok(())
-    }
-
-    #[test]
-    fn test_topic_app_name_and_icon_default() {
-        let raw = r#"
-            match = "frigate/events"
-            title = "Front door"
-            body = "Someone is home"
-        "#;
-        let topic: Topic = toml::from_str(raw).unwrap();
-
-        assert!(topic.app_name.is_none());
-        assert!(topic.icon.is_none());
-    }
-
-    #[test]
-    fn test_topic_app_name_and_icon_parsed() {
-        let raw = r#"
-            match = "frigate/events"
-            title = "Front door"
-            body = "Someone is home"
-            app_name = "Frigate"
-            icon = "video-camera"
-        "#;
-        let topic: Topic = toml::from_str(raw).unwrap();
-
-        assert_eq!(topic.app_name, Some(t("Frigate")));
-        assert_eq!(topic.icon, Some(t("video-camera")));
-    }
-
-    #[test]
-    fn test_validate_pattern_exact_ok() {
-        assert!(validate_topic_pattern(&pat("frigate/events")).is_ok());
-        assert!(validate_topic_pattern(&pat("a/b/c")).is_ok());
-        assert!(validate_topic_pattern(&pat("single")).is_ok());
-    }
-
-    #[test]
-    fn test_validate_pattern_trailing_hash_ok() {
-        assert!(validate_topic_pattern(&pat("frigate/#")).is_ok());
-        assert!(validate_topic_pattern(&pat("a/b/c/#")).is_ok());
-    }
-
-    #[test]
-    fn test_validate_pattern_plus_rejected() {
-        assert!(validate_topic_pattern(&pat("frigate/+")).is_err());
-        assert!(validate_topic_pattern(&pat("+/events")).is_err());
-        assert!(validate_topic_pattern(&pat("a/+/c")).is_err());
-    }
-
-    #[test]
-    fn test_validate_pattern_bare_hash_rejected() {
-        assert!(validate_topic_pattern(&pat("#")).is_err());
-    }
-
-    #[test]
-    fn test_validate_pattern_mid_hash_rejected() {
-        assert!(validate_topic_pattern(&pat("frigate/#/events")).is_err());
-        assert!(validate_topic_pattern(&pat("#/frigate/events")).is_err());
-    }
-
-    #[test]
-    fn test_validate_pattern_multiple_hash_rejected() {
-        assert!(validate_topic_pattern(&pat("a/#/b/#")).is_err());
-        assert!(validate_topic_pattern(&pat("#/#")).is_err());
-    }
-
-    #[test]
-    fn test_load_rejects_plus_wildcard() -> Result<()> {
-        let path = write_temp_config(
-            r#"
-                [settings]
-
-                [[topics]]
-                match = "frigate/+"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-            "#,
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("pattern with '+' should be rejected at load time");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("unsupported wildcard '+"),
-            "error should mention the unsupported '+', got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_rejects_bare_hash() -> Result<()> {
-        let path = write_temp_config(
-            r##"
-                [settings]
-
-                [[topics]]
-                match = "#"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-            "##,
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("bare '#' pattern should be rejected at load time");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("'#' in an unsupported position"),
-            "error should mention unsupported '#', got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_rejects_mid_pattern_hash() -> Result<()> {
-        let path = write_temp_config(
-            r#"
-                [settings]
-
-                [[topics]]
-                match = "frigate/#/events"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-            "#,
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("mid-pattern '#' should be rejected at load time");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("'#' in an unsupported position"),
-            "error should mention unsupported '#', got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_config_rejects_unknown_top_level_field() {
-        let raw = r#"
+        #[test]
+        fn test_config_rejects_unknown_top_level_field() {
+            let raw = r#"
             [settings]
             camera = "front_door"
 
@@ -1767,17 +1653,17 @@ mod tests {
 
             topcis = []
         "#;
-        let err =
-            toml::from_str::<Config>(raw).expect_err("unknown top-level field should be rejected");
-        assert!(
-            err.to_string().contains("topcis"),
-            "error should mention the unknown field name, got: {err}"
-        );
-    }
+            let err = toml::from_str::<Config>(raw)
+                .expect_err("unknown top-level field should be rejected");
+            assert!(
+                err.to_string().contains("topcis"),
+                "error should mention the unknown field name, got: {err}"
+            );
+        }
 
-    #[test]
-    fn test_mqtt_settings_rejects_unknown_field() {
-        let raw = r#"
+        #[test]
+        fn test_mqtt_settings_rejects_unknown_field() {
+            let raw = r#"
             [settings]
 
             [[topics]]
@@ -1789,17 +1675,18 @@ mod tests {
             host = "localhost"
             keep_alive = 60
         "#;
-        let err = toml::from_str::<Config>(raw).expect_err("unknown mqtt field should be rejected");
-        assert!(
-            err.to_string().contains("keep_alive"),
-            "error should mention the unknown field name, got: {err}"
-        );
-    }
+            let err =
+                toml::from_str::<Config>(raw).expect_err("unknown mqtt field should be rejected");
+            assert!(
+                err.to_string().contains("keep_alive"),
+                "error should mention the unknown field name, got: {err}"
+            );
+        }
 
-    #[test]
-    fn test_load_rejects_unknown_top_level_field() -> Result<()> {
-        let path = write_temp_config(
-            r#"
+        #[test]
+        fn test_load_rejects_unknown_top_level_field() -> Result<()> {
+            let path = write_temp_config(
+                r#"
                 [settings]
                 camera = "front_door"
 
@@ -1813,25 +1700,25 @@ mod tests {
 
                 brocker = "localhost"
             "#,
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("unknown top-level field should be rejected at load time");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("failed to parse TOML config"),
-            "expected a TOML parse error, got: {chain}"
-        );
-        assert!(
-            chain.contains("brocker"),
-            "error should mention the unknown field name, got: {chain}"
-        );
-        Ok(())
-    }
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("unknown top-level field should be rejected at load time");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to parse TOML config"),
+                "expected a TOML parse error, got: {chain}"
+            );
+            assert!(
+                chain.contains("brocker"),
+                "error should mention the unknown field name, got: {chain}"
+            );
+            Ok(())
+        }
 
-    #[test]
-    fn test_load_rejects_unknown_mqtt_field() -> Result<()> {
-        let path = write_temp_config(
-            r#"
+        #[test]
+        fn test_load_rejects_unknown_mqtt_field() -> Result<()> {
+            let path = write_temp_config(
+                r#"
                 [settings]
 
                 [[topics]]
@@ -1843,410 +1730,403 @@ mod tests {
                 host = "localhost"
                 keep_alive = 60
             "#,
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("unknown mqtt field should be rejected at load time");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("failed to parse TOML config"),
-            "expected a TOML parse error, got: {chain}"
-        );
-        assert!(
-            chain.contains("keep_alive"),
-            "error should mention the unknown field name, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_accepts_trailing_hash() -> Result<()> {
-        let path = write_temp_config(
-            r#"
-                [settings]
-
-                [[topics]]
-                match = "frigate/events/#"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-            "#,
-        );
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-        assert_eq!(config.topics[0].pattern.as_str(), "frigate/events/#");
-        Ok(())
-    }
-
-    // JSON config loading
-
-    const VALID_JSON_CONFIG: &str = r#"{
-        "settings": {"camera": "front_door"},
-        "topics": [{"match": "frigate/events", "title": "Front door event", "body": "Someone is at the front door"}],
-        "mqtt": {"host": "localhost"}
-    }"#;
-
-    const TOPICS_ONLY_JSON: &str = r#"{
-        "topics": [{"match": "frigate/events", "title": "Front door event", "body": "Someone is at the front door"}]
-    }"#;
-
-    #[test]
-    fn test_load_json_valid_config() -> Result<()> {
-        let path = write_temp_json_config(VALID_JSON_CONFIG);
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-
-        assert_eq!(rstr(&config.mqtt.host), Some("localhost"));
-        assert_eq!(config.mqtt.port, None);
-        assert_eq!(
-            config.settings.get("camera"),
-            Some(&serde_json::json!("front_door"))
-        );
-        assert_eq!(config.topics.len(), 1);
-        assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_json_topics_only() -> Result<()> {
-        let path = write_temp_json_config(TOPICS_ONLY_JSON);
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-
-        assert_eq!(config.mqtt.host, None);
-        assert_eq!(config.topics.len(), 1);
-        assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
-        assert!(config.settings.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_json_rejects_unknown_fields() -> Result<()> {
-        let path = write_temp_json_config(
-            r#"{"topics": [], "mqtt": {"host": "localhost"}, "unknown_field": 1}"#,
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("unknown field should be rejected");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("failed to parse JSON config"),
-            "expected a JSON parse error, got: {chain}"
-        );
-        assert!(
-            chain.contains("unknown_field"),
-            "error should mention the unknown field name, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_json_action_url() -> Result<()> {
-        let path = write_temp_json_config(
-            r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Open", "url": "https://example.com"}]}], "mqtt": {"host": "localhost"}}"#,
-        );
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-
-        assert_eq!(config.topics[0].actions.len(), 1);
-        assert_eq!(config.topics[0].actions[0].label, t("Open"));
-        match &config.topics[0].actions[0].config {
-            Action::Url(UrlAction { url }) => assert_eq!(url, &t("https://example.com")),
-            other => panic!("expected Action::Url, got: {other:?}"),
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("unknown mqtt field should be rejected at load time");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to parse TOML config"),
+                "expected a TOML parse error, got: {chain}"
+            );
+            assert!(
+                chain.contains("keep_alive"),
+                "error should mention the unknown field name, got: {chain}"
+            );
+            Ok(())
         }
-        Ok(())
-    }
 
-    #[test]
-    fn test_load_json_action_command() -> Result<()> {
-        let path = write_temp_json_config(
-            r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Run", "command": "/bin/echo", "args": ["hi"]}]}], "mqtt": {"host": "localhost"}}"#,
-        );
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+        #[test]
+        fn test_load_json_valid_config() -> Result<()> {
+            let path = write_temp_json_config(VALID_JSON_CONFIG);
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-        assert_eq!(config.topics[0].actions.len(), 1);
-        assert_eq!(config.topics[0].actions[0].label, t("Run"));
-        match &config.topics[0].actions[0].config {
-            Action::Command(CommandAction { command, args }) => {
-                assert_eq!(command, "/bin/echo");
-                assert_eq!(args.as_slice(), [t("hi")]);
+            assert_eq!(rstr(&config.mqtt.host), Some("localhost"));
+            assert_eq!(config.mqtt.port, None);
+            assert_eq!(
+                config.settings.get("camera"),
+                Some(&serde_json::json!("front_door"))
+            );
+            assert_eq!(config.topics.len(), 1);
+            assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_json_topics_only() -> Result<()> {
+            let path = write_temp_json_config(TOPICS_ONLY_JSON);
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            assert_eq!(config.mqtt.host, None);
+            assert_eq!(config.topics.len(), 1);
+            assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
+            assert!(config.settings.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_json_rejects_unknown_fields() -> Result<()> {
+            let path = write_temp_json_config(
+                r#"{"topics": [], "mqtt": {"host": "localhost"}, "unknown_field": 1}"#,
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("unknown field should be rejected");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to parse JSON config"),
+                "expected a JSON parse error, got: {chain}"
+            );
+            assert!(
+                chain.contains("unknown_field"),
+                "error should mention the unknown field name, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_json_action_url() -> Result<()> {
+            let path = write_temp_json_config(
+                r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Open", "url": "https://example.com"}]}], "mqtt": {"host": "localhost"}}"#,
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            assert_eq!(config.topics[0].actions.len(), 1);
+            assert_eq!(config.topics[0].actions[0].label, t("Open"));
+            match &config.topics[0].actions[0].config {
+                Action::Url(UrlAction { url }) => assert_eq!(url, &t("https://example.com")),
+                other => panic!("expected Action::Url, got: {other:?}"),
             }
-            other => panic!("expected Action::Command, got: {other:?}"),
+            Ok(())
         }
-        Ok(())
+
+        #[test]
+        fn test_load_json_action_command() -> Result<()> {
+            let path = write_temp_json_config(
+                r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Run", "command": "/bin/echo", "args": ["hi"]}]}], "mqtt": {"host": "localhost"}}"#,
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            assert_eq!(config.topics[0].actions.len(), 1);
+            assert_eq!(config.topics[0].actions[0].label, t("Run"));
+            match &config.topics[0].actions[0].config {
+                Action::Command(CommandAction { command, args }) => {
+                    assert_eq!(command, "/bin/echo");
+                    assert_eq!(args.as_slice(), [t("hi")]);
+                }
+                other => panic!("expected Action::Command, got: {other:?}"),
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_config_files_no_extension() -> Result<()> {
+            let builder = tempfile::Builder::new();
+            // No suffix — the file has no extension
+            let file = builder.tempfile().expect("failed to create temp file");
+            std::fs::write(file.path(), "[mqtt]\nhost = \"localhost\"\n")?;
+
+            let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
+                .expect_err("no extension should fail");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("has no file extension"),
+                "expected a no-extension error, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_config_files_unsupported_extension() -> Result<()> {
+            let mut builder = tempfile::Builder::new();
+            builder.suffix(".yaml");
+            let file = builder.tempfile().expect("failed to create temp file");
+            std::fs::write(file.path(), "host: localhost\n")?;
+
+            let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
+                .expect_err("unsupported extension should fail");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("unsupported config file extension"),
+                "expected an unsupported-extension error, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_config_files_empty_list() -> Result<()> {
+            let err =
+                load_config_files(&[], &Environment::new()).expect_err("empty list should fail");
+            assert!(err.to_string().contains("no config files specified"));
+            Ok(())
+        }
     }
 
-    // Merge semantics
+    mod merging {
+        use super::*;
 
-    #[test]
-    fn test_merge_settings_union_later_wins() -> Result<()> {
-        let file1 = write_temp_config("[settings]\nkey_a = \"first\"\nshared = \"from_first\"\n");
-        let file2 = write_temp_config("[settings]\nkey_b = \"second\"\nshared = \"from_second\"\n");
+        #[test]
+        fn test_merge_settings_union_later_wins() -> Result<()> {
+            let file1 =
+                write_temp_config("[settings]\nkey_a = \"first\"\nshared = \"from_first\"\n");
+            let file2 =
+                write_temp_config("[settings]\nkey_b = \"second\"\nshared = \"from_second\"\n");
 
-        let config = load_config_files(
-            &[file1.path().to_path_buf(), file2.path().to_path_buf()],
-            &Environment::new(),
-        )?;
+            let config = load_config_files(
+                &[file1.path().to_path_buf(), file2.path().to_path_buf()],
+                &Environment::new(),
+            )?;
 
-        assert_eq!(
-            config.settings.get("key_a"),
-            Some(&serde_json::json!("first"))
-        );
-        assert_eq!(
-            config.settings.get("key_b"),
-            Some(&serde_json::json!("second"))
-        );
-        assert_eq!(
-            config.settings.get("shared"),
-            Some(&serde_json::json!("from_second"))
-        );
-        Ok(())
+            assert_eq!(
+                config.settings.get("key_a"),
+                Some(&serde_json::json!("first"))
+            );
+            assert_eq!(
+                config.settings.get("key_b"),
+                Some(&serde_json::json!("second"))
+            );
+            assert_eq!(
+                config.settings.get("shared"),
+                Some(&serde_json::json!("from_second"))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_merge_topics_append() -> Result<()> {
+            let file1 =
+                write_temp_config("[[topics]]\nmatch = \"a\"\ntitle = \"t1\"\nbody = \"b1\"\n");
+            let file2 =
+                write_temp_config("[[topics]]\nmatch = \"b\"\ntitle = \"t2\"\nbody = \"b2\"\n");
+
+            let config = load_config_files(
+                &[file1.path().to_path_buf(), file2.path().to_path_buf()],
+                &Environment::new(),
+            )?;
+
+            assert_eq!(config.topics.len(), 2);
+            assert_eq!(config.topics[0].pattern.as_str(), "a");
+            assert_eq!(config.topics[1].pattern.as_str(), "b");
+            Ok(())
+        }
+
+        #[test]
+        fn test_merge_mqtt_per_field_override() -> Result<()> {
+            let file1 = write_temp_config("[mqtt]\nhost = \"first\"\nport = 1234\n");
+            let file2 = write_temp_config("[mqtt]\nhost = \"second\"\n");
+
+            let config = load_config_files(
+                &[file1.path().to_path_buf(), file2.path().to_path_buf()],
+                &Environment::new(),
+            )?;
+
+            assert_eq!(rstr(&config.mqtt.host), Some("second"));
+            assert_eq!(config.mqtt.port, Some(port(1234))); // retained from first file
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_config_files_mixed_formats() -> Result<()> {
+            let toml_file =
+                write_temp_config("[settings]\nfrom_toml = \"yes\"\n[mqtt]\nport = 9999\n");
+            let json_file = write_temp_json_config(
+                r#"{"settings": {"from_json": "yes"}, "mqtt": {"host": "json-broker"}}"#,
+            );
+
+            let config = load_config_files(
+                &[
+                    toml_file.path().to_path_buf(),
+                    json_file.path().to_path_buf(),
+                ],
+                &Environment::new(),
+            )?;
+
+            assert_eq!(
+                config.settings.get("from_toml"),
+                Some(&serde_json::json!("yes"))
+            );
+            assert_eq!(
+                config.settings.get("from_json"),
+                Some(&serde_json::json!("yes"))
+            );
+            assert_eq!(rstr(&config.mqtt.host), Some("json-broker"));
+            assert_eq!(config.mqtt.port, Some(port(9999)));
+            Ok(())
+        }
     }
 
-    #[test]
-    fn test_merge_topics_append() -> Result<()> {
-        let file1 = write_temp_config("[[topics]]\nmatch = \"a\"\ntitle = \"t1\"\nbody = \"b1\"\n");
-        let file2 = write_temp_config("[[topics]]\nmatch = \"b\"\ntitle = \"t2\"\nbody = \"b2\"\n");
+    mod mqtt {
+        use super::*;
 
-        let config = load_config_files(
-            &[file1.path().to_path_buf(), file2.path().to_path_buf()],
-            &Environment::new(),
-        )?;
+        #[test]
+        fn test_mqtt_resolve_defaults() {
+            let mqtt = RenderedMqtt::default();
+            let resolved = mqtt.resolve().unwrap();
+            assert_eq!(resolved.host.as_str(), "");
+            assert_eq!(resolved.port, port(1883));
+            assert!(resolved.username.is_none());
+            assert!(resolved.password.is_none());
+        }
 
-        assert_eq!(config.topics.len(), 2);
-        assert_eq!(config.topics[0].pattern.as_str(), "a");
-        assert_eq!(config.topics[1].pattern.as_str(), "b");
-        Ok(())
+        #[test]
+        fn test_mqtt_resolve_preserves_values() {
+            let mqtt = RenderedMqtt {
+                host: Some(r("myhost")),
+                port: Some(port(9999)),
+                username: Some(r("user")),
+                password: Some(r("pass")),
+                tls: None,
+            };
+            let resolved = mqtt.resolve().unwrap();
+            assert_eq!(resolved.host, r("myhost"));
+            assert_eq!(resolved.port, port(9999));
+            assert_eq!(rstr(&resolved.username), Some("user"));
+            assert_eq!(rstr(&resolved.password), Some("pass"));
+        }
+
+        #[test]
+        fn test_mqtt_merge_from_overrides_present_fields() {
+            let mut base = RenderedMqtt {
+                host: Some(r("base")),
+                port: Some(port(1111)),
+                username: None,
+                password: None,
+                tls: None,
+            };
+            let other = RenderedMqtt {
+                host: Some(r("other")),
+                port: None,
+                username: Some(r("u")),
+                password: None,
+                tls: None,
+            };
+            base.merge_from(other);
+            assert_eq!(rstr(&base.host), Some("other"));
+            assert_eq!(base.port, Some(port(1111))); // retained
+            assert_eq!(rstr(&base.username), Some("u"));
+        }
+
+        #[test]
+        fn test_no_tls_port_still_defaults_to_1883() {
+            let mqtt = RenderedMqtt {
+                host: Some(r("broker.example.com")),
+                port: None,
+                username: None,
+                password: None,
+                tls: None,
+            };
+            let resolved = mqtt.resolve().unwrap();
+            assert_eq!(resolved.port, port(1883));
+        }
     }
 
-    #[test]
-    fn test_merge_mqtt_per_field_override() -> Result<()> {
-        let file1 = write_temp_config("[mqtt]\nhost = \"first\"\nport = 1234\n");
-        let file2 = write_temp_config("[mqtt]\nhost = \"second\"\n");
+    mod tls {
+        use super::*;
 
-        let config = load_config_files(
-            &[file1.path().to_path_buf(), file2.path().to_path_buf()],
-            &Environment::new(),
-        )?;
-
-        assert_eq!(rstr(&config.mqtt.host), Some("second"));
-        assert_eq!(config.mqtt.port, Some(port(1234))); // retained from first file
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_config_files_mixed_formats() -> Result<()> {
-        let toml_file = write_temp_config("[settings]\nfrom_toml = \"yes\"\n[mqtt]\nport = 9999\n");
-        let json_file = write_temp_json_config(
-            r#"{"settings": {"from_json": "yes"}, "mqtt": {"host": "json-broker"}}"#,
-        );
-
-        let config = load_config_files(
-            &[
-                toml_file.path().to_path_buf(),
-                json_file.path().to_path_buf(),
-            ],
-            &Environment::new(),
-        )?;
-
-        assert_eq!(
-            config.settings.get("from_toml"),
-            Some(&serde_json::json!("yes"))
-        );
-        assert_eq!(
-            config.settings.get("from_json"),
-            Some(&serde_json::json!("yes"))
-        );
-        assert_eq!(rstr(&config.mqtt.host), Some("json-broker"));
-        assert_eq!(config.mqtt.port, Some(port(9999)));
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_config_files_no_extension() -> Result<()> {
-        let builder = tempfile::Builder::new();
-        // No suffix — the file has no extension
-        let file = builder.tempfile().expect("failed to create temp file");
-        std::fs::write(file.path(), "[mqtt]\nhost = \"localhost\"\n")?;
-
-        let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
-            .expect_err("no extension should fail");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("has no file extension"),
-            "expected a no-extension error, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_config_files_unsupported_extension() -> Result<()> {
-        let mut builder = tempfile::Builder::new();
-        builder.suffix(".yaml");
-        let file = builder.tempfile().expect("failed to create temp file");
-        std::fs::write(file.path(), "host: localhost\n")?;
-
-        let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
-            .expect_err("unsupported extension should fail");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("unsupported config file extension"),
-            "expected an unsupported-extension error, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_load_config_files_empty_list() -> Result<()> {
-        let err = load_config_files(&[], &Environment::new()).expect_err("empty list should fail");
-        assert!(err.to_string().contains("no config files specified"));
-        Ok(())
-    }
-
-    // MqttSettings resolve and merge
-
-    #[test]
-    fn test_mqtt_resolve_defaults() {
-        let mqtt = RenderedMqtt::default();
-        let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.host.as_str(), "");
-        assert_eq!(resolved.port, port(1883));
-        assert!(resolved.username.is_none());
-        assert!(resolved.password.is_none());
-    }
-
-    #[test]
-    fn test_mqtt_resolve_preserves_values() {
-        let mqtt = RenderedMqtt {
-            host: Some(r("myhost")),
-            port: Some(port(9999)),
-            username: Some(r("user")),
-            password: Some(r("pass")),
-            tls: None,
-        };
-        let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.host, r("myhost"));
-        assert_eq!(resolved.port, port(9999));
-        assert_eq!(rstr(&resolved.username), Some("user"));
-        assert_eq!(rstr(&resolved.password), Some("pass"));
-    }
-
-    #[test]
-    fn test_mqtt_merge_from_overrides_present_fields() {
-        let mut base = RenderedMqtt {
-            host: Some(r("base")),
-            port: Some(port(1111)),
-            username: None,
-            password: None,
-            tls: None,
-        };
-        let other = RenderedMqtt {
-            host: Some(r("other")),
-            port: None,
-            username: Some(r("u")),
-            password: None,
-            tls: None,
-        };
-        base.merge_from(other);
-        assert_eq!(rstr(&base.host), Some("other"));
-        assert_eq!(base.port, Some(port(1111))); // retained
-        assert_eq!(rstr(&base.username), Some("u"));
-    }
-
-    // TLS config parsing & validation
-
-    #[test]
-    fn test_tls_parses_ca_cert_only() -> Result<()> {
-        let path = write_temp_config(
-            r#"
+        #[test]
+        fn test_tls_parses_ca_cert_only() -> Result<()> {
+            let path = write_temp_config(
+                r#"
             [mqtt]
             host = "localhost"
 
             [mqtt.tls]
             ca_cert = "/etc/ssl/ca.pem"
         "#,
-        );
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-        let tls = config.mqtt.tls.expect("tls section should be present");
-        assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/etc/ssl/ca.pem")));
-        Ok(())
-    }
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let tls = config.mqtt.tls.expect("tls section should be present");
+            assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/etc/ssl/ca.pem")));
+            Ok(())
+        }
 
-    #[test]
-    fn test_tls_requires_ca_cert() -> Result<()> {
-        // cert without ca_cert should fail validation (structural check)
-        let tls = RenderedTls {
-            ca_cert: None,
-            #[cfg(feature = "rustls")]
-            cert: Some(PathBuf::from("/etc/ssl/client.pem")),
-            #[cfg(feature = "rustls")]
-            key: Some(PathBuf::from("/etc/ssl/client.key")),
-            #[cfg(feature = "native-tls")]
-            pkcs12: None,
-            #[cfg(feature = "native-tls")]
-            pkcs12_password: None,
-        };
-        // Structural validation is separate from deserialization.
-        let err = validate_tls(&tls).expect_err("should fail");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("ca_cert"),
-            "error should mention ca_cert, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "rustls")]
-    #[test]
-    fn test_tls_cert_without_key_rejected() {
-        let tls = RenderedTls {
-            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
-            cert: Some(PathBuf::from("/etc/ssl/client.pem")),
-            key: None,
-        };
-        let err = validate_tls(&tls).expect_err("cert without key should fail");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("cert"),
-            "error should mention cert, got: {chain}"
-        );
-    }
-
-    #[cfg(feature = "rustls")]
-    #[test]
-    fn test_tls_key_without_cert_rejected() {
-        let tls = RenderedTls {
-            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
-            cert: None,
-            key: Some(PathBuf::from("/etc/ssl/client.key")),
-        };
-        let err = validate_tls(&tls).expect_err("key without cert should fail");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("cert"),
-            "error should mention cert, got: {chain}"
-        );
-    }
-
-    #[test]
-    fn test_tls_pkcs12_requires_password() {
-        #[cfg(feature = "native-tls")]
-        let tls = RenderedTls {
-            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
-            pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
-            pkcs12_password: None,
-        };
-        #[cfg(feature = "native-tls")]
-        {
-            let err = validate_tls(&tls).expect_err("pkcs12 without password should fail");
+        #[test]
+        fn test_tls_requires_ca_cert() -> Result<()> {
+            // cert without ca_cert should fail validation (structural check)
+            let tls = RenderedTls {
+                ca_cert: None,
+                #[cfg(feature = "rustls")]
+                cert: Some(PathBuf::from("/etc/ssl/client.pem")),
+                #[cfg(feature = "rustls")]
+                key: Some(PathBuf::from("/etc/ssl/client.key")),
+                #[cfg(feature = "native-tls")]
+                pkcs12: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12_password: None,
+            };
+            // Structural validation is separate from deserialization.
+            let err = validate_tls(&tls).expect_err("should fail");
             let chain = err_chain(&err);
             assert!(
-                chain.contains("pkcs12_password"),
-                "error should mention pkcs12_password, got: {chain}"
+                chain.contains("ca_cert"),
+                "error should mention ca_cert, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[cfg(feature = "rustls")]
+        #[test]
+        fn test_tls_cert_without_key_rejected() {
+            let tls = RenderedTls {
+                ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+                cert: Some(PathBuf::from("/etc/ssl/client.pem")),
+                key: None,
+            };
+            let err = validate_tls(&tls).expect_err("cert without key should fail");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("cert"),
+                "error should mention cert, got: {chain}"
             );
         }
-    }
 
-    #[test]
-    fn test_tls_rejects_unknown_field() -> Result<()> {
-        let path = write_temp_config(
-            r#"
+        #[cfg(feature = "rustls")]
+        #[test]
+        fn test_tls_key_without_cert_rejected() {
+            let tls = RenderedTls {
+                ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+                cert: None,
+                key: Some(PathBuf::from("/etc/ssl/client.key")),
+            };
+            let err = validate_tls(&tls).expect_err("key without cert should fail");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("cert"),
+                "error should mention cert, got: {chain}"
+            );
+        }
+
+        #[test]
+        fn test_tls_pkcs12_requires_password() {
+            #[cfg(feature = "native-tls")]
+            let tls = RenderedTls {
+                ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+                pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
+                pkcs12_password: None,
+            };
+            #[cfg(feature = "native-tls")]
+            {
+                let err = validate_tls(&tls).expect_err("pkcs12 without password should fail");
+                let chain = err_chain(&err);
+                assert!(
+                    chain.contains("pkcs12_password"),
+                    "error should mention pkcs12_password, got: {chain}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_tls_rejects_unknown_field() -> Result<()> {
+            let path = write_temp_config(
+                r#"
             [mqtt]
             host = "localhost"
 
@@ -2254,198 +2134,111 @@ mod tests {
             ca_cert = "/etc/ssl/ca.pem"
             bogus   = true
         "#,
-        );
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("unknown tls field should be rejected");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("bogus"),
-            "error should mention 'bogus', got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_tls_absent_by_default() -> Result<()> {
-        let path = write_temp_config("[mqtt]\nhost = \"localhost\"\n");
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-        assert!(config.mqtt.tls.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn test_tls_port_defaults_to_8883() {
-        let mqtt = RenderedMqtt {
-            host: Some(r("broker.example.com")),
-            port: None,
-            username: None,
-            password: None,
-            tls: Some(RenderedTls {
-                ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
-                #[cfg(feature = "rustls")]
-                cert: None,
-                #[cfg(feature = "rustls")]
-                key: None,
-                #[cfg(feature = "native-tls")]
-                pkcs12: None,
-                #[cfg(feature = "native-tls")]
-                pkcs12_password: None,
-            }),
-        };
-        let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.port, port(8883));
-    }
-
-    #[test]
-    fn test_tls_explicit_port_overrides_default() {
-        let mqtt = RenderedMqtt {
-            host: Some(r("broker.example.com")),
-            port: Some(port(9443)),
-            username: None,
-            password: None,
-            tls: Some(RenderedTls {
-                ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
-                #[cfg(feature = "rustls")]
-                cert: None,
-                #[cfg(feature = "rustls")]
-                key: None,
-                #[cfg(feature = "native-tls")]
-                pkcs12: None,
-                #[cfg(feature = "native-tls")]
-                pkcs12_password: None,
-            }),
-        };
-        let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.port, port(9443));
-    }
-
-    #[test]
-    fn test_no_tls_port_still_defaults_to_1883() {
-        let mqtt = RenderedMqtt {
-            host: Some(r("broker.example.com")),
-            port: None,
-            username: None,
-            password: None,
-            tls: None,
-        };
-        let resolved = mqtt.resolve().unwrap();
-        assert_eq!(resolved.port, port(1883));
-    }
-
-    // Port validation
-
-    #[test]
-    fn test_port_try_from_accepts_valid_range() {
-        assert_eq!(Port::try_from(1u16).unwrap(), port(1));
-        assert_eq!(Port::try_from(1883u16).unwrap(), port(1883));
-        assert_eq!(Port::try_from(65535u16).unwrap(), port(65535));
-    }
-
-    #[test]
-    fn test_port_try_from_rejects_zero() {
-        let err = Port::try_from(0u16).expect_err("port 0 should be rejected");
-        assert_eq!(
-            err.to_string(),
-            "mqtt port must be between 1 and 65535, got 0"
-        );
-    }
-
-    #[test]
-    fn test_port_from_str_accepts_valid_values() {
-        assert_eq!("1".parse::<Port>().unwrap(), port(1));
-        assert_eq!("1883".parse::<Port>().unwrap(), port(1883));
-        assert_eq!("65535".parse::<Port>().unwrap(), port(65535));
-    }
-
-    #[test]
-    fn test_port_from_str_rejects_zero() {
-        let err = "0".parse::<Port>().expect_err("port 0 should be rejected");
-        assert_eq!(
-            err.to_string(),
-            "mqtt port must be between 1 and 65535, got 0"
-        );
-    }
-
-    #[test]
-    fn test_port_from_str_rejects_non_numeric() {
-        assert!("abc".parse::<Port>().is_err());
-        assert!("70000".parse::<Port>().is_err());
-    }
-
-    #[test]
-    fn test_port_serde_rejects_zero_toml() -> Result<()> {
-        let path = write_temp_config("[mqtt]\nport = 0\n");
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("port 0 should be rejected");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("mqtt port must be between 1 and 65535, got 0"),
-            "expected a port-range error, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_port_serde_rejects_zero_json() -> Result<()> {
-        let path = write_temp_json_config(r#"{"mqtt": {"port": 0}}"#);
-        let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
-            .expect_err("port 0 should be rejected");
-        let chain = err_chain(&err);
-        assert!(
-            chain.contains("mqtt port must be between 1 and 65535, got 0"),
-            "expected a port-range error, got: {chain}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_port_serde_accepts_valid_port() -> Result<()> {
-        let path = write_temp_config("[mqtt]\nport = 8883\n");
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-        assert_eq!(config.mqtt.port, Some(port(8883)));
-        Ok(())
-    }
-
-    #[test]
-    fn test_tls_merge_from_overrides_fields() {
-        let mut base = RenderedTls {
-            ca_cert: Some(PathBuf::from("/base/ca.pem")),
-            #[cfg(feature = "rustls")]
-            cert: Some(PathBuf::from("/base/cert.pem")),
-            #[cfg(feature = "rustls")]
-            key: None,
-            #[cfg(feature = "native-tls")]
-            pkcs12: None,
-            #[cfg(feature = "native-tls")]
-            pkcs12_password: None,
-        };
-        let other = RenderedTls {
-            ca_cert: Some(PathBuf::from("/other/ca.pem")),
-            #[cfg(feature = "rustls")]
-            cert: None,
-            #[cfg(feature = "rustls")]
-            key: Some(PathBuf::from("/other/key.pem")),
-            #[cfg(feature = "native-tls")]
-            pkcs12: None,
-            #[cfg(feature = "native-tls")]
-            pkcs12_password: None,
-        };
-        base.merge_from(other);
-        assert_eq!(base.ca_cert.as_deref(), Some(Path::new("/other/ca.pem")));
-        #[cfg(feature = "rustls")]
-        {
-            // cert retained from base (other was None), key taken from other
-            assert_eq!(base.cert.as_deref(), Some(Path::new("/base/cert.pem")));
-            assert_eq!(base.key.as_deref(), Some(Path::new("/other/key.pem")));
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("unknown tls field should be rejected");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("bogus"),
+                "error should mention 'bogus', got: {chain}"
+            );
+            Ok(())
         }
-    }
 
-    #[test]
-    fn test_tls_pkcs12_password_rendered_at_load() -> Result<()> {
-        #[cfg(feature = "native-tls")]
-        {
-            let path = write_temp_config(
-                r#"
+        #[test]
+        fn test_tls_absent_by_default() -> Result<()> {
+            let path = write_temp_config("[mqtt]\nhost = \"localhost\"\n");
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            assert!(config.mqtt.tls.is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn test_tls_port_defaults_to_8883() {
+            let mqtt = RenderedMqtt {
+                host: Some(r("broker.example.com")),
+                port: None,
+                username: None,
+                password: None,
+                tls: Some(RenderedTls {
+                    ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+                    #[cfg(feature = "rustls")]
+                    cert: None,
+                    #[cfg(feature = "rustls")]
+                    key: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12_password: None,
+                }),
+            };
+            let resolved = mqtt.resolve().unwrap();
+            assert_eq!(resolved.port, port(8883));
+        }
+
+        #[test]
+        fn test_tls_explicit_port_overrides_default() {
+            let mqtt = RenderedMqtt {
+                host: Some(r("broker.example.com")),
+                port: Some(port(9443)),
+                username: None,
+                password: None,
+                tls: Some(RenderedTls {
+                    ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+                    #[cfg(feature = "rustls")]
+                    cert: None,
+                    #[cfg(feature = "rustls")]
+                    key: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12_password: None,
+                }),
+            };
+            let resolved = mqtt.resolve().unwrap();
+            assert_eq!(resolved.port, port(9443));
+        }
+
+        #[test]
+        fn test_tls_merge_from_overrides_fields() {
+            let mut base = RenderedTls {
+                ca_cert: Some(PathBuf::from("/base/ca.pem")),
+                #[cfg(feature = "rustls")]
+                cert: Some(PathBuf::from("/base/cert.pem")),
+                #[cfg(feature = "rustls")]
+                key: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12_password: None,
+            };
+            let other = RenderedTls {
+                ca_cert: Some(PathBuf::from("/other/ca.pem")),
+                #[cfg(feature = "rustls")]
+                cert: None,
+                #[cfg(feature = "rustls")]
+                key: Some(PathBuf::from("/other/key.pem")),
+                #[cfg(feature = "native-tls")]
+                pkcs12: None,
+                #[cfg(feature = "native-tls")]
+                pkcs12_password: None,
+            };
+            base.merge_from(other);
+            assert_eq!(base.ca_cert.as_deref(), Some(Path::new("/other/ca.pem")));
+            #[cfg(feature = "rustls")]
+            {
+                // cert retained from base (other was None), key taken from other
+                assert_eq!(base.cert.as_deref(), Some(Path::new("/base/cert.pem")));
+                assert_eq!(base.key.as_deref(), Some(Path::new("/other/key.pem")));
+            }
+        }
+
+        #[test]
+        fn test_tls_pkcs12_password_rendered_at_load() -> Result<()> {
+            #[cfg(feature = "native-tls")]
+            {
+                let path = write_temp_config(
+                    r#"
                     [mqtt]
                     host = "localhost"
 
@@ -2454,170 +2247,403 @@ mod tests {
                     pkcs12          = "/etc/ssl/id.p12"
                     pkcs12_password = "{{ env('PKCS12_PASS') }}"
                 "#,
-            );
-            let env = test_env(&[("PKCS12_PASS", "s3kr1t")]);
-            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
-            let tls = config.mqtt.tls.expect("tls should be present");
-            assert_eq!(rstr(&tls.pkcs12_password), Some("s3kr1t"));
+                );
+                let env = test_env(&[("PKCS12_PASS", "s3kr1t")]);
+                let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+                let tls = config.mqtt.tls.expect("tls should be present");
+                assert_eq!(rstr(&tls.pkcs12_password), Some("s3kr1t"));
+            }
+            Ok(())
         }
-        Ok(())
+
+        #[test]
+        fn test_tls_json_config_parses() -> Result<()> {
+            let path = write_temp_json_config(
+                r#"{"mqtt": {"host": "localhost", "tls": {"ca_cert": "/etc/ssl/ca.pem"}}}"#,
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            assert!(config.mqtt.tls.is_some());
+            Ok(())
+        }
     }
 
-    #[test]
-    fn test_tls_json_config_parses() -> Result<()> {
-        let path = write_temp_json_config(
-            r#"{"mqtt": {"host": "localhost", "tls": {"ca_cert": "/etc/ssl/ca.pem"}}}"#,
-        );
-        let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-        assert!(config.mqtt.tls.is_some());
-        Ok(())
+    mod port {
+        use super::*;
+
+        #[test]
+        fn test_port_try_from_accepts_valid_range() {
+            assert_eq!(Port::try_from(1u16).unwrap(), port(1));
+            assert_eq!(Port::try_from(1883u16).unwrap(), port(1883));
+            assert_eq!(Port::try_from(65535u16).unwrap(), port(65535));
+        }
+
+        #[test]
+        fn test_port_try_from_rejects_zero() {
+            let err = Port::try_from(0u16).expect_err("port 0 should be rejected");
+            assert_eq!(
+                err.to_string(),
+                "mqtt port must be between 1 and 65535, got 0"
+            );
+        }
+
+        #[test]
+        fn test_port_from_str_accepts_valid_values() {
+            assert_eq!("1".parse::<Port>().unwrap(), port(1));
+            assert_eq!("1883".parse::<Port>().unwrap(), port(1883));
+            assert_eq!("65535".parse::<Port>().unwrap(), port(65535));
+        }
+
+        #[test]
+        fn test_port_from_str_rejects_zero() {
+            let err = "0".parse::<Port>().expect_err("port 0 should be rejected");
+            assert_eq!(
+                err.to_string(),
+                "mqtt port must be between 1 and 65535, got 0"
+            );
+        }
+
+        #[test]
+        fn test_port_from_str_rejects_non_numeric() {
+            assert!("abc".parse::<Port>().is_err());
+            assert!("70000".parse::<Port>().is_err());
+        }
+
+        #[test]
+        fn test_port_serde_rejects_zero_toml() -> Result<()> {
+            let path = write_temp_config("[mqtt]\nport = 0\n");
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("port 0 should be rejected");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("mqtt port must be between 1 and 65535, got 0"),
+                "expected a port-range error, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_port_serde_rejects_zero_json() -> Result<()> {
+            let path = write_temp_json_config(r#"{"mqtt": {"port": 0}}"#);
+            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                .expect_err("port 0 should be rejected");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("mqtt port must be between 1 and 65535, got 0"),
+                "expected a port-range error, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_port_serde_accepts_valid_port() -> Result<()> {
+            let path = write_temp_config("[mqtt]\nport = 8883\n");
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            assert_eq!(config.mqtt.port, Some(port(8883)));
+            Ok(())
+        }
     }
 
-    // --mqtt-password-file via the bounded read
+    mod cli {
+        use super::*;
 
-    #[test]
-    fn apply_overrides_reads_password_file_via_bounded_path() -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new()?;
-        file.write_all(b"s3kr3t\n")?;
-        file.flush()?;
+        #[test]
+        fn test_resolve_paths_cli_wins_over_env() {
+            let cli = Cli {
+                config_files: vec![PathBuf::from("/cli/a.toml"), PathBuf::from("/cli/b.json")],
+                ..Default::default()
+            };
+            let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()));
+            assert_eq!(
+                paths,
+                vec![PathBuf::from("/cli/a.toml"), PathBuf::from("/cli/b.json")]
+            );
+        }
 
-        let cli = Cli {
-            password_file: Some(file.path().to_path_buf()),
-            ..Default::default()
-        };
-        let mut mqtt = RenderedMqtt::default();
-        cli.apply_overrides(&mut mqtt)?;
-        assert_eq!(rstr(&mqtt.password), Some("s3kr3t"));
-        Ok(())
+        #[test]
+        fn test_resolve_paths_env_when_no_cli() {
+            let cli = Cli::default();
+            let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()));
+            assert_eq!(paths, vec![PathBuf::from("/env/config.toml")]);
+        }
+
+        #[test]
+        fn test_resolve_paths_default_when_nothing() {
+            if dirs::config_dir().is_none() {
+                return;
+            }
+            let cli = Cli::default();
+            let paths = resolve_config_paths(&cli, None);
+            assert_eq!(paths.len(), 1);
+            assert!(
+                paths[0].ends_with("mqtt2dbus/config.toml"),
+                "expected default path to end with mqtt2dbus/config.toml, got: {}",
+                paths[0].display()
+            );
+        }
+
+        #[test]
+        fn apply_overrides_reads_password_file_via_bounded_path() -> Result<()> {
+            let mut file = tempfile::NamedTempFile::new()?;
+            file.write_all(b"s3kr3t\n")?;
+            file.flush()?;
+
+            let cli = Cli {
+                password_file: Some(file.path().to_path_buf()),
+                ..Default::default()
+            };
+            let mut mqtt = RenderedMqtt::default();
+            cli.apply_overrides(&mut mqtt)?;
+            assert_eq!(rstr(&mqtt.password), Some("s3kr3t"));
+            Ok(())
+        }
+
+        #[test]
+        fn apply_overrides_password_file_rejects_parent_dir() {
+            let cli = Cli {
+                password_file: Some(PathBuf::from("../secret")),
+                ..Default::default()
+            };
+            let mut mqtt = RenderedMqtt::default();
+            let err = cli
+                .apply_overrides(&mut mqtt)
+                .expect_err("'..' password file path should be rejected");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("Failed to read password file") && msg.contains("'..' component"),
+                "unexpected error: {msg}"
+            );
+        }
+
+        #[test]
+        fn apply_overrides_password_file_rejects_oversize() -> Result<()> {
+            let mut file = tempfile::NamedTempFile::new()?;
+            // One byte over the cap: rejected by the metadata size check.
+            file.write_all(&vec![
+                b'x';
+                crate::secrets::MAX_READ_FILE_BYTES as usize + 1
+            ])?;
+            file.flush()?;
+
+            let cli = Cli {
+                password_file: Some(file.path().to_path_buf()),
+                ..Default::default()
+            };
+            let mut mqtt = RenderedMqtt::default();
+            let err = cli
+                .apply_overrides(&mut mqtt)
+                .expect_err("oversize password file should be rejected");
+            assert!(
+                format!("{err:#}").contains("exceeds max"),
+                "unexpected error: {err:#}"
+            );
+            Ok(())
+        }
     }
 
-    #[test]
-    fn apply_overrides_password_file_rejects_parent_dir() {
-        let cli = Cli {
-            password_file: Some(PathBuf::from("../secret")),
-            ..Default::default()
-        };
-        let mut mqtt = RenderedMqtt::default();
-        let err = cli
-            .apply_overrides(&mut mqtt)
-            .expect_err("'..' password file path should be rejected");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("Failed to read password file") && msg.contains("'..' component"),
-            "unexpected error: {msg}"
-        );
+    mod finalize {
+        use super::*;
+
+        #[test]
+        fn test_load_resolves_settings_env_refs() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [settings]
+                api_key = "{{ env('API_KEY') }}"
+                plain = "no_ref_here"
+
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let env = test_env(&[("API_KEY", "resolved_value")]);
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+
+            assert_eq!(
+                config.settings.get("api_key"),
+                Some(&serde_json::json!("resolved_value"))
+            );
+            assert_eq!(
+                config.settings.get("plain"),
+                Some(&serde_json::json!("no_ref_here"))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_resolves_mqtt_host_env_ref() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [settings]
+
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "{{ env('MQTT_HOST') }}"
+            "#,
+            );
+            let env = test_env(&[("MQTT_HOST", "broker.example.com")]);
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+
+            assert_eq!(rstr(&config.mqtt.host), Some("broker.example.com"));
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_resolves_settings_read_ref_via_load_environment() -> Result<()> {
+            // Integration test for the production `read()` registration: setting
+            // values are rendered through the load environment, which has
+            // `read()` available.
+            let mut secret = tempfile::NamedTempFile::new().expect("failed to create temp file");
+            use std::io::Write;
+            secret
+                .write_all(b"file-secret-value\n")
+                .expect("failed to write temp file");
+
+            let path = write_temp_config(&format!(
+                r#"
+                [settings]
+                api_key = "{{{{ read('{}') }}}}"
+
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+                secret.path().display()
+            ));
+            let env = crate::render::build_load_environment();
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+
+            // Trailing newline is trimmed by the read() registration.
+            assert_eq!(
+                config.settings.get("api_key"),
+                Some(&serde_json::json!("file-secret-value"))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_resolves_mqtt_password_env_ref() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [settings]
+
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+                password = "{{ env('MQTT_PASS') }}"
+            "#,
+            );
+            let env = test_env(&[("MQTT_PASS", "s3cret")]);
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+
+            assert_eq!(rstr(&config.mqtt.password), Some("s3cret"));
+            Ok(())
+        }
     }
 
-    #[test]
-    fn apply_overrides_password_file_rejects_oversize() -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new()?;
-        // One byte over the cap: rejected by the metadata size check.
-        file.write_all(&vec![
-            b'x';
-            crate::secrets::MAX_READ_FILE_BYTES as usize + 1
-        ])?;
-        file.flush()?;
+    mod redaction {
+        use super::*;
 
-        let cli = Cli {
-            password_file: Some(file.path().to_path_buf()),
-            ..Default::default()
-        };
-        let mut mqtt = RenderedMqtt::default();
-        let err = cli
-            .apply_overrides(&mut mqtt)
-            .expect_err("oversize password file should be rejected");
-        assert!(
-            format!("{err:#}").contains("exceeds max"),
-            "unexpected error: {err:#}"
-        );
-        Ok(())
-    }
-
-    // Masked Debug impls
-
-    #[test]
-    fn rendered_mqtt_debug_masks_password() {
-        let mqtt = RenderedMqtt {
-            password: Some(r("hunter2")),
-            ..Default::default()
-        };
-        let debug = format!("{mqtt:?}");
-        assert!(!debug.contains("hunter2"), "password leaked: {debug}");
-        assert!(
-            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
-            "placeholder missing: {debug}"
-        );
-    }
-
-    #[test]
-    fn resolved_mqtt_debug_masks_password() {
-        let mqtt = ResolvedMqtt {
-            host: r("broker.local"),
-            port: port(1883),
-            username: None,
-            password: Some(r("hunter2")),
-            tls: None,
-        };
-        let debug = format!("{mqtt:?}");
-        assert!(!debug.contains("hunter2"), "password leaked: {debug}");
-        assert!(
-            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
-            "placeholder missing: {debug}"
-        );
-        // host must stay visible: over-masking breaks the useful log line.
-        assert!(debug.contains("broker.local"), "host missing: {debug}");
-    }
-
-    #[cfg(feature = "native-tls")]
-    #[test]
-    fn rendered_tls_debug_masks_pkcs12_password() {
-        let tls = RenderedTls {
-            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
-            pkcs12: Some(PathBuf::from("/etc/ssl/id.p12")),
-            pkcs12_password: Some(r("p12pass")),
-        };
-        let debug = format!("{tls:?}");
-        assert!(!debug.contains("p12pass"), "password leaked: {debug}");
-        assert!(
-            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
-            "placeholder missing: {debug}"
-        );
-        assert!(debug.contains("ca.pem"), "ca_cert path missing: {debug}");
-    }
-
-    #[cfg(feature = "native-tls")]
-    #[test]
-    fn resolved_tls_debug_masks_pkcs12_password() {
-        let tls = ResolvedTls {
-            ca_cert: PathBuf::from("/etc/ssl/ca.pem"),
-            pkcs12_identity: Some((PathBuf::from("/etc/ssl/id.p12"), r("p12pass"))),
-        };
-        let debug = format!("{tls:?}");
-        assert!(!debug.contains("p12pass"), "password leaked: {debug}");
-        assert!(
-            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
-            "placeholder missing: {debug}"
-        );
-        assert!(
-            debug.contains("id.p12"),
-            "pkcs12 path should stay visible: {debug}"
-        );
-    }
-
-    #[test]
-    fn finalized_config_debug_masks_password() {
-        let config = FinalizedConfig {
-            mqtt: RenderedMqtt {
+        #[test]
+        fn rendered_mqtt_debug_masks_password() {
+            let mqtt = RenderedMqtt {
                 password: Some(r("hunter2")),
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let debug = format!("{config:?}");
-        assert!(!debug.contains("hunter2"), "password leaked: {debug}");
-        assert!(
-            debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
-            "placeholder missing: {debug}"
-        );
+            };
+            let debug = format!("{mqtt:?}");
+            assert!(!debug.contains("hunter2"), "password leaked: {debug}");
+            assert!(
+                debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+                "placeholder missing: {debug}"
+            );
+        }
+
+        #[test]
+        fn resolved_mqtt_debug_masks_password() {
+            let mqtt = ResolvedMqtt {
+                host: r("broker.local"),
+                port: port(1883),
+                username: None,
+                password: Some(r("hunter2")),
+                tls: None,
+            };
+            let debug = format!("{mqtt:?}");
+            assert!(!debug.contains("hunter2"), "password leaked: {debug}");
+            assert!(
+                debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+                "placeholder missing: {debug}"
+            );
+            // host must stay visible: over-masking breaks the useful log line.
+            assert!(debug.contains("broker.local"), "host missing: {debug}");
+        }
+
+        #[cfg(feature = "native-tls")]
+        #[test]
+        fn rendered_tls_debug_masks_pkcs12_password() {
+            let tls = RenderedTls {
+                ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+                pkcs12: Some(PathBuf::from("/etc/ssl/id.p12")),
+                pkcs12_password: Some(r("p12pass")),
+            };
+            let debug = format!("{tls:?}");
+            assert!(!debug.contains("p12pass"), "password leaked: {debug}");
+            assert!(
+                debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+                "placeholder missing: {debug}"
+            );
+            assert!(debug.contains("ca.pem"), "ca_cert path missing: {debug}");
+        }
+
+        #[cfg(feature = "native-tls")]
+        #[test]
+        fn resolved_tls_debug_masks_pkcs12_password() {
+            let tls = ResolvedTls {
+                ca_cert: PathBuf::from("/etc/ssl/ca.pem"),
+                pkcs12_identity: Some((PathBuf::from("/etc/ssl/id.p12"), r("p12pass"))),
+            };
+            let debug = format!("{tls:?}");
+            assert!(!debug.contains("p12pass"), "password leaked: {debug}");
+            assert!(
+                debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+                "placeholder missing: {debug}"
+            );
+            assert!(
+                debug.contains("id.p12"),
+                "pkcs12 path should stay visible: {debug}"
+            );
+        }
+
+        #[test]
+        fn finalized_config_debug_masks_password() {
+            let config = FinalizedConfig {
+                mqtt: RenderedMqtt {
+                    password: Some(r("hunter2")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let debug = format!("{config:?}");
+            assert!(!debug.contains("hunter2"), "password leaked: {debug}");
+            assert!(
+                debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+                "placeholder missing: {debug}"
+            );
+        }
     }
 }
