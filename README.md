@@ -114,6 +114,28 @@ url   = "http://homeassistant.local:8123"
 
 ### Reference
 
+#### `allowed_hosts` (top level)
+
+Optional list of exact hostnames that image fetches and click-time action
+URLs may target:
+
+```toml
+allowed_hosts = ["frigate.example.com"]
+```
+
+- Entries are bare hostnames — no scheme, port, wildcard, or path (each is
+  rejected at config load). Matching is exact and case-insensitive; subdomains
+  of a listed host are **not** matched.
+- Applies to image URLs (before any network I/O — a disallowed image drops the
+  image only, the notification still dispatches) and action-button URLs
+  (checked at click time; a disallowed URL logs a warning and the click is
+  dropped).
+- Absent or empty = no restriction. A disallowed URL never rolls back dedup
+  state.
+
+The same option is available in the Home Manager module as
+`services.mqtt2dbus.hostAllowlist`.
+
 #### `[settings]`
 
 Key-value pairs made available as `{{ settings.<key> }}` in all templates.
@@ -300,6 +322,18 @@ rejected before reading, and non-UTF-8 content is rejected. If the file is
 unreadable for any of these reasons (or does not exist), `read()` logs a
 warning and returns an empty string, so
 `{{ read('/run/secrets/optional') | default('fallback') }}` keeps working.
+
+### Security notes
+
+Because the template context is the MQTT payload, payload-controlled URL
+templates can point the daemon at `http://169.254.169.254/`, `localhost`, or
+internal hosts: a payload-controlled `image` template is an SSRF vector (the
+fetched bytes are decoded and embedded into the notification — an exfiltration
+channel), and a payload-controlled action `url` lets a publisher pick an
+arbitrary browser target at click time. The top-level
+[`allowed_hosts`](#allowed_hosts-top-level) exists to constrain both to a set
+of known hosts; templates that are fully payload-controlled (e.g. the example
+config's `url` action) are the sharpest edge.
 
 ### Topic matching
 
@@ -492,6 +526,22 @@ config file on collision):
 ```nix
 services.mqtt2dbus.settings = { frigate_base_url = "https://frigate.example.com"; };
 ```
+
+### URL allow-list
+
+`services.mqtt2dbus.hostAllowlist` (list of exact hostnames, no
+scheme/port/wildcards) mirrors the top-level `allowed_hosts` config field: when
+non-empty, image fetches and action URLs may only target those hosts. The list
+is omitted from the generated config when empty (the daemon default of "no
+restriction" applies), and evaluation emits a warning when it is empty:
+
+```nix
+services.mqtt2dbus.hostAllowlist = ["frigate.example.com"];
+```
+
+> **Note:** an empty `hostAllowlist` means image and action URLs may target any
+> host, including localhost and cloud metadata endpoints — see
+> [Security notes](#security-notes). Evaluation warns about this.
 
 This installs a `systemd` user service (`mqtt2dbus.service`) that starts at
 login.

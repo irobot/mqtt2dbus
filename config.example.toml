@@ -1,3 +1,9 @@
+# Optional host allow-list for image fetches and click-time action URLs.
+# Entries are exact hostnames (no scheme/port/wildcards), matched
+# case-insensitively against the URL's host; subdomains are not matched.
+# Absent or empty = no restriction (any host allowed).
+# allowed_hosts = ["frigate.example.com"]
+
 # Settings are made available in templates as {{ settings.key }}.
 # Setting values are themselves rendered as minijinja templates at config
 # load time, so you can use {{ env('VAR_NAME') }} to pull from the
@@ -70,6 +76,8 @@ icon  = "mail-send"
 
 [[topics.actions]]
 label = "View"
+# Fully payload-controlled URL — the sharpest SSRF/browser-abuse edge here;
+# consider a top-level `allowed_hosts` to restrict target hosts.
 url   = "{{ url | default('') }}"
 
 [mqtt]

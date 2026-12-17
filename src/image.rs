@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use reqwest::Client;
+
+use crate::urlpolicy::AllowedHosts;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 use url::Url;
@@ -60,7 +62,15 @@ fn resize_target(width: u32, height: u32) -> Result<Option<(u32, u32)>> {
 /// Fetches an image from a URL, converts to RGBA, and returns the data
 /// in the format expected by the `image-data` D-Bus hint:
 /// (width, height, rowstride, has_alpha, bits_per_sample, channels, raw_bytes)
-pub async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<ImageData> {
+///
+/// The URL must use the http/https scheme and its host must pass the
+/// config-level `allowed_hosts` check (an empty list imposes no restriction);
+/// both checks run before any network I/O.
+pub async fn fetch_image_as_dbus_hint(
+    http: &Client,
+    url_str: &str,
+    allowlist: &AllowedHosts,
+) -> Result<ImageData> {
     // Validate URL scheme - only allow http/https
     let parsed_url =
         Url::parse(url_str).with_context(|| format!("invalid image URL '{url_str}'"))?;
@@ -68,6 +78,8 @@ pub async fn fetch_image_as_dbus_hint(http: &Client, url_str: &str) -> Result<Im
     if !matches!(parsed_url.scheme(), "http" | "https") {
         anyhow::bail!("refusing non-http(s) image URL: {url_str}");
     }
+
+    allowlist.check_url(&parsed_url)?;
 
     let mut response = http
         .get(parsed_url.as_str())

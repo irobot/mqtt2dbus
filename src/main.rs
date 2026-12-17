@@ -7,6 +7,7 @@ mod path;
 mod render;
 mod secrets;
 mod template;
+mod urlpolicy;
 
 use clap::Parser;
 use config::Cli;
@@ -35,6 +36,7 @@ use crate::{
     path::{EventKey, key_at},
     render::{build_load_environment, build_message_environment},
     template::Rendered,
+    urlpolicy::AllowedHosts,
 };
 
 /// Maximum MQTT packet size in bytes (1 MB), applied to both incoming and
@@ -101,6 +103,10 @@ struct NotificationContext<'a> {
     rollback_tx: &'a tokio::sync::mpsc::Sender<RollbackRequest>,
     /// Caps concurrent dispatch tasks (see MAX_CONCURRENT_DISPATCHES).
     dispatch_sem: &'a Arc<tokio::sync::Semaphore>,
+    /// Config-level host allow-list for image fetches (empty = no
+    /// restriction). Action URLs are checked against the same list at click
+    /// time, inside the D-Bus listener.
+    allowlist: &'a Arc<AllowedHosts>,
 }
 
 /// Output of the pure decision phase: everything needed to dispatch a
@@ -381,6 +387,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let active = Arc::clone(ctx.active_events);
     let rollback_tx = ctx.rollback_tx.clone();
     let rule_idx = ctx.rule_idx;
+    let allowlist = Arc::clone(ctx.allowlist);
     tokio::spawn(async move {
         // Held for the lifetime of the task; released when it completes.
         let _dispatch_permit = dispatch_permit;
@@ -394,7 +401,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         };
 
         let image_data = if let Some(url) = &prepared.image_url {
-            fetch_image_as_dbus_hint(&http, url.as_str())
+            fetch_image_as_dbus_hint(&http, url.as_str(), &allowlist)
                 .await
                 .inspect_err(|e| warn!("image fetch failed: {e:#}"))
                 .ok()
@@ -625,8 +632,20 @@ async fn main() -> Result<()> {
     }
 
     let FinalizedConfig {
-        topics, settings, ..
+        topics,
+        settings,
+        allowed_hosts,
+        ..
     } = config;
+
+    // Effective URL host allow-list for image fetches (and, at click time,
+    // action URLs). Absent or empty means no restriction.
+    let allowlist = Arc::new(allowed_hosts.unwrap_or_default());
+    if allowlist.is_empty() {
+        warn!(
+            "no allowed_hosts configured: image fetches and action URLs may target any host, including localhost and cloud metadata endpoints"
+        );
+    }
 
     if topics.is_empty() {
         anyhow::bail!("config contains no topic rules; add at least one [[topics]] entry");
@@ -677,6 +696,9 @@ async fn main() -> Result<()> {
 
     // Clone bus for the event loop (original is used by D-Bus signal listeners)
     let bus_for_event_loop = bus.clone();
+    // Clone allow-list for the click-time listener (the event-loop task
+    // takes the original).
+    let allowlist_for_click = Arc::clone(&allowlist);
 
     // Spawn the MQTT event loop in a background task
     tokio::spawn(async move {
@@ -753,6 +775,7 @@ async fn main() -> Result<()> {
                         active_events: &active,
                         rollback_tx: &rollback_tx,
                         dispatch_sem: &dispatch_sem,
+                        allowlist: &allowlist,
                     };
 
                     if let Err(e) = handle_mqtt_payload(ctx).await {
@@ -790,7 +813,9 @@ async fn main() -> Result<()> {
         let bus = bus.clone();
         let active = Arc::clone(&active);
         tokio::spawn(async move {
-            match action_invoked_listener(bus, active, click_env).await {
+            match action_invoked_listener(bus, active, click_env, (*allowlist_for_click).clone())
+                .await
+            {
                 Ok(()) => info!("action_invoked_listener exited (stream ended)"),
                 Err(e) => error!("action_invoked_listener exited: {e:#}"),
             }
