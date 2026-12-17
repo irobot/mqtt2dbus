@@ -8,6 +8,7 @@ use tracing::{debug, warn};
 use crate::path::DottedPath;
 use crate::render::ArgTemplate;
 use crate::template::{Rendered, Template};
+use crate::urlpolicy::AllowedHosts;
 
 #[derive(Parser, Default)]
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
@@ -401,6 +402,10 @@ pub struct Config {
     pub topics: Vec<Topic>,
     #[serde(default)]
     pub mqtt: MqttSettings,
+    /// Exact-host allow-list for image fetches and click-time action URLs.
+    /// Absent or empty means no restriction.
+    #[serde(default)]
+    pub allowed_hosts: Option<AllowedHosts>,
 }
 
 /// The post-finalize merge unit: [`Config::finalize`] output, merged across
@@ -412,6 +417,7 @@ pub struct FinalizedConfig {
     pub settings: HashMap<String, serde_json::Value>,
     pub topics: Vec<Topic>,
     pub mqtt: RenderedMqtt,
+    pub allowed_hosts: Option<AllowedHosts>,
 }
 
 impl FinalizedConfig {
@@ -419,12 +425,14 @@ impl FinalizedConfig {
     /// - settings: union (later wins on key conflict)
     /// - topics: append
     /// - mqtt: per-field override
+    /// - allowed_hosts: later file wins only when it contains the field
     pub fn merge_from(&mut self, other: Self) {
         for (k, v) in other.settings {
             self.settings.insert(k, v);
         }
         self.topics.extend(other.topics);
         self.mqtt.merge_from(other.mqtt);
+        self.allowed_hosts = other.allowed_hosts.or_else(|| self.allowed_hosts.take());
     }
 }
 
@@ -464,6 +472,7 @@ impl Config {
             settings,
             topics: self.topics,
             mqtt,
+            allowed_hosts: self.allowed_hosts,
         })
     }
 }
@@ -1965,6 +1974,110 @@ mod tests {
             );
             assert_eq!(rstr(&config.mqtt.host), Some("json-broker"));
             assert_eq!(config.mqtt.port, Some(port(9999)));
+            Ok(())
+        }
+    }
+
+    mod allowed_hosts {
+        use super::*;
+
+        #[test]
+        fn test_load_valid_toml_allowlist() -> Result<()> {
+            let path = write_temp_config("allowed_hosts = [\"Frigate.Example.com\"]\n");
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            let allowlist = config
+                .allowed_hosts
+                .expect("field should be present as Some");
+            assert!(!allowlist.is_empty());
+            // Entries are lowercased at load; matching is case-insensitive.
+            assert!(allowlist.check_host("frigate.example.com").is_ok());
+            assert!(allowlist.check_host("evil.com").is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_valid_json_allowlist() -> Result<()> {
+            let path = write_temp_json_config(r#"{"allowed_hosts": ["example.com"]}"#);
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            let allowlist = config
+                .allowed_hosts
+                .expect("field should be present as Some");
+            assert!(!allowlist.is_empty());
+            assert!(allowlist.check_host("example.com").is_ok());
+            Ok(())
+        }
+
+        #[test]
+        fn test_invalid_entries_fail_load() {
+            for (name, entry) in [
+                ("port in entry", "example.com:8080"),
+                ("scheme in entry", "http://example.com"),
+                ("wildcard entry", "*.example.com"),
+                ("empty string entry", ""),
+                ("path in entry", "example.com/path"),
+                ("userinfo entry", "user@example.com"),
+            ] {
+                let raw = format!("allowed_hosts = [\"{entry}\"]\n");
+                let err = toml::from_str::<Config>(&raw)
+                    .expect_err("invalid entry should be rejected at load");
+                assert!(
+                    err.to_string().contains(entry),
+                    "{name}: error should name the offending entry, got: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_absent_field_is_none() -> Result<()> {
+            let path = write_temp_config("[settings]\n");
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            assert!(config.allowed_hosts.is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn test_empty_list_is_some_empty() -> Result<()> {
+            let path = write_temp_config("allowed_hosts = []\n");
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            let allowlist = config
+                .allowed_hosts
+                .expect("empty list should deserialize as Some(empty)");
+            assert!(allowlist.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn test_merge_later_file_overrides() -> Result<()> {
+            let file1 = write_temp_config("allowed_hosts = [\"first.com\"]\n");
+            let file2 = write_temp_config("allowed_hosts = [\"second.com\"]\n");
+
+            let config = load_config_files(
+                &[file1.path().to_path_buf(), file2.path().to_path_buf()],
+                &Environment::new(),
+            )?;
+
+            let allowlist = config.allowed_hosts.expect("field should be present");
+            assert!(allowlist.check_host("second.com").is_ok());
+            assert!(allowlist.check_host("first.com").is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn test_merge_absent_keeps_base() -> Result<()> {
+            let file1 = write_temp_config("allowed_hosts = [\"base.com\"]\n");
+            let file2 = write_temp_config("[settings]\nkey = \"value\"\n");
+
+            let config = load_config_files(
+                &[file1.path().to_path_buf(), file2.path().to_path_buf()],
+                &Environment::new(),
+            )?;
+
+            let allowlist = config.allowed_hosts.expect("base value should be kept");
+            assert!(allowlist.check_host("base.com").is_ok());
             Ok(())
         }
     }

@@ -321,10 +321,22 @@
     })
     // (lib.optionalAttrs (tlsJson != {}) {tls = tlsJson;});
 
+  # Eval-time warning for an empty hostAllowlist (no URL host restriction).
+  # lib.warnIf is lazy, so the result must be forced during eval to fire:
+  # it is referenced both from generatedConfig and from the assertions list
+  # (assertions are forced even when the service is disabled, and the
+  # generatedConfig body is lazy under `mkIf cfg.enable`). Both references
+  # share one thunk, so the warning is emitted at most once.
+  hostAllowlistForced = lib.warnIf (cfg.hostAllowlist == [])
+    "mqtt2dbus: services.mqtt2dbus.hostAllowlist is empty: image and action URLs may target any host, including localhost and cloud metadata endpoints"
+    true;
+
   generatedConfig =
     (lib.optionalAttrs (cfg.topics != []) {topics = map serializeTopic cfg.topics;})
     // (lib.optionalAttrs (serializeMqtt cfg.mqtt != {}) {mqtt = serializeMqtt cfg.mqtt;})
-    // (lib.optionalAttrs (cfg.settings != {}) {settings = cfg.settings;});
+    // (lib.optionalAttrs (cfg.settings != {}) {settings = cfg.settings;})
+    // (lib.optionalAttrs (cfg.hostAllowlist != []) {allowed_hosts = cfg.hostAllowlist;})
+    // (lib.optionalAttrs hostAllowlistForced {});
 in {
   options.services.mqtt2dbus = {
     enable = lib.mkEnableOption "mqtt2dbus";
@@ -387,6 +399,18 @@ in {
       default = {};
       description = "Extra settings for the template `settings` global.";
     };
+
+    hostAllowlist = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = ''
+        Exact hostnames (no scheme/port/wildcards) that image URLs and action
+        URLs may target. Matching is case-insensitive and exact: subdomains of
+        a listed host are not matched. Empty (the default) means no
+        restriction — evaluation emits a warning in that case, and the field
+        is omitted from the generated config so the daemon default applies.
+      '';
+    };
   };
 
   config = {
@@ -401,7 +425,10 @@ in {
           message = "mqtt2dbus: no package available for tlsBackend '${cfg.tlsBackend}'; set 'package' explicitly or ensure backendPackages contains a '${cfg.tlsBackend}' entry";
           assertion = !cfg.enable || cfg.package != null || (lib.hasAttr cfg.tlsBackend cfg.backendPackages);
         }
-      ];
+      ]
+      # Contributes nothing; forces the hostAllowlist eval-time warning even
+      # when the service is disabled (generatedConfig is lazy under mkIf).
+      ++ lib.optionals hostAllowlistForced [];
 
     systemd.user.services.mqtt2dbus = lib.mkIf cfg.enable {
       Unit.Description = "Relay notification messages from MQTT to D-Bus";

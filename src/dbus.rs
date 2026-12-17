@@ -15,6 +15,7 @@ use crate::active::ActiveEvents;
 use crate::image::ImageData;
 use crate::render::{ExecutableAction, RenderedArg};
 use crate::template::Rendered;
+use crate::urlpolicy::AllowedHosts;
 
 #[derive(Debug)]
 pub struct RenderedNotification {
@@ -77,12 +78,14 @@ pub struct NotifyHints {
 // Action rendering and validation happen here, at click time: the entry is
 // taken from the registry (payload resolved per its retention policy), the
 // raw action template is rendered against that payload, and any failure
-// (template, URL scheme, command validation) is logged and the action
-// dropped.
+// (template, URL scheme, URL host allow-list, command validation) is logged
+// and the action dropped. The allow-list is taken by value: this listener is
+// spawned once and moved into its task.
 pub async fn action_invoked_listener(
     bus: Arc<Connection>,
     active: Arc<ActiveEvents>,
     env: Environment<'static>,
+    allowlist: AllowedHosts,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)
         .await
@@ -113,7 +116,7 @@ pub async fn action_invoked_listener(
         // Render and validate the action against the retained payload; the
         // command binary itself is never rendered (see Action::to_executable).
         let ctx = minijinja::Value::from(minijinja::value::Serde(&entry.payload));
-        let executable = match action.to_executable(&env, &ctx) {
+        let executable = match action.to_executable(&env, &ctx, &allowlist) {
             Ok(executable) => executable,
             Err(e) => {
                 warn!(
