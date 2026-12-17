@@ -63,6 +63,33 @@ impl std::fmt::Display for RuleIndex {
 /// mirroring `MAX_TRACKED_KEYS` in `crate::emit`.
 const MAX_LATEST_PAYLOADS: usize = 4096;
 
+/// Maximum cumulative `latest_payloads` byte budget. Each record's size is
+/// its raw payload slice length (MQTT message bytes), not the parsed-`Value`
+/// heap usage. Bounds worst-case retention to 64 MiB instead of the ~4 GiB
+/// the 4096-record cap alone would allow (4096 × 1 MiB, where 1 MiB is the
+/// per-message ceiling enforced by `MAX_MQTT_PACKET_SIZE` upstream); since
+/// every individual record is ≤ 1 MiB, a single record can never exceed the
+/// budget, so byte-budget eviction always terminates with a non-empty map.
+const MAX_LATEST_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// One `latest_payloads` record: sequence stamp, recorded raw payload byte
+/// length, and the payload itself.
+#[derive(Debug)]
+struct PayloadRecord {
+    seq: u64,
+    bytes: usize,
+    value: Value,
+}
+
+/// The `latest_payloads` map bundled with its cumulative byte counter. Both
+/// live behind one mutex so counter updates and map mutation stay atomic and
+/// the poison-recovery path stays a single site.
+#[derive(Debug, Default)]
+struct LatestPayloadStore {
+    map: HashMap<(RuleIndex, EventKey), PayloadRecord>,
+    total_bytes: usize,
+}
+
 /// Per-notification data required to render and execute its action buttons
 /// at click time.
 pub struct ActiveEvent {
@@ -85,24 +112,43 @@ pub struct ActiveEvent {
 }
 
 /// Registry of live notifications and observed payloads.
-#[derive(Default)]
 pub struct ActiveEvents {
     /// Keyed by D-Bus notification id.
     entries: Mutex<HashMap<u32, ActiveEvent>>,
     /// Newest observed payload per `(rule index, resolved event key)`
-    /// pair, stamped with a monotonic sequence for FIFO eviction.
-    latest_payloads: Mutex<HashMap<(RuleIndex, EventKey), (u64, Value)>>,
+    /// pair, stamped with a monotonic sequence for FIFO eviction and
+    /// accounted for in the cumulative byte budget.
+    latest_payloads: Mutex<LatestPayloadStore>,
     /// Monotonic counter stamping each `latest_payloads` record with its
     /// observation order. Used for FIFO eviction (lowest stamp = oldest
     /// observation); a refreshed key carries a higher stamp, so refreshes
     /// reset its age. Taken atomically before acquiring the `latest_payloads`
     /// lock.
     next_seq: AtomicU64,
+    /// Cumulative byte budget for `latest_payloads`; defaults to
+    /// [`MAX_LATEST_PAYLOAD_BYTES`]. Private so unit tests can inject a
+    /// smaller budget without allocating tens of MiB.
+    budget_bytes: usize,
+}
+
+impl Default for ActiveEvents {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            latest_payloads: Mutex::new(LatestPayloadStore::default()),
+            next_seq: AtomicU64::new(0),
+            budget_bytes: MAX_LATEST_PAYLOAD_BYTES,
+        }
+    }
 }
 
 impl ActiveEvents {
     /// Record an observation (emit or suppression) of `payload` for
-    /// resolved event key `key` under rule index `rule_idx`.
+    /// resolved event key `key` under rule index `rule_idx`. `payload_len`
+    /// is the raw payload slice length in bytes, captured by the caller from
+    /// the MQTT message bytes; it is stored per record and summed into the
+    /// cumulative byte counter that bounds `latest_payloads` memory
+    /// (see [`MAX_LATEST_PAYLOAD_BYTES`]).
     ///
     /// Called by the event-loop task for every observed message with a
     /// resolved key on a rule that has actions, before the dedup decision. Under
@@ -111,18 +157,55 @@ impl ActiveEvents {
     /// notification was suppressed. Records are namespaced by
     /// `rule_idx` so two rules resolving to the same key string stay
     /// separate.
-    pub fn record_observation(&self, rule_idx: RuleIndex, key: &EventKey, payload: &Value) {
+    ///
+    /// Two caps apply, whichever binds first: the record cap
+    /// ([`MAX_LATEST_PAYLOADS`], one eviction per call suffices) and the
+    /// cumulative byte budget (evicts oldest-stamped records until the
+    /// budget is met).
+    pub fn record_observation(
+        &self,
+        rule_idx: RuleIndex,
+        key: &EventKey,
+        payload: &Value,
+        payload_len: usize,
+    ) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let mut latest = self.latest_payloads.lock().unwrap_or_else(|e| {
+        let mut store = self.latest_payloads.lock().unwrap_or_else(|e| {
             warn!("latest_payloads lock is poisoned; recovering: {e}");
             e.into_inner()
         });
-        latest.insert((rule_idx, key.clone()), (seq, payload.clone()));
+        // A refresh replaces the record for the pair: drop the old record's
+        // byte accounting before adding the new one so refreshes neither leak
+        // nor double-count.
+        if let Some(old) = store.map.insert(
+            (rule_idx, key.clone()),
+            PayloadRecord {
+                seq,
+                bytes: payload_len,
+                value: payload.clone(),
+            },
+        ) {
+            store.total_bytes -= old.bytes;
+        }
+        store.total_bytes += payload_len;
         // One insert per call: a single oldest-record eviction restores the cap.
-        if latest.len() > MAX_LATEST_PAYLOADS
-            && let Some(oldest) = oldest_stamped_key(&latest)
+        if store.map.len() > MAX_LATEST_PAYLOADS
+            && let Some(oldest) = oldest_stamped_key(&store)
+            && let Some(evicted) = store.map.remove(&oldest)
         {
-            latest.remove(&oldest);
+            store.total_bytes -= evicted.bytes;
+        }
+        // Byte budget: each record is ≤ 1 MiB (MAX_MQTT_PACKET_SIZE), well
+        // under the 64 MiB budget, so evicting the oldest record eventually
+        // brings total_bytes under the budget; total_bytes is the sum of all
+        // records' bytes, so the subtraction cannot underflow.
+        while store.total_bytes > self.budget_bytes && !store.map.is_empty() {
+            let Some(oldest) = oldest_stamped_key(&store) else {
+                break;
+            };
+            if let Some(evicted) = store.map.remove(&oldest) {
+                store.total_bytes -= evicted.bytes;
+            }
         }
     }
 
@@ -175,8 +258,8 @@ impl ActiveEvents {
                 warn!("latest_payloads lock is poisoned; recovering: {e}");
                 e.into_inner()
             });
-            if let Some((_, payload)) = latest.get(&(entry.rule_idx, key.clone())) {
-                entry.payload = payload.clone();
+            if let Some(record) = latest.map.get(&(entry.rule_idx, key.clone())) {
+                entry.payload = record.value.clone();
             }
         }
         Some(entry)
@@ -184,11 +267,11 @@ impl ActiveEvents {
 }
 
 /// Key of the record with the lowest sequence stamp.
-fn oldest_stamped_key(
-    map: &HashMap<(RuleIndex, EventKey), (u64, Value)>,
-) -> Option<(RuleIndex, EventKey)> {
-    map.iter()
-        .min_by_key(|(_, (seq, _))| *seq)
+fn oldest_stamped_key(store: &LatestPayloadStore) -> Option<(RuleIndex, EventKey)> {
+    store
+        .map
+        .iter()
+        .min_by_key(|(_, record)| record.seq)
         .map(|(key, _)| key.clone())
 }
 
@@ -211,6 +294,12 @@ mod tests {
 
     fn ek(s: &str) -> EventKey {
         EventKey::from(s)
+    }
+
+    /// Raw payload slice length, mirroring what the event loop passes in
+    /// `handle_payload_input()`.
+    fn len(payload: &Value) -> usize {
+        payload.to_string().len()
     }
 
     fn event(key: Option<&str>, payload: Value, retain: RetainStrategy) -> ActiveEvent {
@@ -269,8 +358,18 @@ mod tests {
         );
         // ...followed by an emit refresh and a suppressed repeat; both are
         // recorded as observations, so the click renders against the newest.
-        active.record_observation(RuleIndex(0), &ek("k"), &json!({"v": "refresh"}));
-        active.record_observation(RuleIndex(0), &ek("k"), &json!({"v": "suppressed"}));
+        active.record_observation(
+            RuleIndex(0),
+            &ek("k"),
+            &json!({"v": "refresh"}),
+            len(&json!({"v": "refresh"})),
+        );
+        active.record_observation(
+            RuleIndex(0),
+            &ek("k"),
+            &json!({"v": "suppressed"}),
+            len(&json!({"v": "suppressed"})),
+        );
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "suppressed"}));
     }
 
@@ -281,7 +380,12 @@ mod tests {
             1,
             event(Some("k"), json!({"v": "first"}), RetainStrategy::First),
         );
-        active.record_observation(RuleIndex(0), &ek("k"), &json!({"v": "newest"}));
+        active.record_observation(
+            RuleIndex(0),
+            &ek("k"),
+            &json!({"v": "newest"}),
+            len(&json!({"v": "newest"})),
+        );
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "first"}));
     }
 
@@ -294,7 +398,12 @@ mod tests {
             1,
             event(None, json!({"v": "dispatch"}), RetainStrategy::Last),
         );
-        active.record_observation(RuleIndex(0), &ek("k"), &json!({"v": "newest"}));
+        active.record_observation(
+            RuleIndex(0),
+            &ek("k"),
+            &json!({"v": "newest"}),
+            len(&json!({"v": "newest"})),
+        );
         assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
     }
 
@@ -331,23 +440,140 @@ mod tests {
     fn record_observation_fifo_evicts_at_cap() {
         let active = ActiveEvents::default();
         for i in 0..=MAX_LATEST_PAYLOADS {
+            let payload = json!({"i": i});
             active.record_observation(
                 RuleIndex(0),
                 &EventKey::from(format!("k{i:05}")),
-                &json!({"i": i}),
+                &payload,
+                len(&payload),
             );
         }
-        let latest = active.latest_payloads.lock().unwrap();
-        assert!(!latest.contains_key(&(RuleIndex(0), EventKey::from("k00000"))));
-        assert!(latest.contains_key(&(
+        let store = active.latest_payloads.lock().unwrap();
+        assert!(
+            !store
+                .map
+                .contains_key(&(RuleIndex(0), EventKey::from("k00000")))
+        );
+        assert!(store.map.contains_key(&(
             RuleIndex(0),
             EventKey::from(format!("k{:05}", MAX_LATEST_PAYLOADS))
         )));
         assert_eq!(
-            latest[&(RuleIndex(0), EventKey::from("k00001"))].1,
+            store.map[&(RuleIndex(0), EventKey::from("k00001"))].value,
             json!({"i": 1})
         );
-        assert_eq!(latest.len(), MAX_LATEST_PAYLOADS);
+        assert_eq!(store.map.len(), MAX_LATEST_PAYLOADS);
+        // Default budget (64 MiB) is far above the sum, so the record cap is
+        // the only binding constraint and accounting stays exact.
+        let expected: usize = store.map.values().map(|r| r.bytes).sum();
+        assert_eq!(store.total_bytes, expected);
+    }
+
+    #[test]
+    fn budget_eviction_evicts_oldest_over_threshold() {
+        let active = ActiveEvents {
+            budget_bytes: 100,
+            ..Default::default()
+        };
+        // Five records of 30 bytes each: 150 > 100, so the oldest records
+        // must be evicted until the budget is met.
+        for i in 0..5 {
+            active.record_observation(RuleIndex(0), &ek(&format!("k{i}")), &json!({"i": i}), 30);
+        }
+        let store = active.latest_payloads.lock().unwrap();
+        assert!(!store.map.contains_key(&(RuleIndex(0), ek("k0"))));
+        assert!(!store.map.contains_key(&(RuleIndex(0), ek("k1"))));
+        assert!(store.map.contains_key(&(RuleIndex(0), ek("k4"))));
+        assert!(store.total_bytes <= 100);
+        let expected: usize = store.map.values().map(|r| r.bytes).sum();
+        assert_eq!(store.total_bytes, expected);
+    }
+
+    #[test]
+    fn budget_eviction_handles_mixed_sizes() {
+        let active = ActiveEvents {
+            budget_bytes: 100,
+            ..Default::default()
+        };
+        // Large record first (90 bytes); small records push the total over,
+        // and evicting the single large record restores the budget in one step.
+        active.record_observation(RuleIndex(0), &ek("big"), &json!({"v": 0}), 90);
+        for i in 0..3 {
+            active.record_observation(RuleIndex(0), &ek(&format!("s{i}")), &json!({"i": i}), 10);
+        }
+        let store = active.latest_payloads.lock().unwrap();
+        assert!(!store.map.contains_key(&(RuleIndex(0), ek("big"))));
+        assert!(store.total_bytes <= 100);
+        let expected: usize = store.map.values().map(|r| r.bytes).sum();
+        assert_eq!(store.total_bytes, expected);
+        // Second wave: another large record forces out the oldest small one
+        // plus itself is kept only if within budget; verify exact accounting.
+        drop(store);
+        active.record_observation(RuleIndex(0), &ek("big2"), &json!({"v": 1}), 90);
+        let store = active.latest_payloads.lock().unwrap();
+        // 30 (s0..s2 = 10 each) + 90 = 120 > 100: oldest (s0, seq 1) evicted,
+        // still 100, budget met without touching big2.
+        assert!(store.map.contains_key(&(RuleIndex(0), ek("big2"))));
+        assert!(!store.map.contains_key(&(RuleIndex(0), ek("s0"))));
+        assert!(store.total_bytes <= 100);
+        let expected: usize = store.map.values().map(|r| r.bytes).sum();
+        assert_eq!(store.total_bytes, expected);
+    }
+
+    #[test]
+    fn budget_and_record_cap_both_apply() {
+        // (a) Tiny budget: evictions happen well before the record cap.
+        let active = ActiveEvents {
+            budget_bytes: 25,
+            ..Default::default()
+        };
+        for i in 0..100 {
+            active.record_observation(
+                RuleIndex(0),
+                &EventKey::from(format!("k{i}")),
+                &json!({"i": i}),
+                10,
+            );
+        }
+        let store = active.latest_payloads.lock().unwrap();
+        assert!(store.map.len() < MAX_LATEST_PAYLOADS);
+        assert!(store.total_bytes <= 25);
+        let expected: usize = store.map.values().map(|r| r.bytes).sum();
+        assert_eq!(store.total_bytes, expected);
+        // (b) Default budget: record_observation_fifo_evicts_at_cap covers
+        // the case where the 4096-record cap binds first.
+    }
+
+    #[test]
+    fn refresh_same_key_replaces_size_accounting() {
+        let active = ActiveEvents::default();
+        let large = json!({"blob": "x".repeat(100)});
+        let small = json!({"v": 1});
+        active.record_observation(RuleIndex(0), &ek("k"), &large, len(&large));
+        active.record_observation(RuleIndex(0), &ek("k"), &small, len(&small));
+        let store = active.latest_payloads.lock().unwrap();
+        assert_eq!(store.map.len(), 1);
+        assert_eq!(store.total_bytes, len(&small));
+        assert_eq!(store.map[&(RuleIndex(0), ek("k"))].value, small);
+    }
+
+    #[test]
+    fn take_falls_back_to_snapshot_after_budget_eviction() {
+        let active = ActiveEvents {
+            budget_bytes: 50,
+            ..Default::default()
+        };
+        active.insert(
+            1,
+            event(Some("k"), json!({"v": "dispatch"}), RetainStrategy::Last),
+        );
+        // A newer observation for the pair, then enough other keys to evict it.
+        active.record_observation(RuleIndex(0), &ek("k"), &json!({"v": "newest"}), 30);
+        for i in 0..3 {
+            active.record_observation(RuleIndex(0), &ek(&format!("x{i}")), &json!({}), 30);
+        }
+        // Click after eviction: the pair is gone, so the dispatch snapshot stands.
+        assert_eq!(active.take(1).unwrap().payload, json!({"v": "dispatch"}));
     }
 
     #[test]
@@ -358,8 +584,18 @@ mod tests {
         // entry at take() time.
         active.insert(1, event_for(RuleIndex(0), "k", json!({"v": "dispatch-a"})));
         active.insert(2, event_for(RuleIndex(1), "k", json!({"v": "dispatch-b"})));
-        active.record_observation(RuleIndex(0), &ek("k"), &json!({"v": "rule-a-newest"}));
-        active.record_observation(RuleIndex(1), &ek("k"), &json!({"v": "rule-b-newest"}));
+        active.record_observation(
+            RuleIndex(0),
+            &ek("k"),
+            &json!({"v": "rule-a-newest"}),
+            len(&json!({"v": "rule-a-newest"})),
+        );
+        active.record_observation(
+            RuleIndex(1),
+            &ek("k"),
+            &json!({"v": "rule-b-newest"}),
+            len(&json!({"v": "rule-b-newest"})),
+        );
         assert_eq!(
             active.take(1).unwrap().payload,
             json!({"v": "rule-a-newest"})

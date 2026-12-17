@@ -249,7 +249,7 @@ fn handle_payload_input(
     if !rule.actions.is_empty()
         && let Some(key) = &resolved_key
     {
-        active_events.record_observation(rule_idx, key, &json_value);
+        active_events.record_observation(rule_idx, key, &json_value, payload.len());
     }
 
     // Dedup check: runs on the single event-loop task before any spawn,
