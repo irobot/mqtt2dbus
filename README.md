@@ -476,6 +476,13 @@ serialized into the generated config as a `read()` template. `null` values are
 omitted from the generated config, leaving the corresponding daemon defaults
 in effect.
 
+> **Note:** setting `mqtt.password` (or `mqtt.tls.pkcs12Password`) to a
+> plaintext value bakes the secret into the generated config file in the Nix
+> store, which is world-readable — any local user can read it. Evaluation
+> emits a warning when this happens. Prefer `passwordFile` (an operator-managed
+> file on the service host, read at connect time), or a template such as
+> `{{ env('MQTT_PASS') }}` with the variable supplied out-of-band at runtime.
+
 ### Settings override
 
 The `settings` option accepts a JSON-compatible attrset that is merged into the

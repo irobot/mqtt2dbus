@@ -124,7 +124,7 @@
       pkcs12Password = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Password for the PKCS12 file; native-tls backend only. Required when pkcs12 is set.";
+        description = "Password for the PKCS12 file; native-tls backend only. Required when pkcs12 is set. Like mqtt.password, a plaintext value set here is written into the world-readable Nix store; prefer {{ env('PKCS12_PASS') }}-style templates with the variable supplied out-of-band at runtime.";
       };
     };
   };
@@ -151,7 +151,7 @@
       password = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Auth password. Rendered as a minijinja template at config load. Mutually exclusive with passwordFile.";
+        description = "Auth password. Rendered as a minijinja template at config load. Mutually exclusive with passwordFile. Should be avoided in production: a plaintext password set here is written into the generated config file in the Nix store, which is world-readable, so any local user can read it. Prefer passwordFile, or a template such as {{ env('MQTT_PASS') }} referencing a variable supplied out-of-band at service runtime.";
       };
       passwordFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -164,7 +164,10 @@
           password. Existence is not checked at evaluation time: the file
           lives on the service host, not necessarily on the eval host, and
           pathExists is unreliable for out-of-store paths under the pure
-          evaluation flake commands enforce.
+          evaluation flake commands enforce. This is the recommended file-based
+          way to supply the password: the secret stays out of the Nix store.
+          Make sure the file exists on the service host with permissions that
+          restrict it to the service user (e.g. mode 0600).
         '';
       };
       tls = lib.mkOption {
@@ -273,6 +276,19 @@
       actions = map serializeAction topic.actions;
     };
 
+  # Shared eval-time warning for secrets serialized verbatim into the
+  # generated config file; the Nix store is world-readable.
+  plaintextSecretWarning = name: optionName: ''
+    mqtt2dbus: services.mqtt2dbus.${name} is serialized in plaintext into a
+    generated config file stored in the Nix store, which is world-readable:
+    any local user can read it from the ExecStart --config-file argument.
+    Safer alternatives: set ${optionName} to a template such as
+    {{ env('MY_SECRET') }} and supply the variable out-of-band at service
+    runtime, or use a Nix option that reads the secret from a permission-
+    restricted file on the host (e.g. mqtt.passwordFile). For more advanced
+    cases consider systemd Service.LoadCredential.
+  '';
+
   # Map Nix option names to config field names. passwordFile uses the
   # minijinja read() template since MqttSettings.password is rendered at load time.
   serializeMqtt = m: let
@@ -285,7 +301,10 @@
           cert = m.tls.cert;
           key = m.tls.key;
           pkcs12 = m.tls.pkcs12;
-          pkcs12_password = m.tls.pkcs12Password;
+          pkcs12_password =
+            lib.warnIf (m.tls.pkcs12Password != null)
+            (plaintextSecretWarning "mqtt.tls.pkcs12Password" "mqtt.tls.pkcs12Password")
+            m.tls.pkcs12Password;
         };
   in
     (lib.filterAttrs (_: v: v != null) {
@@ -295,7 +314,10 @@
       password =
         if m.passwordFile != null
         then "{{ read('${m.passwordFile}') }}"
-        else m.password;
+        else
+          lib.warnIf (m.password != null)
+          (plaintextSecretWarning "mqtt.password" "mqtt.passwordFile")
+          m.password;
     })
     // (lib.optionalAttrs (tlsJson != {}) {tls = tlsJson;});
 
