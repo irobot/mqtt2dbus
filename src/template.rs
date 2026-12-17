@@ -33,6 +33,12 @@ impl Template {
         Self(s)
     }
 
+    /// The raw template string, before rendering. Lets validation inspect
+    /// literal structure of the source template (e.g. a leading `-` prefix).
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// Render through `env` against `ctx`. No error context is added here;
     /// each call site supplies its own (they carry distinct messages).
     pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<Rendered> {
@@ -126,6 +132,14 @@ mod tests {
     #[test]
     fn template_new_matches_from() {
         assert_eq!(Template::new("a".to_string()), tmpl("a"));
+    }
+
+    #[test]
+    fn template_as_str_returns_raw_string() {
+        assert_eq!(
+            tmpl("Front {{ after.camera }}").as_str(),
+            "Front {{ after.camera }}"
+        );
     }
 
     #[test]

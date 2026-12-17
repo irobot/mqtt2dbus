@@ -13,7 +13,8 @@ use tracing::warn;
 
 use crate::config::{Action, CommandAction, LabeledAction, Topic, UrlAction};
 use crate::secrets::read_file_bounded;
-use crate::template::Rendered;
+use crate::template::{Rendered, Template};
+use serde::Deserialize;
 
 /// Maximum allowed length (in bytes) for a command or any single argument.
 pub const MAX_COMMAND_LEN: usize = 4096;
@@ -78,20 +79,90 @@ pub fn build_load_environment() -> Environment<'static> {
     env
 }
 
+/// Config-side newtype for command args. Serde-transparent; the inner
+/// Template is private and [`ArgTemplate::render`] is the only way out, and
+/// it applies the literal-prefix + null-byte + length rules.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct ArgTemplate(Template);
+
+impl ArgTemplate {
+    // Deserialization goes through the serde-transparent newtype; this is
+    // the construction API for tests and non-serde callers.
+    #[allow(dead_code)]
+    pub fn new(t: Template) -> Self {
+        Self(t)
+    }
+
+    /// Render and validate this arg template. This is the single validation
+    /// point for command args:
+    ///
+    /// - **Literal-prefix rule:** the rendered output may start with `-`
+    ///   only if the raw template starts with `-` (an author-literal prefix).
+    ///   Minijinja emits literal text before the first `{{` verbatim, and all
+    ///   delimiters (`{{`, `{%`, `{#`) start with `{`, so a raw string starting
+    ///   with `-` guarantees a literal `-` in the output; otherwise a leading
+    ///   `-` would let the payload mint a flag.
+    /// - Null bytes and lengths exceeding [`MAX_COMMAND_LEN`] are rejected.
+    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedArg> {
+        let template = self.0.as_str();
+        let rendered = self
+            .0
+            .render(env, ctx)
+            .with_context(|| format!("failed to render command arg template '{template}'"))?;
+        if !template.starts_with('-') && rendered.as_str().starts_with('-') {
+            bail!(
+                "rendered argument starts with '-' but the template does not: '{template}' \
+                 (possible flag injection)"
+            );
+        }
+        let arg = rendered.as_str();
+        if let Some(pos) = arg.find('\0') {
+            bail!("argument '{}' contains a null byte", &arg[..pos]);
+        }
+        if arg.len() > MAX_COMMAND_LEN {
+            bail!(
+                "an argument is {} bytes (max {})",
+                arg.len(),
+                MAX_COMMAND_LEN
+            );
+        }
+        Ok(RenderedArg(rendered))
+    }
+}
+
+/// Spawn-safe rendered command arg. Cannot be constructed outside the
+/// [`ArgTemplate`] path: the field is private and there is no other
+/// constructor, so every value of this type has passed the
+/// literal-prefix + null-byte + length rules in [`ArgTemplate::render`]
+/// (enforced structurally, not by a compile-fail test — no trybuild in this
+/// repo).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedArg(Rendered);
+
+impl RenderedArg {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 /// A fully-rendered, validated command ready for spawning.
-/// Construction validates; an invalid value cannot exist in this type.
+/// The command field is validated at construction; args are validated at
+/// [`ArgTemplate::render`], so an invalid value cannot exist in this type.
 #[derive(Clone, Debug)]
 pub struct ExecutableCommandAction {
     /// Never template-rendered, by design: rendering it would allow
     /// payload-controlled binary substitution. Feeds
     /// `std::process::Command::new` directly.
     pub command: String,
-    pub args: Vec<Rendered>,
+    pub args: Vec<RenderedArg>,
 }
 
 impl ExecutableCommandAction {
-    /// Fails on empty command, null bytes, and strings exceeding MAX_COMMAND_LEN.
-    pub fn new(command: String, args: Vec<Rendered>) -> Result<Self, String> {
+    /// Fails on empty command, null bytes in the command, and command
+    /// strings exceeding MAX_COMMAND_LEN. Args arrive pre-validated via
+    /// [`ArgTemplate::render`].
+    pub fn new(command: String, args: Vec<RenderedArg>) -> Result<Self, String> {
         if command.is_empty() {
             return Err("command must not be empty".into());
         }
@@ -107,19 +178,6 @@ impl ExecutableCommandAction {
                 command.len(),
                 MAX_COMMAND_LEN
             ));
-        }
-        for arg in &args {
-            let arg = arg.as_str();
-            if let Some(pos) = arg.find('\0') {
-                return Err(format!("argument '{}' contains a null byte", &arg[..pos]));
-            }
-            if arg.len() > MAX_COMMAND_LEN {
-                return Err(format!(
-                    "an argument is {} bytes (max {})",
-                    arg.len(),
-                    MAX_COMMAND_LEN
-                ));
-            }
         }
         Ok(Self { command, args })
     }
@@ -270,7 +328,7 @@ impl Action {
                 let rendered_args = args
                     .iter()
                     .map(|arg| arg.render(env, ctx))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Result<Vec<RenderedArg>>>()?;
                 let exec = ExecutableCommandAction::new(command.clone(), rendered_args)
                     .map_err(|e| anyhow::anyhow!("command action validation failed: {e}"))?;
                 Ok(ExecutableAction::Command(exec))
@@ -286,6 +344,10 @@ mod tests {
 
     fn tmpl(s: &str) -> crate::template::Template {
         s.into()
+    }
+
+    fn arg(s: &str) -> ArgTemplate {
+        ArgTemplate::new(tmpl(s))
     }
 
     fn render_ctx(json: &str) -> Value {
@@ -471,7 +533,7 @@ mod tests {
                         label: tmpl("Play"),
                         config: Action::Command(CommandAction {
                             command: "mpv".into(),
-                            args: vec![tmpl("{{ camera }}.m3u8")],
+                            args: vec![arg("{{ camera }}.m3u8")],
                         }),
                     },
                 ],
@@ -497,7 +559,7 @@ mod tests {
             match &rendered.actions[1].action {
                 Action::Command(cmd) => {
                     assert_eq!(cmd.command, "mpv");
-                    assert_eq!(cmd.args, vec![tmpl("{{ camera }}.m3u8")]);
+                    assert_eq!(cmd.args, vec![arg("{{ camera }}.m3u8")]);
                 }
                 _ => panic!("expected Command"),
             }
@@ -583,10 +645,7 @@ mod tests {
 
             let action = Action::Command(CommandAction {
                 command: "mpv".to_string(),
-                args: vec![
-                    tmpl("{{ camera_name }}/index.m3u8"),
-                    tmpl("--gpu-api=opengl"),
-                ],
+                args: vec![arg("{{ camera_name }}/index.m3u8"), arg("--gpu-api=opengl")],
             });
 
             let rendered = action.to_executable(&env, &ctx).unwrap();
@@ -649,13 +708,6 @@ mod tests {
         }
 
         #[test]
-        fn test_executable_command_new_rejects_null_byte_in_arg() {
-            let err = ExecutableCommandAction::new("ok".into(), vec![Rendered::literal("a\0b")])
-                .unwrap_err();
-            assert!(err.contains("null byte"));
-        }
-
-        #[test]
         fn test_executable_command_new_rejects_long_command() {
             let long = "x".repeat(MAX_COMMAND_LEN + 1);
             let err = ExecutableCommandAction::new(long, vec![]).unwrap_err();
@@ -663,19 +715,13 @@ mod tests {
         }
 
         #[test]
-        fn test_executable_command_new_rejects_long_arg() {
-            let long = "x".repeat(MAX_COMMAND_LEN + 1);
-            let err = ExecutableCommandAction::new("ok".into(), vec![Rendered::literal(long)])
-                .unwrap_err();
-            assert!(err.contains("max"));
-        }
-
-        #[test]
         fn test_executable_command_new_accepts_valid() {
-            let exec =
-                ExecutableCommandAction::new("mpv".into(), vec![Rendered::literal("-q")]).unwrap();
+            let rendered_arg = arg("-q")
+                .render(&Environment::new(), &Value::UNDEFINED)
+                .unwrap();
+            let exec = ExecutableCommandAction::new("mpv".into(), vec![rendered_arg]).unwrap();
             assert_eq!(exec.command, "mpv");
-            assert_eq!(exec.args, vec![Rendered::literal("-q")]);
+            assert_eq!(exec.args[0].as_str(), "-q");
         }
 
         #[test]
@@ -813,6 +859,116 @@ mod tests {
                 action.to_executable(&env, &ctx).is_err(),
                 "click-time validation should reject the file:// URL"
             );
+        }
+    }
+
+    /// Literal-prefix rule tests: the rendered arg may start with `-` only
+    /// when the raw template starts with `-` (author-literal prefix).
+    mod args {
+        use super::*;
+
+        fn render_arg(template: &str, ctx_json: &str) -> Result<RenderedArg> {
+            let env = Environment::new();
+            let ctx = render_ctx(ctx_json);
+            arg(template).render(&env, &ctx)
+        }
+
+        #[test]
+        fn test_static_dash_arg_passes() {
+            assert_eq!(render_arg("-e", "{}").unwrap().as_str(), "-e");
+        }
+
+        #[test]
+        fn test_payload_minted_flag_rejected() {
+            let err = render_arg("{{ x }}", r#"{"x": "--no-config"}"#).unwrap_err();
+            assert!(err.to_string().contains("flag injection"), "got: {err}");
+        }
+
+        #[test]
+        fn test_literal_prefix_before_expression_passes() {
+            let rendered = render_arg("--url={{ x }}", r#"{"x": "evil"}"#).unwrap();
+            assert_eq!(rendered.as_str(), "--url=evil");
+        }
+
+        #[test]
+        fn test_leading_literal_text_hides_payload_flag() {
+            let rendered = render_arg("foo{{ x }}", r#"{"x": "--flag"}"#).unwrap();
+            assert_eq!(rendered.as_str(), "foo--flag");
+        }
+
+        #[test]
+        fn test_payload_rendering_without_leading_dash_passes() {
+            let rendered = render_arg("{{ x }}", r#"{"x": "normal"}"#).unwrap();
+            assert_eq!(rendered.as_str(), "normal");
+        }
+
+        #[test]
+        fn test_template_that_is_exactly_a_dash_passes() {
+            let rendered = render_arg("-", "{}").unwrap();
+            assert_eq!(rendered.as_str(), "-");
+        }
+
+        #[test]
+        fn test_empty_render_passes() {
+            let rendered = render_arg("{{ x }}", r#"{"x": ""}"#).unwrap();
+            assert_eq!(rendered.as_str(), "");
+        }
+
+        #[test]
+        fn test_whitespace_control_does_not_grant_trust() {
+            // `{{-` starts with `{`, not `-`, so the rendered output is not
+            // trusted even though the expression is payload-controlled.
+            let err = render_arg("{{- x }}", r#"{"x": "--flag"}"#).unwrap_err();
+            assert!(err.to_string().contains("flag injection"), "got: {err}");
+            let rendered = render_arg("{{- x }}", r#"{"x": "ok"}"#).unwrap();
+            assert_eq!(rendered.as_str(), "ok");
+        }
+
+        #[test]
+        fn test_arg_template_rejects_null_byte_in_rendered_arg() {
+            // NUL arrives via the payload context; the literal-prefix rule is
+            // not triggered, the null-byte check is.
+            let err = render_arg("{{ x }}", r#"{"x": "a\u0000b"}"#).unwrap_err();
+            assert!(err.to_string().contains("null byte"), "got: {err}");
+        }
+
+        #[test]
+        fn test_arg_template_rejects_over_length_arg() {
+            let long = arg(&"x".repeat(MAX_COMMAND_LEN + 1));
+            let err = long
+                .render(&Environment::new(), &render_ctx("{}"))
+                .unwrap_err();
+            assert!(err.to_string().contains("max"), "got: {err}");
+        }
+
+        #[test]
+        fn test_end_to_end_hostile_payload_rejected() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"x": "--config=/evil"}"#);
+            let action = Action::Command(CommandAction {
+                command: "someapp".to_string(),
+                args: vec![arg("{{ x }}")],
+            });
+            let err = action.to_executable(&env, &ctx).unwrap_err();
+            assert!(err.to_string().contains("flag injection"), "got: {err}");
+        }
+
+        #[test]
+        fn test_end_to_end_literal_prefixed_template_passes() {
+            let env = Environment::new();
+            let ctx = render_ctx(r#"{"x": "opengl"}"#);
+            let action = Action::Command(CommandAction {
+                command: "someapp".to_string(),
+                args: vec![arg("--gpu-api={{ x }}")],
+            });
+            let rendered = action.to_executable(&env, &ctx).unwrap();
+            match rendered {
+                ExecutableAction::Command(ExecutableCommandAction { command, args }) => {
+                    assert_eq!(command, "someapp");
+                    assert_eq!(args[0].as_str(), "--gpu-api=opengl");
+                }
+                _ => panic!("expected an ExecutableAction::Command"),
+            }
         }
     }
 

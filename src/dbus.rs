@@ -13,7 +13,7 @@ use zbus::{Connection, DeserializeDict, SerializeDict, Type};
 
 use crate::active::ActiveEvents;
 use crate::image::ImageData;
-use crate::render::ExecutableAction;
+use crate::render::{ExecutableAction, RenderedArg};
 use crate::template::Rendered;
 
 #[derive(Debug)]
@@ -134,7 +134,7 @@ pub async fn action_invoked_listener(
             ExecutableAction::Command(cmd) => {
                 debug!("spawning command: {} {:#?}", cmd.command, cmd.args);
                 Command::new(&cmd.command)
-                    .args(cmd.args.iter().map(Rendered::as_str))
+                    .args(cmd.args.iter().map(RenderedArg::as_str))
                     .spawn()
                     .inspect_err(|err| {
                         warn!(

@@ -6,6 +6,7 @@ use std::{collections::HashMap, fmt, path::PathBuf, str::FromStr};
 use tracing::{debug, warn};
 
 use crate::path::DottedPath;
+use crate::render::ArgTemplate;
 use crate::template::{Rendered, Template};
 
 #[derive(Parser, Default)]
@@ -501,11 +502,12 @@ pub struct CommandAction {
     /// payload-controlled binary substitution. `args` ARE rendered; see
     /// [`Action::to_executable`].
     pub command: String,
-    /// Args for the command. These are rendered through minijinja with the
-    /// MQTT payload as context, so their values are attacker-influenced.
-    /// The invoked program should treat them as untrusted input.
+    /// Args for the command, rendered through minijinja with the MQTT
+    /// payload as context at click time. An arg whose template does not
+    /// start with `-` may not render to something starting with `-`
+    /// (literal-prefix rule; enforced in `ArgTemplate::render`).
     #[serde(default)]
-    pub args: Vec<Template>,
+    pub args: Vec<ArgTemplate>,
 }
 
 /// Default MQTT port when TLS is not active.
@@ -905,6 +907,10 @@ mod tests {
 
     fn t(s: &str) -> Template {
         s.into()
+    }
+
+    fn a(s: &str) -> ArgTemplate {
+        ArgTemplate::new(t(s))
     }
 
     fn r(s: &str) -> Rendered {
@@ -1446,7 +1452,7 @@ mod tests {
                 panic!("expected Action::Command");
             };
             assert_eq!(command, "somecommand");
-            assert_eq!(args, vec![t("-e"), t("display notification")]);
+            assert_eq!(args, vec![a("-e"), a("display notification")]);
         }
 
         #[test]
@@ -1511,7 +1517,7 @@ mod tests {
             match &actions[1].config {
                 Action::Command(CommandAction { command, args }) => {
                     assert_eq!(command, "mpv");
-                    assert_eq!(args.as_slice(), [t("{{ camera }}")]);
+                    assert_eq!(args.as_slice(), [a("{{ camera }}")]);
                 }
                 other => panic!("expected Action::Command for second action, got: {other:?}"),
             }
@@ -1820,7 +1826,7 @@ mod tests {
             match &config.topics[0].actions[0].config {
                 Action::Command(CommandAction { command, args }) => {
                     assert_eq!(command, "/bin/echo");
-                    assert_eq!(args.as_slice(), [t("hi")]);
+                    assert_eq!(args.as_slice(), [a("hi")]);
                 }
                 other => panic!("expected Action::Command, got: {other:?}"),
             }

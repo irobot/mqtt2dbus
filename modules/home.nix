@@ -37,7 +37,7 @@
       args = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [];
-        description = "Command arguments (each entry a minijinja template). Only allowed with command.";
+        description = "Command arguments (each entry a minijinja template). Only allowed with command. A template may render to a leading '-' only if the template itself starts with '-'; otherwise such args are rejected at click time.";
       };
     };
   };
