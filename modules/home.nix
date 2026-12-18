@@ -449,10 +449,14 @@ in {
     systemd.user.services.mqtt2dbus = lib.mkIf cfg.enable {
       Unit.Description = "Relay notification messages from MQTT to D-Bus";
       Service.Type = "simple";
+      # Only the user-supplied configFile needs ExecStart escaping: it can
+      # contain spaces or systemd-special characters. The generated config
+      # path is a Nix store path (structurally safe characters), so quoting
+      # it would be a no-op.
       Service.ExecStart =
         lib.getExe effectivePackage
         + lib.optionalString (cfg.configFile != null) " --config-file ${escapeExecArg cfg.configFile}"
-        + lib.optionalString (generatedConfig != {}) " --config-file ${escapeExecArg (pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig))}";
+        + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
       Install.WantedBy = ["default.target"];
     };
   };
