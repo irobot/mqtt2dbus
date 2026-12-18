@@ -418,7 +418,7 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 | `--mqtt-host <host>`          | MQTT broker host (overrides config file)                                                                    |
 | `--mqtt-port <port>`          | MQTT broker port (overrides config file)                                                                    |
 | `--mqtt-username <u>`         | MQTT username (overrides config file)                                                                       |
-| `--mqtt-password <p>`         | MQTT password (overrides config file)                                                                       |
+| `--mqtt-password <p>`         | MQTT password (overrides config file). **Discouraged** — visible in the process list; prefer `--mqtt-password-file`. |
 | `--mqtt-password-file <path>` | Path to file containing MQTT password (mutually exclusive with `--mqtt-password`)                           |
 | `--tls-ca-cert <path>`        | CA certificate PEM path; enables TLS when set (overrides config file)                                       |
 | `--tls-cert <path>`           | Client certificate PEM path (**rustls build only**)                                                         |
@@ -428,6 +428,10 @@ MQTT2DBUS_CONFIG=/path/to/config.toml mqtt2dbus
 
 The MQTT flags are useful when the broker details differ from what's in the
 config file (e.g. overriding a remote broker for local testing).
+
+> **Note:** command-line arguments are world-readable via the process list
+> (`ps`, `/proc/<pid>/cmdline`). Don't pass the password with
+> `--mqtt-password`; use `--mqtt-password-file` instead.
 
 ## Home Manager module
 

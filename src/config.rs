@@ -30,6 +30,10 @@ pub struct Cli {
     pub username: Option<String>,
 
     /// MQTT password (overrides config; mutually exclusive with --mqtt-password-file)
+    ///
+    /// Discouraged: command-line arguments are visible to other local users
+    /// via the process list (e.g. `ps`, `/proc/<pid>/cmdline`). Prefer
+    /// --mqtt-password-file.
     #[arg(long = "mqtt-password", conflicts_with = "password_file")]
     pub password: Option<String>,
 
