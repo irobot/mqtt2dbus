@@ -8,6 +8,11 @@
 //! *payloads* stay raw; they are rendered and security-validated at click
 //! time via [`Action::to_executable`] (URL scheme allow-listing +
 //! config-level host allow-list, command null-byte/length checks).
+//!
+//! Rendering goes through two capability newtypes that the compiler keeps
+//! apart: [`LoadEnvironment`] (`env()` + `read()`, config-load-time only)
+//! and [`MessageEnvironment`] (`env()` only, per-message and click time),
+//! built by [`build_load_environment`] / [`build_message_environment`].
 
 use anyhow::{Context, Result, bail};
 use minijinja::{Environment, Value};
@@ -26,8 +31,9 @@ pub const MAX_COMMAND_LEN: usize = 4096;
 const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https"];
 
 /// Builds the base minijinja template environment with the `env()` function
-/// registered. Callers add any additional globals (e.g. `settings`) on the
-/// returned environment.
+/// registered. The public factories wrap the result in a capability
+/// newtype; additional globals (e.g. `settings`) are attached through the
+/// newtype's `add_global`.
 fn build_base_environment() -> Environment<'static> {
     let mut env = Environment::new();
 
@@ -48,18 +54,17 @@ fn build_base_environment() -> Environment<'static> {
 ///
 /// `read()` is deliberately not registered here: in these contexts the MQTT
 /// payload is part of the template context, which would let a publisher
-/// influence the file path passed to `read()`. Callers add any additional
-/// globals (e.g. `settings`) on the returned environment.
-pub fn build_message_environment() -> Environment<'static> {
-    build_base_environment()
+/// influence the file path passed to `read()`. Callers attach additional
+/// globals (e.g. `settings`) via [`MessageEnvironment::add_global`].
+pub fn build_message_environment() -> MessageEnvironment {
+    MessageEnvironment::from_environment(build_base_environment())
 }
 
 /// Config-load-time template environment: `env()` + `read()`.
 ///
 /// `read()` is scoped to this environment because config files are authored
-/// by the operator, not influenced by the MQTT payload. Callers add any
-/// additional globals on the returned environment.
-pub fn build_load_environment() -> Environment<'static> {
+/// by the operator, not influenced by the MQTT payload.
+pub fn build_load_environment() -> LoadEnvironment {
     let mut env = build_base_environment();
 
     // Register `read()` as a config-load-time function. Templates can call
@@ -79,7 +84,93 @@ pub fn build_load_environment() -> Environment<'static> {
         }
     });
 
-    env
+    LoadEnvironment::from_environment(env)
+}
+
+/// Config-load-time rendering capability: `env()` + `read()`.
+///
+/// Wraps the environment built by [`build_load_environment`] so render
+/// sites that run at config load (settings values, MQTT connection fields,
+/// topic icons, `allowed_hosts` entries) can only be handed this
+/// environment class — never the payload-facing [`MessageEnvironment`].
+///
+/// Review invariant: `from_environment` and the test-only
+/// `environment_mut` are crate-internal; nothing structurally prevents a
+/// future commit from registering `read()` in [`build_message_environment`]
+/// or wrapping a load environment where a message environment belongs.
+/// The environment-invariant tests in this module are the regression guard.
+pub struct LoadEnvironment(Environment<'static>);
+
+impl LoadEnvironment {
+    /// Wrap a raw environment. Crate-internal: production construction goes
+    /// through [`build_load_environment`].
+    pub(crate) fn from_environment(env: Environment<'static>) -> Self {
+        Self(env)
+    }
+
+    /// Render a config-side template. Delegates to [`Template::render`],
+    /// the only minijinja-level entry point.
+    pub fn render(&self, template: &Template, ctx: &Value) -> Result<Rendered> {
+        template.render(&self.0, ctx)
+    }
+
+    /// Raw environment access for load-time `render_str` calls (settings
+    /// values are rendered directly, not through a [`Template`]).
+    /// Crate-internal.
+    pub(crate) fn environment(&self) -> &Environment<'static> {
+        &self.0
+    }
+
+    /// Raw mutable environment access, test-only: lets test setup register
+    /// custom template functions on an otherwise production-shaped
+    /// environment.
+    #[cfg(test)]
+    pub(crate) fn environment_mut(&mut self) -> &mut Environment<'static> {
+        &mut self.0
+    }
+}
+
+/// Per-message and click-time rendering capability: `env()` only, no
+/// `read()` — in these contexts the MQTT payload (or its retained copy) is
+/// part of the template context, which would let a publisher influence the
+/// file path passed to `read()`.
+///
+/// Wraps the environment built by [`build_message_environment`] so render
+/// sites in those contexts can only be handed this environment class —
+/// never the load environment with its `read()`.
+///
+/// Review invariant: see [`LoadEnvironment`]. The newtype enforces *usage*
+/// at render sites, not full construction hygiene; `from_environment`,
+/// `environment_mut`, and [`MessageEnvironment::add_global`] are
+/// crate-internal.
+pub struct MessageEnvironment(Environment<'static>);
+
+impl MessageEnvironment {
+    /// Wrap a raw environment. Crate-internal: production construction goes
+    /// through [`build_message_environment`].
+    pub(crate) fn from_environment(env: Environment<'static>) -> Self {
+        Self(env)
+    }
+
+    /// Render a template against a payload-derived context. Delegates to
+    /// [`Template::render`], the only minijinja-level entry point.
+    pub fn render(&self, template: &Template, ctx: &Value) -> Result<Rendered> {
+        template.render(&self.0, ctx)
+    }
+
+    /// Raw environment access, test-only: the environment-invariant tests
+    /// assert on the registered function set through it.
+    #[cfg(test)]
+    pub(crate) fn environment(&self) -> &Environment<'static> {
+        &self.0
+    }
+
+    /// Add a global (e.g. `settings`) after construction. Crate-internal
+    /// thin delegate; the event loop and the click-time listener both
+    /// attach `settings` post-construction.
+    pub(crate) fn add_global(&mut self, name: &'static str, value: Value) {
+        self.0.add_global(name, value)
+    }
 }
 
 /// Config-side newtype for command args. Serde-transparent; the inner
@@ -107,11 +198,10 @@ impl ArgTemplate {
     ///   with `-` guarantees a literal `-` in the output; otherwise a leading
     ///   `-` would let the payload mint a flag.
     /// - Null bytes and lengths exceeding [`MAX_COMMAND_LEN`] are rejected.
-    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedArg> {
+    pub fn render(&self, env: &MessageEnvironment, ctx: &Value) -> Result<RenderedArg> {
         let template = self.0.as_str();
-        let rendered = self
-            .0
-            .render(env, ctx)
+        let rendered = env
+            .render(&self.0, ctx)
             .with_context(|| format!("failed to render command arg template '{template}'"))?;
         if !template.starts_with('-') && rendered.as_str().starts_with('-') {
             bail!(
@@ -236,22 +326,20 @@ fn validate_action_url(url: &Rendered, allowlist: &AllowedHosts) -> Result<Rende
 impl Topic {
     /// Render all templates. Action labels are rendered; action payloads are
     /// carried through raw for click-time rendering and validation.
-    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<RenderedTopic> {
-        let title = self
-            .title
-            .render(env, ctx)
+    pub fn render(&self, env: &MessageEnvironment, ctx: &Value) -> Result<RenderedTopic> {
+        let title = env
+            .render(&self.title, ctx)
             .with_context(|| format!("failed to render title for topic {}", self.pattern))?;
 
-        let body = self
-            .body
-            .render(env, ctx)
+        let body = env
+            .render(&self.body, ctx)
             .with_context(|| format!("failed to render body for topic {}", self.pattern))?;
 
         let image = self
             .image
             .as_ref()
             .map(|template| {
-                template.render(env, ctx).with_context(|| {
+                env.render(template, ctx).with_context(|| {
                     format!(
                         "failed to render image template: {} for topic: {}",
                         self.pattern, template
@@ -279,7 +367,7 @@ impl Topic {
             .app_name
             .as_ref()
             .map(|template| {
-                template.render(env, ctx).with_context(|| {
+                env.render(template, ctx).with_context(|| {
                     format!("failed to render app_name for topic {}", self.pattern)
                 })
             })
@@ -299,9 +387,8 @@ impl Topic {
 impl LabeledAction {
     /// Render the label template. The action payload is untouched; it is
     /// rendered and validated at click time by [`Action::to_executable`].
-    pub fn render_label(&self, env: &Environment<'_>, ctx: &Value) -> Result<Rendered> {
-        self.label
-            .render(env, ctx)
+    pub fn render_label(&self, env: &MessageEnvironment, ctx: &Value) -> Result<Rendered> {
+        env.render(&self.label, ctx)
             .with_context(|| format!("failed to render action label '{}'", self.label))
     }
 }
@@ -311,14 +398,14 @@ impl Action {
     /// The `command` field is intentionally NOT rendered, preventing payload-controlled binary substitution.
     pub fn to_executable(
         &self,
-        env: &Environment<'_>,
+        env: &MessageEnvironment,
         ctx: &Value,
         allowlist: &AllowedHosts,
     ) -> Result<ExecutableAction> {
         match self {
             Action::Url(UrlAction { url }) => {
-                let rendered_url = url
-                    .render(env, ctx)
+                let rendered_url = env
+                    .render(url, ctx)
                     .with_context(|| format!("failed to render action URL template '{url}'"))?;
                 let validated = validate_action_url(&rendered_url, allowlist)?;
                 Ok(ExecutableAction::Url(validated))
@@ -353,9 +440,9 @@ mod tests {
         serde_json::from_str(json).expect("failed to parse render context as JSON")
     }
 
-    /// Build a minijinja Environment with an `env()` function backed by
+    /// Build a message environment with an `env()` function backed by
     /// the provided map — no global process env involved.
-    fn test_env(vars: &[(&str, &str)]) -> Environment<'static> {
+    fn test_env(vars: &[(&str, &str)]) -> MessageEnvironment {
         let map: HashMap<String, String> = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -366,13 +453,25 @@ mod tests {
                 .map(Value::from)
                 .unwrap_or(Value::UNDEFINED)
         });
-        env
+        MessageEnvironment::from_environment(env)
     }
 
-    /// Build a test environment from the production load-time factory, so
-    /// the `read()` tests exercise the real registration.
-    fn test_env_with_read() -> Environment<'static> {
+    /// Build a test load environment from the production load-time
+    /// factory, so the `read()` tests exercise the real registration.
+    fn test_env_with_read() -> LoadEnvironment {
         build_load_environment()
+    }
+
+    /// Fresh empty message environment for tests that only need plain
+    /// template rendering (no `env()`/`read()` functions).
+    fn msg_env() -> MessageEnvironment {
+        MessageEnvironment::from_environment(Environment::new())
+    }
+
+    /// Fresh empty load environment for tests that call load-time APIs
+    /// (e.g. `AllowedHosts::from_templates`).
+    fn test_load_env() -> LoadEnvironment {
+        LoadEnvironment::from_environment(Environment::new())
     }
 
     mod topic {
@@ -380,7 +479,7 @@ mod tests {
 
         #[test]
         fn test_render_drops_empty_image() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx("{}");
 
             let topic = Topic {
@@ -402,7 +501,7 @@ mod tests {
 
         #[test]
         fn test_render_propagates_error() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx("{}");
 
             let topic = Topic {
@@ -423,7 +522,7 @@ mod tests {
 
         #[test]
         fn test_render_replaces_template_variables() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
             let topic = Topic {
@@ -446,7 +545,7 @@ mod tests {
 
         #[test]
         fn test_render_replaces_nested_template_variables() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(
                 r#"{
                     "after": {
@@ -478,7 +577,7 @@ mod tests {
 
         #[test]
         fn test_render_image_template_with_settings() {
-            let mut env = Environment::new();
+            let mut env = msg_env();
             env.add_global(
                 "settings",
                 Value::from_pairs([("frigate_base_url", "https://frigate.example.com")]),
@@ -513,7 +612,7 @@ mod tests {
 
         #[test]
         fn test_render_topic_with_valid_actions() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"camera": "front"}"#);
 
             let topic = Topic {
@@ -566,7 +665,7 @@ mod tests {
 
         #[test]
         fn test_render_app_name_default() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx("{}");
 
             let topic = Topic {
@@ -590,7 +689,7 @@ mod tests {
         fn test_render_app_name_payload_rendered() {
             // The icon is finalized at config load time, not per message;
             // app_name stays payload-rendered (display-label only).
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"camera": "front_door"}"#);
 
             let topic = Topic {
@@ -616,7 +715,7 @@ mod tests {
 
         #[test]
         fn test_render_labeled_action() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
             let labeled = LabeledAction {
@@ -639,7 +738,7 @@ mod tests {
 
         #[test]
         fn test_render_action_command_renders_args() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
             let action = Action::Command(CommandAction {
@@ -663,7 +762,7 @@ mod tests {
 
         #[test]
         fn test_render_action_command_does_not_render_command_field() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"camera_name": "evil"}"#);
             let action = Action::Command(CommandAction {
                 command: "{{ camera_name }}".to_string(), // would be dangerous if rendered
@@ -682,7 +781,7 @@ mod tests {
 
         #[test]
         fn test_render_action_url() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
             let action = Action::Url(UrlAction {
@@ -721,9 +820,7 @@ mod tests {
 
         #[test]
         fn test_executable_command_new_accepts_valid() {
-            let rendered_arg = arg("-q")
-                .render(&Environment::new(), &Value::UNDEFINED)
-                .unwrap();
+            let rendered_arg = arg("-q").render(&msg_env(), &Value::UNDEFINED).unwrap();
             let exec = ExecutableCommandAction::new("mpv".into(), vec![rendered_arg]).unwrap();
             assert_eq!(exec.command, "mpv");
             assert_eq!(exec.args[0].as_str(), "-q");
@@ -731,7 +828,7 @@ mod tests {
 
         #[test]
         fn test_url_scheme_http_allowed() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{}"#);
             let action = Action::Url(UrlAction {
                 url: tmpl("http://example.com"),
@@ -747,7 +844,7 @@ mod tests {
 
         #[test]
         fn test_url_scheme_https_allowed() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{}"#);
             let action = Action::Url(UrlAction {
                 url: tmpl("https://example.com"),
@@ -763,7 +860,7 @@ mod tests {
 
         #[test]
         fn test_url_scheme_file_rejected() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{}"#);
             let action = Action::Url(UrlAction {
                 url: tmpl("file:///etc/passwd"),
@@ -777,7 +874,7 @@ mod tests {
 
         #[test]
         fn test_url_scheme_custom_app_rejected() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{}"#);
             let action = Action::Url(UrlAction {
                 url: tmpl("myapp://open/something"),
@@ -792,7 +889,7 @@ mod tests {
         #[test]
         fn test_url_scheme_payload_controlled_rejected() {
             // Simulates a compromised publisher injecting a file:// URL via template
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
             let action = Action::Url(UrlAction {
                 url: tmpl("{{ url }}"),
@@ -806,7 +903,7 @@ mod tests {
 
         #[test]
         fn test_url_scheme_invalid_url_rejected() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{}"#);
             let action = Action::Url(UrlAction {
                 url: tmpl("not a url"),
@@ -820,7 +917,7 @@ mod tests {
 
         #[test]
         fn test_render_topic_with_invalid_command_fails_at_click_time() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx("{}");
 
             let topic = Topic {
@@ -857,7 +954,7 @@ mod tests {
             // A compromised publisher injects a file:// URL via the payload.
             // Dispatch-time rendering keeps the template verbatim; the scheme
             // allow-list only applies when the action is rendered at click time.
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
 
             let topic = Topic {
@@ -893,11 +990,11 @@ mod tests {
             // Same shape as the file:// test, but for the host allow-list:
             // dispatch-time rendering keeps the template verbatim; the
             // host policy applies when the action is rendered at click time.
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"url": "http://169.254.169.254/latest/meta-data"}"#);
             let allowlist = AllowedHosts::from_templates(
                 vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
-                &env,
+                &test_load_env(),
             )
             .expect("valid test allow-list");
 
@@ -929,11 +1026,11 @@ mod tests {
 
         #[test]
         fn test_payload_controlled_url_to_allowed_host_passes_at_click() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"url": "http://example.com/open"}"#);
             let allowlist = AllowedHosts::from_templates(
                 vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
-                &env,
+                &test_load_env(),
             )
             .expect("valid test allow-list");
 
@@ -975,7 +1072,7 @@ mod tests {
         use super::*;
 
         fn render_arg(template: &str, ctx_json: &str) -> Result<RenderedArg> {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(ctx_json);
             arg(template).render(&env, &ctx)
         }
@@ -1042,15 +1139,13 @@ mod tests {
         #[test]
         fn test_arg_template_rejects_over_length_arg() {
             let long = arg(&"x".repeat(MAX_COMMAND_LEN + 1));
-            let err = long
-                .render(&Environment::new(), &render_ctx("{}"))
-                .unwrap_err();
+            let err = long.render(&msg_env(), &render_ctx("{}")).unwrap_err();
             assert!(err.to_string().contains("max"), "got: {err}");
         }
 
         #[test]
         fn test_end_to_end_hostile_payload_rejected() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"x": "--config=/evil"}"#);
             let action = Action::Command(CommandAction {
                 command: "someapp".to_string(),
@@ -1064,7 +1159,7 @@ mod tests {
 
         #[test]
         fn test_end_to_end_literal_prefixed_template_passes() {
-            let env = Environment::new();
+            let env = msg_env();
             let ctx = render_ctx(r#"{"x": "opengl"}"#);
             let action = Action::Command(CommandAction {
                 command: "someapp".to_string(),
@@ -1164,22 +1259,13 @@ mod tests {
             let env = test_env_with_read();
             let ctx = render_ctx("{}");
 
-            let topic = Topic {
-                pattern: "t".into(),
-                title: tmpl(&format!("{{{{ read('{}') }}}}", file.path().display())),
-                body: tmpl("b"),
-                image: None,
-                actions: Vec::new(),
-                app_name: None,
-                icon: None,
-                event_key: None,
-                renotify_on: Vec::new(),
-                retain: None,
-            };
-
-            let rendered = topic.render(&env, &ctx).unwrap();
+            // `read()` is a load-time capability: it is exercised through a
+            // plain Template rendered by the load environment, not through
+            // `Topic::render` (which only accepts a MessageEnvironment).
+            let template = tmpl(&format!("{{{{ read('{}') }}}}", file.path().display()));
+            let rendered = env.render(&template, &ctx).unwrap();
             // Trailing newline is trimmed.
-            assert_eq!(rendered.title.as_str(), "my_secret_value");
+            assert_eq!(rendered.as_str(), "my_secret_value");
         }
 
         #[test]
@@ -1192,22 +1278,10 @@ mod tests {
             let env = test_env_with_read();
             let ctx = render_ctx("{}");
 
-            let topic = Topic {
-                pattern: "t".into(),
-                title: tmpl(&format!("[{{{{ read('{}') }}}}]", path.display())),
-                body: tmpl("b"),
-                image: None,
-                actions: Vec::new(),
-                app_name: None,
-                icon: None,
-                event_key: None,
-                renotify_on: Vec::new(),
-                retain: None,
-            };
-
-            let rendered = topic.render(&env, &ctx).unwrap();
+            let template = tmpl(&format!("[{{{{ read('{}') }}}}]", path.display()));
+            let rendered = env.render(&template, &ctx).unwrap();
             // Missing file → UNDEFINED → renders as empty string.
-            assert_eq!(rendered.title.as_str(), "[]");
+            assert_eq!(rendered.as_str(), "[]");
         }
 
         #[test]
@@ -1220,22 +1294,27 @@ mod tests {
             let env = test_env_with_read();
             let ctx = render_ctx("{}");
 
-            let topic = Topic {
-                pattern: "t".into(),
-                title: tmpl(&format!("[{{{{ read('{}') }}}}]", file.path().display())),
-                body: tmpl("b"),
-                image: None,
-                actions: Vec::new(),
-                app_name: None,
-                icon: None,
-                event_key: None,
-                renotify_on: Vec::new(),
-                retain: None,
-            };
-
-            let rendered = topic.render(&env, &ctx).unwrap();
+            let template = tmpl(&format!("[{{{{ read('{}') }}}}]", file.path().display()));
+            let rendered = env.render(&template, &ctx).unwrap();
             // Only the final trailing newline is trimmed; internal newlines preserved.
-            assert_eq!(rendered.title.as_str(), "[line1\nline2]");
+            assert_eq!(rendered.as_str(), "[line1\nline2]");
+        }
+
+        #[test]
+        fn test_newtype_render_delegates_to_template_render() {
+            // Both newtypes expose render() as the only template entry;
+            // the raw environment stays private.
+            let load_env = test_load_env();
+            let message_env = msg_env();
+            let ctx = render_ctx(r#"{"k": "v"}"#);
+            assert_eq!(
+                load_env.render(&tmpl("static"), &ctx).unwrap().as_str(),
+                "static"
+            );
+            assert_eq!(
+                message_env.render(&tmpl("{{ k }}"), &ctx).unwrap().as_str(),
+                "v"
+            );
         }
 
         #[test]
@@ -1244,9 +1323,14 @@ mod tests {
             let ctx = render_ctx("{}");
 
             // env() is registered: rendering succeeds (undefined renders empty).
-            assert!(env.render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx).is_ok());
+            assert!(
+                env.environment()
+                    .render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx)
+                    .is_ok()
+            );
             // read() is not: calling an unknown function is a render error.
             let err = env
+                .environment()
                 .render_str("{{ read('/etc/hostname') }}", &ctx)
                 .expect_err("read() must not be callable in the message environment");
             assert!(err.to_string().contains("unknown"), "got: {err}");
@@ -1262,13 +1346,18 @@ mod tests {
             let env = build_load_environment();
             let ctx = render_ctx("{}");
 
-            assert!(env.render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx).is_ok());
+            assert!(
+                env.environment()
+                    .render_str("[{{ env('NO_SUCH_VAR') }}]", &ctx)
+                    .is_ok()
+            );
             assert_eq!(
-                env.render_str(
-                    &format!("{{{{ read('{}') }}}}", file.path().display()),
-                    &ctx
-                )
-                .unwrap(),
+                env.environment()
+                    .render_str(
+                        &format!("{{{{ read('{}') }}}}", file.path().display()),
+                        &ctx
+                    )
+                    .unwrap(),
                 "load-secret"
             );
         }
@@ -1285,7 +1374,7 @@ mod tests {
             let env = build_load_environment();
             let ctx = render_ctx("{}");
             let template = tmpl(&format!("{{{{ read('{}') }}}}", file.path().display()));
-            let rendered = template.render(&env, &ctx).unwrap();
+            let rendered = env.render(&template, &ctx).unwrap();
             assert_eq!(rendered.as_str(), "secret-from-file");
         }
     }

@@ -1,12 +1,12 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use minijinja::{Environment, Value};
+use minijinja::Value;
 use serde::Deserialize;
 use std::{collections::HashMap, fmt, path::PathBuf, str::FromStr};
 use tracing::{debug, warn};
 
 use crate::path::DottedPath;
-use crate::render::ArgTemplate;
+use crate::render::{ArgTemplate, LoadEnvironment};
 use crate::template::{Rendered, Template};
 use crate::urlpolicy::{AllowedHosts, HostTemplate};
 
@@ -99,11 +99,11 @@ pub struct TlsSettings {
 impl TlsSettings {
     /// Consume into the post-render shape; `pkcs12_password` is rendered
     /// through minijinja. File paths pass through unchanged.
-    fn finalize(self, env: &Environment<'_>) -> Result<RenderedTls> {
+    fn finalize(self, env: &LoadEnvironment) -> Result<RenderedTls> {
         #[cfg(feature = "native-tls")]
         let pkcs12_password = match self.pkcs12_password {
             Some(pw) => Some(
-                pw.render(env, &Value::UNDEFINED)
+                env.render(&pw, &Value::UNDEFINED)
                     .with_context(|| "failed to render mqtt.tls.pkcs12_password")?,
             ),
             None => None,
@@ -127,25 +127,25 @@ impl TlsSettings {
 impl MqttSettings {
     /// Consume into the post-render shape; connection string fields
     /// (`host`, `username`, `password`) are rendered through minijinja.
-    fn finalize(self, env: &Environment<'_>) -> Result<RenderedMqtt> {
+    fn finalize(self, env: &LoadEnvironment) -> Result<RenderedMqtt> {
         let host = self
             .host
             .map(|h| {
-                h.render(env, &Value::UNDEFINED)
+                env.render(&h, &Value::UNDEFINED)
                     .with_context(|| "failed to render mqtt host")
             })
             .transpose()?;
         let username = self
             .username
             .map(|u| {
-                u.render(env, &Value::UNDEFINED)
+                env.render(&u, &Value::UNDEFINED)
                     .with_context(|| "failed to render mqtt username")
             })
             .transpose()?;
         let password = self
             .password
             .map(|p| {
-                p.render(env, &Value::UNDEFINED)
+                env.render(&p, &Value::UNDEFINED)
                     .with_context(|| "failed to render mqtt password")
             })
             .transpose()?;
@@ -454,7 +454,7 @@ impl FinalizedConfig {
 }
 
 impl Config {
-    fn finalize(self, env: &Environment<'_>) -> Result<FinalizedConfig> {
+    fn finalize(self, env: &LoadEnvironment) -> Result<FinalizedConfig> {
         // Validate topic patterns and event key/renotify/retain fields at load time.
         for topic in &self.topics {
             validate_topic_pattern(&topic.pattern)?;
@@ -468,6 +468,7 @@ impl Config {
             if let serde_json::Value::String(s) = value {
                 let had_template_syntax = s.contains("{{");
                 let rendered = env
+                    .environment()
                     .render_str(s, &Value::UNDEFINED)
                     .with_context(|| format!("failed to render setting '{}'", key))?;
                 if had_template_syntax && rendered.is_empty() {
@@ -773,9 +774,8 @@ impl IconTemplate {
     }
 
     /// Render through the load-time environment with no template context.
-    pub fn render(&self, env: &Environment<'_>) -> Result<Rendered> {
-        self.0
-            .render(env, &Value::UNDEFINED)
+    pub fn render(&self, env: &LoadEnvironment) -> Result<Rendered> {
+        env.render(&self.0, &Value::UNDEFINED)
             .with_context(|| format!("failed to render icon template '{}'", self.0))
     }
 }
@@ -940,7 +940,7 @@ impl Cli {
 
 /// Load and merge multiple config files in order. Later files override earlier ones.
 /// Format is determined by file extension (.toml or .json).
-pub fn load_config_files(paths: &[PathBuf], env: &Environment<'_>) -> Result<FinalizedConfig> {
+pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<FinalizedConfig> {
     if paths.is_empty() {
         bail!("no config files specified");
     }
@@ -1000,6 +1000,7 @@ pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Vec<P
 mod tests {
 
     use super::*;
+    use minijinja::Environment;
     use std::io::Write;
     use std::path::Path;
 
@@ -1074,9 +1075,9 @@ mod tests {
         file
     }
 
-    /// Build a minijinja Environment with an `env()` function backed by
+    /// Build a load-time environment with an `env()` function backed by
     /// the provided map — no global process env involved.
-    fn test_env(vars: &[(&str, &str)]) -> Environment<'static> {
+    fn test_env(vars: &[(&str, &str)]) -> LoadEnvironment {
         let map: HashMap<String, String> = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1087,7 +1088,13 @@ mod tests {
                 .map(Value::from)
                 .unwrap_or(Value::UNDEFINED)
         });
-        env
+        LoadEnvironment::from_environment(env)
+    }
+
+    /// Fresh empty load environment for tests that do not need any
+    /// template functions.
+    fn test_load_env() -> LoadEnvironment {
+        LoadEnvironment::from_environment(Environment::new())
     }
 
     const VALID_CONFIG: &str = r#"
@@ -1197,7 +1204,7 @@ mod tests {
                 host = "localhost"
             "#,
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("pattern with '+' should be rejected at load time");
             let chain = err_chain(&err);
             assert!(
@@ -1222,7 +1229,7 @@ mod tests {
                 host = "localhost"
             "##,
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("bare '#' pattern should be rejected at load time");
             let chain = err_chain(&err);
             assert!(
@@ -1247,7 +1254,7 @@ mod tests {
                 host = "localhost"
             "#,
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("mid-pattern '#' should be rejected at load time");
             let chain = err_chain(&err);
             assert!(
@@ -1272,7 +1279,7 @@ mod tests {
                 host = "localhost"
             "#,
             );
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
             assert_eq!(config.topics[0].rule.pattern.as_str(), "frigate/events/#");
             Ok(())
         }
@@ -1431,7 +1438,7 @@ mod tests {
             let path = write_temp_config(
                 "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nrenotify_on = [\"after.severity\"]\n",
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("renotify_on without event_key should fail to load");
             let chain = err_chain(&err);
             assert!(
@@ -1446,7 +1453,7 @@ mod tests {
             let path = write_temp_config(
                 "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nretain = \"first\"\n",
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("retain without event_key should fail to load");
             let chain = err_chain(&err);
             assert!(
@@ -1463,7 +1470,7 @@ mod tests {
                     "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = {bad_path:?}\n"
                 );
                 let path = write_temp_config(&topic_toml);
-                let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                     .expect_err("invalid event_key path should fail to load");
                 let chain = err_chain(&err);
                 assert!(
@@ -1475,7 +1482,7 @@ mod tests {
                     "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = \"after.id\"\nrenotify_on = [{bad_path:?}]\n"
                 );
                 let path = write_temp_config(&topic_toml);
-                let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                     .expect_err("invalid renotify_on path should fail to load");
                 let chain = err_chain(&err);
                 assert!(
@@ -1491,7 +1498,7 @@ mod tests {
             let path = write_temp_config(
                 "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nevent_key = \"after.data.detections[0]\"\nrenotify_on = [\"after.severity\", \"after.end_time\"]\nretain = \"last\"\n",
             );
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             let topic = &config.topics[0].rule;
             assert_eq!(topic.event_key, Some(p("after.data.detections[0]")));
@@ -1599,7 +1606,7 @@ mod tests {
                 host = "localhost"
             "#,
             );
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.topics.len(), 1);
             let actions = &config.topics[0].rule.actions;
@@ -1646,7 +1653,7 @@ mod tests {
                 host = "localhost"
             "#,
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("an action with both `url` and `command` should be rejected");
             let chain = err_chain(&err);
             assert!(
@@ -1663,7 +1670,7 @@ mod tests {
         #[test]
         fn test_load_valid_config() -> Result<()> {
             let path = write_temp_config(VALID_CONFIG);
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(rstr(&config.mqtt.host), Some("localhost"));
             assert_eq!(config.mqtt.port, None);
@@ -1682,7 +1689,7 @@ mod tests {
             let path = temp.path().to_path_buf();
             std::fs::remove_file(&path).expect("failed to remove temp file");
 
-            let err = load_config_files(&[path], &Environment::new())
+            let err = load_config_files(&[path], &test_load_env())
                 .expect_err("missing file should fail to load");
             let chain = err_chain(&err);
             assert!(
@@ -1695,7 +1702,7 @@ mod tests {
         #[test]
         fn test_load_invalid_toml() -> Result<()> {
             let path = write_temp_config("this is {{{ not valid toml");
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("invalid TOML should fail to load");
             let chain = err_chain(&err);
             assert!(
@@ -1708,7 +1715,7 @@ mod tests {
         #[test]
         fn test_load_minimal_config_defaults() -> Result<()> {
             let path = write_temp_config("[settings]\n");
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert!(config.topics.is_empty());
             assert_eq!(config.mqtt.host, None);
@@ -1719,7 +1726,7 @@ mod tests {
         #[test]
         fn test_load_mqtt_without_host_defaults_to_empty() -> Result<()> {
             let path = write_temp_config("[mqtt]\nport = 1883\n");
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.mqtt.host, None);
             assert_eq!(config.mqtt.port, Some(port(1883)));
@@ -1731,7 +1738,7 @@ mod tests {
             let path = write_temp_config(
                 "[mqtt]\nhost = \"localhost\"\n\n[[topics]]\nmatch = \"frigate/events\"\nbody = \"hello\"\n",
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("topic missing `title` should fail to load");
             let chain = err_chain(&err);
             assert!(
@@ -1809,7 +1816,7 @@ mod tests {
                 brocker = "localhost"
             "#,
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("unknown top-level field should be rejected at load time");
             let chain = err_chain(&err);
             assert!(
@@ -1839,7 +1846,7 @@ mod tests {
                 keep_alive = 60
             "#,
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("unknown mqtt field should be rejected at load time");
             let chain = err_chain(&err);
             assert!(
@@ -1856,7 +1863,7 @@ mod tests {
         #[test]
         fn test_load_json_valid_config() -> Result<()> {
             let path = write_temp_json_config(VALID_JSON_CONFIG);
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(rstr(&config.mqtt.host), Some("localhost"));
             assert_eq!(config.mqtt.port, None);
@@ -1872,7 +1879,7 @@ mod tests {
         #[test]
         fn test_load_json_topics_only() -> Result<()> {
             let path = write_temp_json_config(TOPICS_ONLY_JSON);
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.mqtt.host, None);
             assert_eq!(config.topics.len(), 1);
@@ -1886,7 +1893,7 @@ mod tests {
             let path = write_temp_json_config(
                 r#"{"topics": [], "mqtt": {"host": "localhost"}, "unknown_field": 1}"#,
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("unknown field should be rejected");
             let chain = err_chain(&err);
             assert!(
@@ -1905,7 +1912,7 @@ mod tests {
             let path = write_temp_json_config(
                 r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Open", "url": "https://example.com"}]}], "mqtt": {"host": "localhost"}}"#,
             );
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.topics[0].rule.actions.len(), 1);
             assert_eq!(config.topics[0].rule.actions[0].label, t("Open"));
@@ -1921,7 +1928,7 @@ mod tests {
             let path = write_temp_json_config(
                 r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Run", "command": "/bin/echo", "args": ["hi"]}]}], "mqtt": {"host": "localhost"}}"#,
             );
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.topics[0].rule.actions.len(), 1);
             assert_eq!(config.topics[0].rule.actions[0].label, t("Run"));
@@ -1942,7 +1949,7 @@ mod tests {
             let file = builder.tempfile().expect("failed to create temp file");
             std::fs::write(file.path(), "[mqtt]\nhost = \"localhost\"\n")?;
 
-            let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[file.path().to_path_buf()], &test_load_env())
                 .expect_err("no extension should fail");
             let chain = err_chain(&err);
             assert!(
@@ -1959,7 +1966,7 @@ mod tests {
             let file = builder.tempfile().expect("failed to create temp file");
             std::fs::write(file.path(), "host: localhost\n")?;
 
-            let err = load_config_files(&[file.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[file.path().to_path_buf()], &test_load_env())
                 .expect_err("unsupported extension should fail");
             let chain = err_chain(&err);
             assert!(
@@ -1971,8 +1978,7 @@ mod tests {
 
         #[test]
         fn test_load_config_files_empty_list() -> Result<()> {
-            let err =
-                load_config_files(&[], &Environment::new()).expect_err("empty list should fail");
+            let err = load_config_files(&[], &test_load_env()).expect_err("empty list should fail");
             assert!(err.to_string().contains("no config files specified"));
             Ok(())
         }
@@ -1990,7 +1996,7 @@ mod tests {
 
             let config = load_config_files(
                 &[file1.path().to_path_buf(), file2.path().to_path_buf()],
-                &Environment::new(),
+                &test_load_env(),
             )?;
 
             assert_eq!(
@@ -2017,7 +2023,7 @@ mod tests {
 
             let config = load_config_files(
                 &[file1.path().to_path_buf(), file2.path().to_path_buf()],
-                &Environment::new(),
+                &test_load_env(),
             )?;
 
             assert_eq!(config.topics.len(), 2);
@@ -2033,7 +2039,7 @@ mod tests {
 
             let config = load_config_files(
                 &[file1.path().to_path_buf(), file2.path().to_path_buf()],
-                &Environment::new(),
+                &test_load_env(),
             )?;
 
             assert_eq!(rstr(&config.mqtt.host), Some("second"));
@@ -2054,7 +2060,7 @@ mod tests {
                     toml_file.path().to_path_buf(),
                     json_file.path().to_path_buf(),
                 ],
-                &Environment::new(),
+                &test_load_env(),
             )?;
 
             assert_eq!(
@@ -2077,7 +2083,7 @@ mod tests {
         #[test]
         fn test_load_valid_toml_allowlist() -> Result<()> {
             let path = write_temp_config("allowed_hosts = [\"Frigate.Example.com\"]\n");
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             let allowlist = config
                 .allowed_hosts
@@ -2092,7 +2098,7 @@ mod tests {
         #[test]
         fn test_load_valid_json_allowlist() -> Result<()> {
             let path = write_temp_json_config(r#"{"allowed_hosts": ["example.com"]}"#);
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             let allowlist = config
                 .allowed_hosts
@@ -2113,7 +2119,7 @@ mod tests {
                 ("userinfo entry", "user@example.com"),
             ] {
                 let path = write_temp_config(&format!("allowed_hosts = [\"{entry}\"]\n"));
-                let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+                let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                     .expect_err("invalid entry should be rejected at load");
                 let chain = err_chain(&err);
                 assert!(
@@ -2164,7 +2170,7 @@ mod tests {
         #[test]
         fn test_absent_field_is_none() -> Result<()> {
             let path = write_temp_config("[settings]\n");
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert!(config.allowed_hosts.is_none());
             Ok(())
@@ -2173,7 +2179,7 @@ mod tests {
         #[test]
         fn test_empty_list_is_some_empty() -> Result<()> {
             let path = write_temp_config("allowed_hosts = []\n");
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             let allowlist = config
                 .allowed_hosts
@@ -2189,7 +2195,7 @@ mod tests {
 
             let config = load_config_files(
                 &[file1.path().to_path_buf(), file2.path().to_path_buf()],
-                &Environment::new(),
+                &test_load_env(),
             )?;
 
             let allowlist = config.allowed_hosts.expect("field should be present");
@@ -2205,7 +2211,7 @@ mod tests {
 
             let config = load_config_files(
                 &[file1.path().to_path_buf(), file2.path().to_path_buf()],
-                &Environment::new(),
+                &test_load_env(),
             )?;
 
             let allowlist = config.allowed_hosts.expect("base value should be kept");
@@ -2293,7 +2299,7 @@ mod tests {
             ca_cert = "/etc/ssl/ca.pem"
         "#,
             );
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
             let tls = config.mqtt.tls.expect("tls section should be present");
             assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/etc/ssl/ca.pem")));
             Ok(())
@@ -2386,7 +2392,7 @@ mod tests {
             bogus   = true
         "#,
             );
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("unknown tls field should be rejected");
             let chain = err_chain(&err);
             assert!(
@@ -2399,7 +2405,7 @@ mod tests {
         #[test]
         fn test_tls_absent_by_default() -> Result<()> {
             let path = write_temp_config("[mqtt]\nhost = \"localhost\"\n");
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
             assert!(config.mqtt.tls.is_none());
             Ok(())
         }
@@ -2512,7 +2518,7 @@ mod tests {
             let path = write_temp_json_config(
                 r#"{"mqtt": {"host": "localhost", "tls": {"ca_cert": "/etc/ssl/ca.pem"}}}"#,
             );
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
             assert!(config.mqtt.tls.is_some());
             Ok(())
         }
@@ -2562,7 +2568,7 @@ mod tests {
         #[test]
         fn test_port_serde_rejects_zero_toml() -> Result<()> {
             let path = write_temp_config("[mqtt]\nport = 0\n");
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("port 0 should be rejected");
             let chain = err_chain(&err);
             assert!(
@@ -2575,7 +2581,7 @@ mod tests {
         #[test]
         fn test_port_serde_rejects_zero_json() -> Result<()> {
             let path = write_temp_json_config(r#"{"mqtt": {"port": 0}}"#);
-            let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("port 0 should be rejected");
             let chain = err_chain(&err);
             assert!(
@@ -2588,7 +2594,7 @@ mod tests {
         #[test]
         fn test_port_serde_accepts_valid_port() -> Result<()> {
             let path = write_temp_config("[mqtt]\nport = 8883\n");
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
             assert_eq!(config.mqtt.port, Some(port(8883)));
             Ok(())
         }
@@ -2867,7 +2873,7 @@ mod tests {
                 host = "localhost"
             "#,
             );
-            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.topics[0].icon, Rendered::EMPTY);
             Ok(())

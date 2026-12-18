@@ -17,10 +17,11 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result, bail};
-use minijinja::{Environment, Value};
+use minijinja::Value;
 use serde::Deserialize;
 use url::Url;
 
+use crate::render::LoadEnvironment;
 use crate::template::{Rendered, Template};
 
 /// Characters that never appear in a valid bare-host entry: wildcard,
@@ -52,11 +53,10 @@ impl HostTemplate {
     /// entries: templates cannot be validated before rendering, so the
     /// bare-hostname rule is enforced here, post-render. Failures abort
     /// config load.
-    pub fn render(&self, env: &Environment<'_>) -> Result<RenderedHost> {
+    pub fn render(&self, env: &LoadEnvironment) -> Result<RenderedHost> {
         let template = self.0.as_str();
-        let rendered = self
-            .0
-            .render(env, &Value::UNDEFINED)
+        let rendered = env
+            .render(&self.0, &Value::UNDEFINED)
             .with_context(|| format!("failed to render allowed_hosts entry '{template}'"))?;
         let host = validate_host(rendered.as_str())
             .with_context(|| format!("invalid allowed_hosts entry '{template}'"))?;
@@ -86,7 +86,7 @@ pub struct AllowedHosts {
 impl AllowedHosts {
     /// Render and validate every entry template, in order. Any render or
     /// validation failure aborts config load.
-    pub fn from_templates(templates: Vec<HostTemplate>, env: &Environment<'_>) -> Result<Self> {
+    pub fn from_templates(templates: Vec<HostTemplate>, env: &LoadEnvironment) -> Result<Self> {
         let mut hosts = BTreeSet::new();
         for template in &templates {
             hosts.insert(template.render(env)?.as_str().to_owned());
@@ -175,14 +175,21 @@ fn validate_host(entry: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minijinja::Environment;
 
     fn host_template(s: &str) -> HostTemplate {
         HostTemplate::new(Template::from(s))
     }
 
+    /// Fresh empty load environment for allow-list tests that do not need
+    /// template functions.
+    fn test_load_env() -> LoadEnvironment {
+        LoadEnvironment::from_environment(Environment::new())
+    }
+
     fn allowlist(entries: &[&str]) -> AllowedHosts {
         let templates = entries.iter().map(|e| host_template(e)).collect();
-        AllowedHosts::from_templates(templates, &Environment::new())
+        AllowedHosts::from_templates(templates, &test_load_env())
             .expect("test allow-list should render and validate")
     }
 
@@ -268,24 +275,23 @@ mod tests {
 
         #[test]
         fn render_expands_template() {
-            let mut env = Environment::new();
-            env.add_function("host", || -> Value { Value::from("frigate.example.com") });
+            let mut env = test_load_env();
+            env.environment_mut()
+                .add_function("host", || -> Value { Value::from("frigate.example.com") });
             let rendered = host_template("{{ host() }}").render(&env).unwrap();
             assert_eq!(rendered.as_str(), "frigate.example.com");
         }
 
         #[test]
         fn render_failure_carries_template_context() {
-            let err = host_template("{{ ")
-                .render(&Environment::new())
-                .unwrap_err();
+            let err = host_template("{{ ").render(&test_load_env()).unwrap_err();
             assert!(err.to_string().contains("failed to render"), "got: {err}");
         }
 
         #[test]
         fn render_rejects_invalid_host_with_template_context() {
             let err = host_template("http://example.com")
-                .render(&Environment::new())
+                .render(&test_load_env())
                 .unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains("http://example.com"), "got: {msg}");
@@ -295,7 +301,7 @@ mod tests {
         #[test]
         fn from_templates_fails_on_first_bad_entry() {
             let templates = vec![host_template("ok.com"), host_template("not ok:8080")];
-            let err = AllowedHosts::from_templates(templates, &Environment::new()).unwrap_err();
+            let err = AllowedHosts::from_templates(templates, &test_load_env()).unwrap_err();
             assert!(err.to_string().contains("not ok:8080"), "got: {err}");
         }
     }
