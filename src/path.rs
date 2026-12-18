@@ -3,7 +3,6 @@
 //! lookups.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -126,57 +125,6 @@ pub fn value_at<'a>(value: &'a Value, path: &DottedPath) -> Option<&'a Value> {
     Some(current)
 }
 
-/// Outcome of feeding one occurrence into a [`RateLimitedWarn`].
-enum WarnOutcome {
-    /// Log the warning verbatim.
-    Log,
-    /// Log a summary of this many suppressed occurrences.
-    Summarize(usize),
-    /// Drop the warning silently.
-    Suppress,
-}
-
-/// Occurrence counter that logs the first `burst` occurrences verbatim and
-/// then emits a summary warn for each block of `interval` suppressed
-/// occurrences, bounding the log volume from a misconfigured or hostile
-/// payload source. The counter is a monotonic `AtomicUsize` and is never
-/// reset; counter wrap-around (once per ~2^64 occurrences) would only
-/// distort a single summary.
-struct RateLimitedWarn {
-    count: AtomicUsize,
-    burst: usize,
-    interval: usize,
-}
-
-impl RateLimitedWarn {
-    const fn new(burst: usize, interval: usize) -> Self {
-        Self {
-            count: AtomicUsize::new(0),
-            burst,
-            interval,
-        }
-    }
-
-    fn record(&self) -> WarnOutcome {
-        let n = self.count.fetch_add(1, Ordering::Relaxed);
-        let n = n.wrapping_add(1); // 1-based occurrence number
-        if n <= self.burst {
-            WarnOutcome::Log
-        } else {
-            let suppressed = n - self.burst;
-            if suppressed.is_multiple_of(self.interval) {
-                WarnOutcome::Summarize(suppressed)
-            } else {
-                WarnOutcome::Suppress
-            }
-        }
-    }
-}
-
-/// Global limiter shared by both `key_at` warn branches, so a single
-/// pathological payload source cannot flood the log from either branch.
-static KEY_AT_WARN: RateLimitedWarn = RateLimitedWarn::new(10, 100);
-
 /// Resolve a dotted path and coerce the value at it to a string key.
 ///
 /// Coercion rules:
@@ -190,14 +138,14 @@ static KEY_AT_WARN: RateLimitedWarn = RateLimitedWarn::new(10, 100);
 ///
 /// A path that does not resolve (or is malformed) also returns `None` and
 /// logs a `warn!`.
-///
-/// Both warn paths are rate-limited via [`KEY_AT_WARN`]: the initial burst of
-/// occurrences logs verbatim, and further occurrences are reported as periodic
-/// summaries rather than one `warn!` per occurrence.
 pub fn key_at(value: &Value, path: &DottedPath) -> Option<EventKey> {
     match value_at(value, path) {
         None => {
-            log_key_at_warn(path, "did not resolve in payload");
+            warn!(
+                path = ?path,
+                reason = "did not resolve in payload",
+                "event key path unusable"
+            );
             None
         }
         Some(Value::String(s)) => Some(EventKey::from(s.as_str())),
@@ -210,28 +158,14 @@ pub fn key_at(value: &Value, path: &DottedPath) -> Option<EventKey> {
                 Value::Null => "null",
                 _ => unreachable!("scalar variants handled above"),
             };
-            log_key_at_warn(
-                path,
-                &format!(
-                    "resolved to a non-scalar JSON value ({kind}); it cannot be used as a dedup key"
-                ),
+            warn!(
+                path = ?path,
+                value_kind = kind,
+                reason = "resolved to a non-scalar JSON value; it cannot be used as a dedup key",
+                "event key path unusable"
             );
             None
         }
-    }
-}
-
-/// Logs one `key_at` warning subject to [`KEY_AT_WARN`] rate limiting.
-/// `detail` distinguishes the two warning conditions.
-fn log_key_at_warn(path: &DottedPath, detail: &str) {
-    match KEY_AT_WARN.record() {
-        WarnOutcome::Log => {
-            warn!(path = ?path, detail = %detail, "event key path unusable");
-        }
-        WarnOutcome::Summarize(n) => {
-            warn!(path = ?path, suppressed = n, "event key path warnings rate-limited");
-        }
-        WarnOutcome::Suppress => {}
     }
 }
 
@@ -242,20 +176,6 @@ mod tests {
 
     fn p(s: &str) -> DottedPath {
         DottedPath(s.to_string())
-    }
-
-    #[test]
-    fn rate_limited_warn_state_machine() {
-        // Uses a fresh instance rather than the production `KEY_AT_WARN`
-        // static, which is global and not reset between tests.
-        let lw = RateLimitedWarn::new(3, 2);
-        assert!(matches!(lw.record(), WarnOutcome::Log));
-        assert!(matches!(lw.record(), WarnOutcome::Log));
-        assert!(matches!(lw.record(), WarnOutcome::Log));
-        assert!(matches!(lw.record(), WarnOutcome::Suppress));
-        assert!(matches!(lw.record(), WarnOutcome::Summarize(2)));
-        assert!(matches!(lw.record(), WarnOutcome::Suppress));
-        assert!(matches!(lw.record(), WarnOutcome::Summarize(4)));
     }
 
     #[test]
