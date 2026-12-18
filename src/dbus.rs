@@ -44,7 +44,7 @@ pub async fn dispatch_notification(
     let replaces_id: u32 = 0;
     let timeout: i32 = -1;
 
-    info!("dbus message actions: {:?}", spec.actions);
+    info!(actions = ?spec.actions, "dbus message actions");
 
     let result = dbus
         .notify(
@@ -99,17 +99,17 @@ pub async fn action_invoked_listener(
             warn!("failed to parse ActionInvoked signal args");
             continue;
         };
-        info!("Action invoked {id}: key = {action_key}");
+        info!(id = id, action_key = %action_key, "Action invoked");
 
         // Take removes the entry whether or not the action key resolves,
         // keeping the same remove-after-processing lifecycle as before.
         let Some(entry) = active.take(id) else {
-            warn!("no active event found for notification {id}, ignoring");
+            warn!(id = id, "no active event found for notification, ignoring");
             continue;
         };
 
         let Some(action) = entry.actions.get(&action_key) else {
-            warn!("no action '{action_key}' found for notification {id}, ignoring");
+            warn!(id = id, action_key = %action_key, "no action found for notification, ignoring");
             continue;
         };
 
@@ -120,7 +120,10 @@ pub async fn action_invoked_listener(
             Ok(executable) => executable,
             Err(e) => {
                 warn!(
-                    "action '{action_key}' of notification {id} failed to render/validate, skipping: {e:#}"
+                    id = id,
+                    action_key = %action_key,
+                    error = ?e,
+                    "action failed to render/validate, skipping"
                 );
                 continue;
             }
@@ -130,19 +133,21 @@ pub async fn action_invoked_listener(
             ExecutableAction::Url(url) => {
                 open::that(url.as_str())
                     .inspect_err(|err| {
-                        warn!("failed to open event url {}: {err:?}", url);
+                        warn!(url = %url, error = ?err, "failed to open event url");
                     })
                     .ok();
             }
             ExecutableAction::Command(cmd) => {
-                debug!("spawning command: {} {:#?}", cmd.command, cmd.args);
+                debug!(command = %cmd.command, args = ?cmd.args, "spawning command");
                 Command::new(&cmd.command)
                     .args(cmd.args.iter().map(RenderedArg::as_str))
                     .spawn()
                     .inspect_err(|err| {
                         warn!(
-                            "failed to execute command {} with args: {:#?}: {err:?}",
-                            cmd.command, cmd.args
+                            command = %cmd.command,
+                            args = ?cmd.args,
+                            error = ?err,
+                            "failed to execute command"
                         );
                     })
                     .ok();
@@ -172,7 +177,7 @@ pub async fn notification_closed_listener(
             warn!("failed to parse NotificationClosed signal args");
             continue;
         };
-        debug!("Notification closed: id={id}, reason={reason}");
+        debug!(id = id, reason = %reason, "Notification closed");
         // Defer removal to avoid racing with a concurrent ActionInvoked signal
         // for the same notification id. The action_invoked_listener removes
         // its entry immediately after processing; this delayed cleanup is a
@@ -181,7 +186,7 @@ pub async fn notification_closed_listener(
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             if active.take(id).is_some() {
-                debug!("Removed action data for notification {id} (delayed)");
+                debug!(id = id, "Removed action data for notification (delayed)");
             }
         });
     }

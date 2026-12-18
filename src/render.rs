@@ -73,7 +73,7 @@ pub fn build_load_environment() -> Environment<'static> {
         match read_file_bounded(&path) {
             Ok(contents) => Value::from(contents.trim_end_matches('\n')),
             Err(reason) => {
-                warn!("read() refused for '{}': {reason}", path);
+                warn!(path = %path, reason = %reason, "read() refused");
                 Value::UNDEFINED
             }
         }

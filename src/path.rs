@@ -226,13 +226,10 @@ pub fn key_at(value: &Value, path: &DottedPath) -> Option<EventKey> {
 fn log_key_at_warn(path: &DottedPath, detail: &str) {
     match KEY_AT_WARN.record() {
         WarnOutcome::Log => {
-            warn!("event key path {path:?} {detail}");
+            warn!(path = ?path, detail = %detail, "event key path unusable");
         }
         WarnOutcome::Summarize(n) => {
-            warn!(
-                "event key path {path:?} warnings rate-limited: \
-                 {n} more occurrence(s) suppressed since last report"
-            );
+            warn!(path = ?path, suppressed = n, "event key path warnings rate-limited");
         }
         WarnOutcome::Suppress => {}
     }

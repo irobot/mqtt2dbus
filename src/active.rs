@@ -171,7 +171,7 @@ impl ActiveEvents {
     ) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let mut store = self.latest_payloads.lock().unwrap_or_else(|e| {
-            warn!("latest_payloads lock is poisoned; recovering: {e}");
+            warn!(error = %e, "latest_payloads lock is poisoned; recovering");
             e.into_inner()
         });
         // A refresh replaces the record for the pair: drop the old record's
@@ -221,7 +221,7 @@ impl ActiveEvents {
     /// notifications, which is acceptable.
     pub fn insert(&self, id: u32, mut event: ActiveEvent) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| {
-            warn!("active event entries lock is poisoned; recovering: {e}");
+            warn!(error = %e, "active event entries lock is poisoned; recovering");
             e.into_inner()
         });
         if event.retain == RetainStrategy::First
@@ -247,7 +247,7 @@ impl ActiveEvents {
     /// dispatch-time snapshot.
     pub fn take(&self, id: u32) -> Option<ActiveEvent> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| {
-            warn!("active event entries lock is poisoned; recovering: {e}");
+            warn!(error = %e, "active event entries lock is poisoned; recovering");
             e.into_inner()
         });
         let mut entry = entries.remove(&id)?;
@@ -255,7 +255,7 @@ impl ActiveEvents {
             && let Some(key) = entry.event_key.as_ref()
         {
             let latest = self.latest_payloads.lock().unwrap_or_else(|e| {
-                warn!("latest_payloads lock is poisoned; recovering: {e}");
+                warn!(error = %e, "latest_payloads lock is poisoned; recovering");
                 e.into_inner()
             });
             if let Some(record) = latest.map.get(&(entry.rule_idx, key.clone())) {

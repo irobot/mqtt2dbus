@@ -472,13 +472,13 @@ impl Config {
                     .with_context(|| format!("failed to render setting '{}'", key))?;
                 if had_template_syntax && rendered.is_empty() {
                     warn!(
-                        "setting '{}' contained template syntax but rendered to empty string — \
-                         did you mean to use env('...') or read('...')?",
-                        key
+                        setting = %key,
+                        "setting contained template syntax but rendered to empty string — \
+                         did you mean to use env('...') or read('...')?"
                     );
                 }
                 *s = rendered;
-                debug!("resolved setting '{}'", key);
+                debug!(setting = %key, "resolved setting");
             }
         }
 
@@ -511,10 +511,10 @@ impl Config {
                             .with_context(|| format!("topic '{}': icon", topic.pattern))?;
                         if template.as_str().contains("{{") && rendered.as_str().is_empty() {
                             warn!(
-                                "topic '{}': icon contained template syntax but rendered to \
+                                pattern = topic.pattern.as_str(),
+                                "topic icon contained template syntax but rendered to \
                                  empty string — icons render at config load time; payload \
-                                 variables no longer apply, use env('...') or read('...')",
-                                topic.pattern
+                                 variables no longer apply, use env('...') or read('...')"
                             );
                         }
                         rendered
