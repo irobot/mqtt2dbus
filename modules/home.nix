@@ -328,11 +328,14 @@
   # ${VAR}/$VAR in ExecStart arguments). Shell-style escaping such as
   # lib.escapeShellArg is not equivalent: systemd does not perform the
   # shell's adjacent-quoted-string concatenation. Backslash escaping runs
-  # first so later steps never double an existing escape.
+  # first so later steps never double an existing escape. The toString
+  # coercion restores pre-c5709b4 behavior for path-typed inputs (e.g.
+  # configFile): replaceStrings does not coerce Nix paths to strings.
   escapeExecArg = arg:
-    "\"" + lib.replaceStrings ["$"] ["\\$"]
+    let s = toString arg;
+    in "\"" + lib.replaceStrings ["$"] ["\\$"]
       (lib.replaceStrings ["\""] ["\\\""]
-        (lib.replaceStrings ["\\"] ["\\\\"] arg)) + "\"";
+        (lib.replaceStrings ["\\"] ["\\\\"] s)) + "\"";
 
   # Eval-time warning for an empty allowedHosts (no URL host restriction).
   # lib.warnIf is lazy, so the result must be forced during eval to fire:
