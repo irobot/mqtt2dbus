@@ -199,6 +199,20 @@ fn select_rule<'a>(
         .map(|(idx, rt)| (RuleIndex::from(idx), rt))
 }
 
+/// Escape a string so it cannot inject control characters or terminal
+/// escapes into log output.
+fn escape_for_log(s: &str) -> String {
+    s.escape_default().to_string()
+}
+
+/// Bounded, escaped preview of raw MQTT payload bytes for log messages.
+fn payload_preview(payload: &[u8]) -> String {
+    match std::str::from_utf8(payload) {
+        Ok(s) => escape_for_log(&s.chars().take(256).collect::<String>()),
+        Err(_) => "<invalid utf-8>".to_string(),
+    }
+}
+
 /// Caller-side input handling for a single, already-selected rule: parse,
 /// object check, event-key resolution, dedup, and the observation record
 /// for click-time rendering.
@@ -219,12 +233,11 @@ fn handle_payload_input(
 
     // Parse and validate JSON payload
     let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
-        let preview: String = std::str::from_utf8(payload)
-            .unwrap_or("<invalid utf-8>")
-            .chars()
-            .take(256)
-            .collect();
-        format!("failed to parse JSON on topic {topic}. json (truncated): {preview}")
+        format!(
+            "failed to parse JSON on topic {}. json (truncated): {}",
+            escape_for_log(topic),
+            payload_preview(payload)
+        )
     })?;
 
     if !json_value.is_object() {
@@ -237,7 +250,8 @@ fn handle_payload_input(
             serde_json::Value::Object(_) => "object", // unreachable
         };
         warn!(
-            "Skipping non-object JSON payload on topic '{topic}' (got {kind}); expected a JSON object for template context"
+            "Skipping non-object JSON payload on topic '{}' (got {kind}); expected a JSON object for template context",
+            escape_for_log(topic)
         );
         return Ok(None);
     }
@@ -267,8 +281,9 @@ fn handle_payload_input(
         store.commit(&decision, &rule.renotify_on, &json_value);
         if let EmitDecision::Suppress { reason, .. } = &decision {
             debug!(
-                "suppressed duplicate notification on topic '{topic}' \
+                "suppressed duplicate notification on topic '{}' \
                  (event key path {:?}): {reason:?}",
+                escape_for_log(topic),
                 rule.event_key
             );
             return Ok(None);
@@ -354,7 +369,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         warn!(
             "dispatch concurrency limit reached ({MAX_CONCURRENT_DISPATCHES} in flight); \
              dropped notification on topic '{}'",
-            ctx.topic
+            escape_for_log(ctx.topic)
         );
         return Ok(());
     };
@@ -760,7 +775,7 @@ async fn main() -> Result<()> {
                         // To receive a message, it must have been published on a topic that we
                         // have subscribed to - one of the topic_runtimes' topics.
                         // Why are we receiving a message for a topic we're not subscribed to?!
-                        warn!("No rule matched topic: {}", publish.topic);
+                        warn!("No rule matched topic: {}", escape_for_log(&publish.topic));
                         continue;
                     };
 
@@ -843,6 +858,39 @@ mod tests {
     use super::*;
     use minijinja::Environment;
     use serde_json::json;
+
+    #[test]
+    fn escape_for_log_leaves_plain_strings_unchanged() {
+        assert_eq!(escape_for_log("camera-1/front_door"), "camera-1/front_door");
+    }
+
+    #[test]
+    fn payload_preview_escapes_control_characters() {
+        let out = payload_preview(b"line1\nline2\t\x1b[31m\x00");
+        assert!(
+            !out.chars().any(|c| c.is_control()),
+            "escaped preview must contain no control chars: {out:?}"
+        );
+        assert!(!out.contains('\n'), "escaped preview must be single-line");
+        assert!(out.contains("line1\\nline2\\t\\u{1b}[31m\\u{0}"));
+    }
+
+    #[test]
+    fn payload_preview_escapes_non_ascii() {
+        assert_eq!(payload_preview("caf\u{e9}".as_bytes()), "caf\\u{e9}");
+    }
+
+    #[test]
+    fn payload_preview_truncates_to_256_chars() {
+        let out = payload_preview("a".repeat(300).as_bytes());
+        assert_eq!(out.len(), 256);
+        assert_eq!(out, "a".repeat(256));
+    }
+
+    #[test]
+    fn payload_preview_handles_invalid_utf8() {
+        assert_eq!(payload_preview(&[0xff, 0xfe]), "<invalid utf-8>");
+    }
 
     fn test_env() -> Environment<'static> {
         let mut env = build_message_environment();
