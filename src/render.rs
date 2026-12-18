@@ -2,7 +2,9 @@
 //!
 //! Transforms deserialized config types (from `crate::config`) into
 //! fully-rendered runtime values ready for D-Bus dispatch: titles, bodies,
-//! images, app names, icons, and action *labels* are rendered here. Action
+//! images, app names, and action *labels* are rendered here. (Icons are not
+//! rendered per message; they are resolved at config load time — see
+//! `crate::config::IconTemplate`.) Action
 //! *payloads* stay raw; they are rendered and security-validated at click
 //! time via [`Action::to_executable`] (URL scheme allow-listing +
 //! config-level host allow-list, command null-byte/length checks).
@@ -201,7 +203,9 @@ pub struct RenderedAction {
 }
 
 /// The output of `Topic::render()`. All fields are final, concrete values.
-/// No templates remain. Image is a URL (fetching happens elsewhere).
+/// No templates remain. Image is a URL (fetching happens elsewhere). The
+/// icon is deliberately absent: it is resolved at config load time, not per
+/// message (see `crate::config::IconTemplate`).
 #[derive(Debug)]
 pub struct RenderedTopic {
     pub title: Rendered,
@@ -209,7 +213,6 @@ pub struct RenderedTopic {
     pub image: Option<Rendered>,
     pub actions: Vec<RenderedAction>,
     pub app_name: Rendered,
-    pub icon: Rendered,
 }
 
 /// Validate a rendered action URL: allowed scheme and, unless empty,
@@ -283,24 +286,12 @@ impl Topic {
             .transpose()?
             .unwrap_or_else(|| Rendered::literal("mqtt2dbus"));
 
-        let icon = self
-            .icon
-            .as_ref()
-            .map(|template| {
-                template
-                    .render(env, ctx)
-                    .with_context(|| format!("failed to render icon for topic {}", self.pattern))
-            })
-            .transpose()?
-            .unwrap_or(Rendered::EMPTY);
-
         Ok(RenderedTopic {
             title,
             body,
             image,
             actions,
             app_name,
-            icon,
         })
     }
 }
@@ -574,7 +565,7 @@ mod tests {
         }
 
         #[test]
-        fn test_render_app_name_and_icon_defaults() {
+        fn test_render_app_name_default() {
             let env = Environment::new();
             let ctx = render_ctx("{}");
 
@@ -593,11 +584,12 @@ mod tests {
 
             let rendered = topic.render(&env, &ctx).unwrap();
             assert_eq!(rendered.app_name.as_str(), "mqtt2dbus");
-            assert_eq!(rendered.icon.as_str(), "");
         }
 
         #[test]
-        fn test_render_app_name_and_icon_custom() {
+        fn test_render_app_name_payload_rendered() {
+            // The icon is finalized at config load time, not per message;
+            // app_name stays payload-rendered (display-label only).
             let env = Environment::new();
             let ctx = render_ctx(r#"{"camera": "front_door"}"#);
 
@@ -608,7 +600,7 @@ mod tests {
                 image: None,
                 actions: Vec::new(),
                 app_name: Some(tmpl("Frigate {{ camera }}")),
-                icon: Some(tmpl("video-camera")),
+                icon: None,
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
@@ -616,7 +608,6 @@ mod tests {
 
             let rendered = topic.render(&env, &ctx).unwrap();
             assert_eq!(rendered.app_name.as_str(), "Frigate front_door");
-            assert_eq!(rendered.icon.as_str(), "video-camera");
         }
     }
 

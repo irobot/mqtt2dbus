@@ -74,7 +74,10 @@ body  = "{{ message }}"
 image = "{{ data.image_url | default('') }}"
 # icon: a file URI ("file:///path/to/icon.png") or a freedesktop theme
 # name (e.g. "mail-send"); theme names are resolved by the notification
-# daemon against the current desktop's icon theme.
+# daemon against the current desktop's icon theme. Not a per-message
+# template: resolved once at config load, so env()/read() work here but
+# payload variables no longer apply (they render empty, falling back to
+# the daemon default).
 icon  = "mail-send"
 
 [[topics.actions]]
