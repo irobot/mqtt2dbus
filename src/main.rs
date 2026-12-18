@@ -73,6 +73,10 @@ struct RollbackRequest {
 /// alignment between parallel arrays.
 struct TopicRuntime {
     rule: Topic,
+    /// Load-time-resolved icon for the rule (`Rendered::EMPTY` = daemon
+    /// default). Resolved once at config load; the payload cannot influence
+    /// it.
+    icon: Rendered,
     store: EventStore,
 }
 
@@ -229,7 +233,7 @@ fn handle_payload_input(
     topic: &str,
     payload: &[u8],
 ) -> Result<Option<(serde_json::Value, Option<EventKey>)>> {
-    let TopicRuntime { rule, store } = runtime;
+    let TopicRuntime { rule, store, .. } = runtime;
 
     // Parse and validate JSON payload
     let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
@@ -298,6 +302,7 @@ fn handle_payload_input(
 /// check, dedup, key resolution) happens in [`handle_payload_input`].
 fn render_notification(
     rule: &Topic,
+    icon: &Rendered,
     env: &Environment<'_>,
     payload: &serde_json::Value,
 ) -> Result<PreparedNotification> {
@@ -323,7 +328,7 @@ fn render_notification(
         app_name: rendered.app_name,
         title: rendered.title,
         body: rendered.body,
-        icon: rendered.icon,
+        icon: icon.clone(),
         image_data: None,
         actions: dbus_actions,
     };
@@ -345,13 +350,14 @@ fn render_notification(
 /// produced a notification (same mechanism as dispatch failure).
 fn render_or_rollback(
     rule: &Topic,
+    icon: &Rendered,
     env: &Environment<'_>,
     payload: &serde_json::Value,
     rule_idx: RuleIndex,
     resolved_key: Option<&EventKey>,
     rollback_tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
 ) -> Result<PreparedNotification> {
-    render_notification(rule, env, payload).inspect_err(|_| {
+    render_notification(rule, icon, env, payload).inspect_err(|_| {
         // No notification will be dispatched for this key; roll the
         // committed dedup state back. No-op when the key did not resolve
         // (rules without a resolved key never committed).
@@ -387,6 +393,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
 
     let mut prepared = render_or_rollback(
         &ctx.runtime.rule,
+        &ctx.runtime.icon,
         ctx.env,
         &json_value,
         ctx.rule_idx,
@@ -680,11 +687,13 @@ async fn main() -> Result<()> {
             .context("Failed to connect to D-Bus session bus")?,
     );
 
-    // Pair each topic rule with its own event store, in config order.
+    // Pair each topic rule with its load-time-resolved icon and its own
+    // event store, in config order.
     let mut topic_runtimes: Vec<TopicRuntime> = topics
         .into_iter()
-        .map(|rule| TopicRuntime {
-            rule,
+        .map(|finalized| TopicRuntime {
+            rule: finalized.rule,
+            icon: finalized.icon,
             store: EventStore::default(),
         })
         .collect();
@@ -908,6 +917,7 @@ mod tests {
     fn runtime(rule: Topic) -> TopicRuntime {
         TopicRuntime {
             rule,
+            icon: Rendered::EMPTY,
             store: EventStore::default(),
         }
     }
@@ -1266,10 +1276,32 @@ mod tests {
                 retain: None,
             });
             let payload = json!({"name": "front", "count": 3});
-            let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
+            let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload).unwrap();
             assert_eq!(prepared.spec.title.as_str(), "front");
             assert_eq!(prepared.spec.body.as_str(), "detected 3");
             assert!(prepared.image_url.is_none());
+        }
+
+        #[test]
+        fn icon_is_passed_through_verbatim() {
+            // The spec icon comes from the runtime's load-time-resolved icon,
+            // copied verbatim — it is not rendered against the payload.
+            let mut rt = runtime(Topic {
+                pattern: "cam/#".into(),
+                title: "{{ name }}".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![],
+                app_name: None,
+                icon: None,
+                event_key: None,
+                renotify_on: Vec::new(),
+                retain: None,
+            });
+            rt.icon = Rendered::literal("video-camera");
+            let payload = json!({"name": "front"});
+            let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload).unwrap();
+            assert_eq!(prepared.spec.icon.as_str(), "video-camera");
         }
 
         #[test]
@@ -1295,7 +1327,7 @@ mod tests {
                 retain: None,
             });
             let payload = json!({});
-            let result = render_notification(&rt.rule, &test_env(), &payload);
+            let result = render_notification(&rt.rule, &rt.icon, &test_env(), &payload);
             assert!(
                 result.is_err(),
                 "read() must not be callable in the message environment"
@@ -1322,7 +1354,7 @@ mod tests {
                 retain: None,
             });
             let payload = json!({"id": "42"});
-            let prepared = render_notification(&rt.rule, &test_env(), &payload).unwrap();
+            let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload).unwrap();
             assert_eq!(
                 prepared.spec.actions,
                 vec!["action_0".to_string(), "Open".to_string()]
@@ -1360,7 +1392,7 @@ mod tests {
                 retain: None,
             });
             let payload = json!({});
-            let prepared = render_notification(&rt.rule, &test_env(), &payload)
+            let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload)
                 .expect("dispatch-time rendering should not fail on action templates");
             assert!(prepared.actions.contains_key("action_0"));
         }
@@ -1499,6 +1531,7 @@ mod tests {
             let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
             let result = render_or_rollback(
                 &rt.rule,
+                &rt.icon,
                 &test_env(),
                 &json_value,
                 RuleIndex::from(0),

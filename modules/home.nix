@@ -70,7 +70,7 @@
       icon = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Freedesktop icon theme name or file URI. null uses the daemon default.";
+        description = "Freedesktop icon theme name or file URI. Resolved once at daemon config load (env()/read() templates available); payload variables do not apply. null uses the daemon default.";
       };
       eventKey = lib.mkOption {
         type = lib.types.nullOr lib.types.str;

@@ -176,7 +176,7 @@ where they are type-checked at eval time — see
 | `body`        | yes      | Notification body (Jinja2 template)                                                                                                                                                                                |
 | `image`       | no       | Image URL to fetch as thumbnail (Jinja2 template). Omitted if it renders to an empty string.                                                                                                                       |
 | `app_name`    | no       | App name shown in notification center (Jinja2 template). Defaults to `mqtt2dbus`.                                                                                                                                  |
-| `icon`        | no       | Notification icon (Jinja2 template). Accepts a freedesktop icon theme name (e.g. `dialog-information`) or a file URI (e.g. `file:///home/user/icons/my-icon.png`). Defaults to `""` (daemon default) when omitted. |
+| `icon`        | no       | Notification icon. Not a per-message template: resolved **once at config load** through the load-time environment (`env()` and `read()` available); payload variables do not apply (they render to empty and the daemon default applies). Accepts a freedesktop icon theme name (e.g. `dialog-information`) or a file URI (e.g. `file:///home/user/icons/my-icon.png`). Defaults to `""` (daemon default) when omitted. |
 | `actions`     | no       | List of action buttons (see below)                                                                                                                                                                                 |
 | `event_key`   | no       | Dotted JSON path identifying duplicate events (see Deduplication below). Requires valid path syntax.                                                                                                               |
 | `renotify_on` | no       | List of dotted JSON paths; a suppressed message re-notifies when any of these changes value. Requires `event_key`.                                                                                                 |
@@ -184,7 +184,11 @@ where they are type-checked at eval time — see
 
 Every field of a topic rule reads from the message payload —
 `title`/`body`/`image` templates, action URLs and args, and dedup keys alike —
-so every message a `match` pattern receives must share one payload schema. A
+so every message a `match` pattern receives must share one payload schema.
+The one exception is `icon`, which is resolved at config load time so the
+payload can never influence it (notification daemons interpret it as a theme
+name or a file URI). `app_name` remains payload-rendered but is display-label
+only — the daemon never interprets it as a path or URI. A
 broad pattern like `frigate/#` spanning heterogeneous sub-topics (reviews,
 events, status) delivers messages of different types: templates render empty or
 undefined output and actions can end up wrong or broken. If you need several
@@ -321,13 +325,14 @@ agenix, or Docker secrets:
 ```
 
 > **Scope:** `read()` is available **only in the config-load-time rendering
-> context** — setting values and MQTT connection fields (`mqtt.username`,
-> `mqtt.password`, `mqtt.tls.pkcs12_password`). It is deliberately *not*
-> available in per-message templates (title/body/image/app_name/icon/action
-> labels/args) or action templates at click time, because the MQTT payload is
-> part of that template context and would let a publisher influence the file
-> path. A template calling `read()` outside config load fails to render (and
-> is logged/dropped like any other template error).
+> context** — setting values, MQTT connection fields (`mqtt.username`,
+> `mqtt.password`, `mqtt.tls.pkcs12_password`), and topic `icon` values.
+> It is deliberately *not* available in per-message templates
+> (title/body/image/app_name/action labels/args) or action templates at click
+> time, because the MQTT payload is part of that template context and would
+> let a publisher influence the file path. A template calling `read()`
+> outside config load fails to render (and is logged/dropped like any other
+> template error).
 
 Paths are sanitized and the read is bounded: paths containing `..` components
 are rejected, only regular files can be read, files larger than 1 MiB are

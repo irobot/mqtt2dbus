@@ -416,14 +416,25 @@ pub struct Config {
 
 /// The post-finalize merge unit: [`Config::finalize`] output, merged across
 /// config files by [`FinalizedConfig::merge_from`]. `settings` values and
-/// MQTT connection fields are rendered; `topics` still carry
+/// MQTT connection fields are rendered; each topic carries its icon,
+/// resolved at load time. All other per-message topic fields still carry
 /// [`Template`]s, rendered per message.
 #[derive(Debug, Default)]
 pub struct FinalizedConfig {
     pub settings: HashMap<String, serde_json::Value>,
-    pub topics: Vec<Topic>,
+    pub topics: Vec<FinalizedTopic>,
     pub mqtt: RenderedMqtt,
     pub allowed_hosts: Option<AllowedHosts>,
+}
+
+/// A topic rule after load-time finalization: the rule itself plus its
+/// icon, resolved through the load-time environment. The icon is the only
+/// topic field not rendered per message.
+#[derive(Debug)]
+pub struct FinalizedTopic {
+    pub rule: Topic,
+    /// `Rendered::EMPTY` when unset or rendered to empty (daemon default).
+    pub icon: Rendered,
 }
 
 impl FinalizedConfig {
@@ -485,9 +496,38 @@ impl Config {
             })
             .transpose()?;
 
+        // Render each topic's icon through the load-time environment. The
+        // payload is not in scope here, so an MQTT message can never
+        // influence the icon (which daemons interpret as a theme name or a
+        // file URI).
+        let topics = self
+            .topics
+            .into_iter()
+            .map(|topic| -> Result<FinalizedTopic> {
+                let icon = match &topic.icon {
+                    Some(template) => {
+                        let rendered = template
+                            .render(env)
+                            .with_context(|| format!("topic '{}': icon", topic.pattern))?;
+                        if template.as_str().contains("{{") && rendered.as_str().is_empty() {
+                            warn!(
+                                "topic '{}': icon contained template syntax but rendered to \
+                                 empty string — icons render at config load time; payload \
+                                 variables no longer apply, use env('...') or read('...')",
+                                topic.pattern
+                            );
+                        }
+                        rendered
+                    }
+                    None => Rendered::EMPTY,
+                };
+                Ok(FinalizedTopic { rule: topic, icon })
+            })
+            .collect::<Result<Vec<FinalizedTopic>>>()?;
+
         Ok(FinalizedConfig {
             settings,
-            topics: self.topics,
+            topics,
             mqtt,
             allowed_hosts,
         })
@@ -682,10 +722,11 @@ pub struct Topic {
     /// Defaults to "mqtt2dbus" when omitted.
     #[serde(default)]
     pub app_name: Option<Template>,
-    /// Icon name for the notification (rendered through minijinja).
-    /// Defaults to "" (theme/default icon) when omitted.
+    /// Icon, resolved once at config load time through the load-time
+    /// environment (see [`IconTemplate`]); payload variables do not apply.
+    /// Defaults to "" (daemon default icon) when omitted.
     #[serde(default)]
-    pub icon: Option<Template>,
+    pub icon: Option<IconTemplate>,
     /// Dotted path (e.g. `after.id`) identifying the event within the topic.
     /// When set, repeat messages for an already-notified key are suppressed
     /// unless a `renotify_on` value changed since the last emit.
@@ -706,6 +747,37 @@ pub struct Topic {
     /// Requires `event_key`. Consumed by [`crate::active::ActiveEvents`].
     #[serde(default)]
     pub retain: Option<RetainStrategy>,
+}
+
+/// Config-side icon template. Rendered exactly once, at config load time,
+/// through the load-time environment with no payload context, so the MQTT
+/// payload can never influence the value handed to the notification daemon
+/// (which interprets it as a theme name or a file URI). The inner template
+/// is private; [`IconTemplate::render`] is the only exit and takes no
+/// context.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct IconTemplate(Template);
+
+impl IconTemplate {
+    // Construction for tests only; deserialization goes through the
+    // serde-transparent newtype.
+    #[allow(dead_code)]
+    pub fn new(t: Template) -> Self {
+        Self(t)
+    }
+
+    /// The raw template string, before rendering.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Render through the load-time environment with no template context.
+    pub fn render(&self, env: &Environment<'_>) -> Result<Rendered> {
+        self.0
+            .render(env, &Value::UNDEFINED)
+            .with_context(|| format!("failed to render icon template '{}'", self.0))
+    }
 }
 
 /// Retention policy governing which observed payload click-time action
@@ -937,6 +1009,10 @@ mod tests {
 
     fn a(s: &str) -> ArgTemplate {
         ArgTemplate::new(t(s))
+    }
+
+    fn icon(s: &str) -> IconTemplate {
+        IconTemplate::new(t(s))
     }
 
     fn r(s: &str) -> Rendered {
@@ -1197,7 +1273,7 @@ mod tests {
             "#,
             );
             let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
-            assert_eq!(config.topics[0].pattern.as_str(), "frigate/events/#");
+            assert_eq!(config.topics[0].rule.pattern.as_str(), "frigate/events/#");
             Ok(())
         }
     }
@@ -1417,7 +1493,7 @@ mod tests {
             );
             let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-            let topic = &config.topics[0];
+            let topic = &config.topics[0].rule;
             assert_eq!(topic.event_key, Some(p("after.data.detections[0]")));
             assert_eq!(
                 topic.renotify_on,
@@ -1452,7 +1528,7 @@ mod tests {
             let topic: Topic = toml::from_str(raw).unwrap();
 
             assert_eq!(topic.app_name, Some(t("Frigate")));
-            assert_eq!(topic.icon, Some(t("video-camera")));
+            assert_eq!(topic.icon, Some(icon("video-camera")));
         }
     }
 
@@ -1526,7 +1602,7 @@ mod tests {
             let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
             assert_eq!(config.topics.len(), 1);
-            let actions = &config.topics[0].actions;
+            let actions = &config.topics[0].rule.actions;
             assert_eq!(actions.len(), 2, "expected both actions to parse");
 
             // First action: Url variant.
@@ -1596,7 +1672,7 @@ mod tests {
                 Some(&serde_json::json!("front_door"))
             );
             assert_eq!(config.topics.len(), 1);
-            assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
+            assert_eq!(config.topics[0].rule.pattern.as_str(), "frigate/events");
             Ok(())
         }
 
@@ -1789,7 +1865,7 @@ mod tests {
                 Some(&serde_json::json!("front_door"))
             );
             assert_eq!(config.topics.len(), 1);
-            assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
+            assert_eq!(config.topics[0].rule.pattern.as_str(), "frigate/events");
             Ok(())
         }
 
@@ -1800,7 +1876,7 @@ mod tests {
 
             assert_eq!(config.mqtt.host, None);
             assert_eq!(config.topics.len(), 1);
-            assert_eq!(config.topics[0].pattern.as_str(), "frigate/events");
+            assert_eq!(config.topics[0].rule.pattern.as_str(), "frigate/events");
             assert!(config.settings.is_empty());
             Ok(())
         }
@@ -1831,9 +1907,9 @@ mod tests {
             );
             let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-            assert_eq!(config.topics[0].actions.len(), 1);
-            assert_eq!(config.topics[0].actions[0].label, t("Open"));
-            match &config.topics[0].actions[0].config {
+            assert_eq!(config.topics[0].rule.actions.len(), 1);
+            assert_eq!(config.topics[0].rule.actions[0].label, t("Open"));
+            match &config.topics[0].rule.actions[0].config {
                 Action::Url(UrlAction { url }) => assert_eq!(url, &t("https://example.com")),
                 other => panic!("expected Action::Url, got: {other:?}"),
             }
@@ -1847,9 +1923,9 @@ mod tests {
             );
             let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
 
-            assert_eq!(config.topics[0].actions.len(), 1);
-            assert_eq!(config.topics[0].actions[0].label, t("Run"));
-            match &config.topics[0].actions[0].config {
+            assert_eq!(config.topics[0].rule.actions.len(), 1);
+            assert_eq!(config.topics[0].rule.actions[0].label, t("Run"));
+            match &config.topics[0].rule.actions[0].config {
                 Action::Command(CommandAction { command, args }) => {
                     assert_eq!(command, "/bin/echo");
                     assert_eq!(args.as_slice(), [a("hi")]);
@@ -1945,8 +2021,8 @@ mod tests {
             )?;
 
             assert_eq!(config.topics.len(), 2);
-            assert_eq!(config.topics[0].pattern.as_str(), "a");
-            assert_eq!(config.topics[1].pattern.as_str(), "b");
+            assert_eq!(config.topics[0].rule.pattern.as_str(), "a");
+            assert_eq!(config.topics[1].rule.pattern.as_str(), "b");
             Ok(())
         }
 
@@ -2728,6 +2804,72 @@ mod tests {
             let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
             assert_eq!(rstr(&config.mqtt.password), Some("s3cret"));
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_resolves_icon_env_ref() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+                icon = "{{ env('ICON_NAME') }}"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let env = test_env(&[("ICON_NAME", "mail-send")]);
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+
+            assert_eq!(config.topics[0].icon.as_str(), "mail-send");
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_icon_payload_vars_render_empty() -> Result<()> {
+            // Payload variables have no context at load time: minijinja's
+            // lenient mode renders a bare undefined variable as empty, so
+            // the daemon default applies. (Property access on undefined,
+            // e.g. `{{ after.camera }}`, is a hard render error at load —
+            // the asymmetry is the same as in per-message rendering.)
+            let path = write_temp_config(
+                r#"
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+                icon = "{{ camera }}"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let env = test_env(&[]);
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+
+            assert_eq!(config.topics[0].icon, Rendered::EMPTY);
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_icon_absent_defaults_empty() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &Environment::new())?;
+
+            assert_eq!(config.topics[0].icon, Rendered::EMPTY);
             Ok(())
         }
     }
