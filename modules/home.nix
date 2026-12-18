@@ -322,6 +322,18 @@
     })
     // (lib.optionalAttrs (tlsJson != {}) {tls = tlsJson;});
 
+  # Escape one value for systemd's ExecStart command-line parser (systemd
+  # quoting, not shell quoting): wrap in double quotes and backslash-escape
+  # the characters that are special there, including '$' (systemd resolves
+  # ${VAR}/$VAR in ExecStart arguments). Shell-style escaping such as
+  # lib.escapeShellArg is not equivalent: systemd does not perform the
+  # shell's adjacent-quoted-string concatenation. Backslash escaping runs
+  # first so later steps never double an existing escape.
+  escapeExecArg = arg:
+    "\"" + lib.replaceStrings ["$"] ["\\$"]
+      (lib.replaceStrings ["\""] ["\\\""]
+        (lib.replaceStrings ["\\"] ["\\\\"] arg)) + "\"";
+
   # Eval-time warning for an empty allowedHosts (no URL host restriction).
   # lib.warnIf is lazy, so the result must be forced during eval to fire:
   # it is referenced both from generatedConfig and from the assertions list
@@ -439,8 +451,8 @@ in {
       Service.Type = "simple";
       Service.ExecStart =
         lib.getExe effectivePackage
-        + lib.optionalString (cfg.configFile != null) " --config-file ${cfg.configFile}"
-        + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
+        + lib.optionalString (cfg.configFile != null) " --config-file ${escapeExecArg cfg.configFile}"
+        + lib.optionalString (generatedConfig != {}) " --config-file ${escapeExecArg (pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig))}";
       Install.WantedBy = ["default.target"];
     };
   };
