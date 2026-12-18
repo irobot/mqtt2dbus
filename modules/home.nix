@@ -243,8 +243,9 @@
         assertion = m.passwordFile == null || lib.hasPrefix "/" m.passwordFile;
       }
       {
-        message = "mqtt2dbus: mqtt.passwordFile must not contain a single quote (it is interpolated into a minijinja template)";
-        assertion = m.passwordFile == null || !lib.strings.hasInfix "'" m.passwordFile;
+        message = "mqtt2dbus: mqtt.passwordFile must not contain a single quote or backslash (it is interpolated into a minijinja string literal)";
+        assertion = m.passwordFile == null
+          || (!lib.strings.hasInfix "'" m.passwordFile && !lib.strings.hasInfix "\\" m.passwordFile);
       }
     ]
     ++ lib.optionals (m.tls != null) (mqttTlsAssertions m.tls);
