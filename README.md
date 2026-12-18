@@ -147,7 +147,7 @@ allowed_hosts = ["frigate.example.com"]
   state.
 
 The same option is available in the Home Manager module as
-`services.mqtt2dbus.hostAllowlist`.
+`services.mqtt2dbus.allowedHosts`.
 
 #### `[settings]`
 
@@ -542,7 +542,7 @@ services.mqtt2dbus.settings = { frigate_base_url = "https://frigate.example.com"
 
 ### URL allow-list
 
-`services.mqtt2dbus.hostAllowlist` (list of exact hostnames, no
+`services.mqtt2dbus.allowedHosts` (list of exact hostnames, no
 scheme/port/wildcards) mirrors the top-level `allowed_hosts` config field: when
 non-empty, image fetches and action URLs may only target those hosts. Entries
 are plain strings here but are expanded as minijinja templates at daemon config
@@ -552,10 +552,10 @@ config when empty (the daemon default of "no restriction" applies), and
 evaluation emits a warning when it is empty:
 
 ```nix
-services.mqtt2dbus.hostAllowlist = ["frigate.example.com"];
+services.mqtt2dbus.allowedHosts = ["frigate.example.com"];
 ```
 
-> **Note:** an empty `hostAllowlist` means image and action URLs may target any
+> **Note:** an empty `allowedHosts` means image and action URLs may target any
 > host, including localhost and cloud metadata endpoints — see
 > [Security notes](#security-notes). Evaluation warns about this.
 
