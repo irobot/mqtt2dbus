@@ -123,9 +123,22 @@ URLs may target:
 allowed_hosts = ["frigate.example.com"]
 ```
 
-- Entries are bare hostnames — no scheme, port, wildcard, or path (each is
-  rejected at config load). Matching is exact and case-insensitive; subdomains
-  of a listed host are **not** matched.
+- Entries are minijinja templates expanded at config load time through the
+  load-time environment (the same one that renders setting values and MQTT
+  connection fields, so `env()` and `read()` are available), and are checked
+  post-render: each rendered value must be a bare hostname — no scheme, port,
+  wildcard, or path (each is rejected at config load, aborting startup):
+
+  ```toml
+  allowed_hosts = ["{{ env('FRIGATE_ALLOWED_HOST') }}"]
+  ```
+
+  Note: minijinja has no URL-parsing builtin, so set the host variable
+  separately from any full-URL variable (e.g. `frigate_base_url`) rather than
+  trying to extract the host from a URL. Payload values never influence
+  allow-list entries.
+- Matching is exact and case-insensitive; subdomains of a listed host are
+  **not** matched.
 - Applies to image URLs (before any network I/O — a disallowed image drops the
   image only, the notification still dispatches) and action-button URLs
   (checked at click time; a disallowed URL logs a warning and the click is
@@ -531,9 +544,12 @@ services.mqtt2dbus.settings = { frigate_base_url = "https://frigate.example.com"
 
 `services.mqtt2dbus.hostAllowlist` (list of exact hostnames, no
 scheme/port/wildcards) mirrors the top-level `allowed_hosts` config field: when
-non-empty, image fetches and action URLs may only target those hosts. The list
-is omitted from the generated config when empty (the daemon default of "no
-restriction" applies), and evaluation emits a warning when it is empty:
+non-empty, image fetches and action URLs may only target those hosts. Entries
+are plain strings here but are expanded as minijinja templates at daemon config
+load (see the [`allowed_hosts`](#allowed_hosts-top-level) reference), so
+`"{{ env('...') }}"` entries work. The list is omitted from the generated
+config when empty (the daemon default of "no restriction" applies), and
+evaluation emits a warning when it is empty:
 
 ```nix
 services.mqtt2dbus.hostAllowlist = ["frigate.example.com"];

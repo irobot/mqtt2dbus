@@ -1,8 +1,11 @@
 # Optional host allow-list for image fetches and click-time action URLs.
-# Entries are exact hostnames (no scheme/port/wildcards), matched
-# case-insensitively against the URL's host; subdomains are not matched.
-# Absent or empty = no restriction (any host allowed).
-# allowed_hosts = ["frigate.example.com"]
+# Entries are minijinja templates expanded at config load time (env() and
+# read() available); each rendered value must be a bare hostname (no
+# scheme/port/wildcards), matched case-insensitively against the URL's host;
+# subdomains are not matched. Absent or empty = no restriction (any host
+# allowed). Note: minijinja has no URL-parsing builtin, so set the host
+# variable separately from any full-URL variable (e.g. frigate_base_url):
+# allowed_hosts = ["{{ env('FRIGATE_ALLOWED_HOST') }}"]
 
 # Settings are made available in templates as {{ settings.key }}.
 # Setting values are themselves rendered as minijinja templates at config

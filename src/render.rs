@@ -904,8 +904,11 @@ mod tests {
             // host policy applies when the action is rendered at click time.
             let env = Environment::new();
             let ctx = render_ctx(r#"{"url": "http://169.254.169.254/latest/meta-data"}"#);
-            let allowlist: AllowedHosts =
-                serde_json::from_str(r#"["example.com"]"#).expect("valid test allow-list");
+            let allowlist = AllowedHosts::from_templates(
+                vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
+                &env,
+            )
+            .expect("valid test allow-list");
 
             let topic = Topic {
                 pattern: "test".into(),
@@ -937,8 +940,11 @@ mod tests {
         fn test_payload_controlled_url_to_allowed_host_passes_at_click() {
             let env = Environment::new();
             let ctx = render_ctx(r#"{"url": "http://example.com/open"}"#);
-            let allowlist: AllowedHosts =
-                serde_json::from_str(r#"["example.com"]"#).expect("valid test allow-list");
+            let allowlist = AllowedHosts::from_templates(
+                vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
+                &env,
+            )
+            .expect("valid test allow-list");
 
             let topic = Topic {
                 pattern: "test".into(),
