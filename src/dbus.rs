@@ -7,13 +7,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use minijinja::Environment;
 use tracing::{debug, info, warn};
 use zbus::{Connection, DeserializeDict, SerializeDict, Type};
 
 use crate::active::ActiveEvents;
 use crate::image::ImageData;
-use crate::render::{ExecutableAction, RenderedArg};
+use crate::render::{ExecutableAction, MessageEnvironment, RenderedArg};
 use crate::template::Rendered;
 use crate::urlpolicy::AllowedHosts;
 
@@ -84,7 +83,7 @@ pub struct NotifyHints {
 pub async fn action_invoked_listener(
     bus: Arc<Connection>,
     active: Arc<ActiveEvents>,
-    env: Environment<'static>,
+    env: MessageEnvironment,
     allowlist: AllowedHosts,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)

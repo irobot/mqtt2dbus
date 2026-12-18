@@ -14,7 +14,7 @@ use config::Cli;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use minijinja::{Environment, Value};
+use minijinja::Value;
 use reqwest::Client;
 use reqwest::redirect::Policy;
 use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
@@ -35,7 +35,7 @@ use crate::{
     emit::{EmitDecision, EventStore},
     image::fetch_image_as_dbus_hint,
     path::{EventKey, key_at},
-    render::{build_load_environment, build_message_environment},
+    render::{MessageEnvironment, build_load_environment, build_message_environment},
     template::Rendered,
     urlpolicy::AllowedHosts,
 };
@@ -99,7 +99,7 @@ struct NotificationContext<'a> {
     /// slice; the namespace for [`ActiveEvents`] payload records and the
     /// `First` retention scan.
     rule_idx: RuleIndex,
-    env: &'a Environment<'a>,
+    env: &'a MessageEnvironment,
     active_events: &'a Arc<ActiveEvents>,
     /// Bounded rollback channel back to the event-loop task, which owns
     /// the task-local lock-free per-rule event stores. The spawned dispatch
@@ -309,7 +309,7 @@ fn handle_payload_input(
 fn render_notification(
     rule: &Topic,
     icon: &Rendered,
-    env: &Environment<'_>,
+    env: &MessageEnvironment,
     payload: &serde_json::Value,
 ) -> Result<PreparedNotification> {
     // Build minijinja context (single parse, no double-decode)
@@ -357,7 +357,7 @@ fn render_notification(
 fn render_or_rollback(
     rule: &Topic,
     icon: &Rendered,
-    env: &Environment<'_>,
+    env: &MessageEnvironment,
     payload: &serde_json::Value,
     rule_idx: RuleIndex,
     resolved_key: Option<&EventKey>,
@@ -907,7 +907,6 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minijinja::Environment;
     use serde_json::json;
 
     #[test]
@@ -943,7 +942,7 @@ mod tests {
         assert_eq!(payload_preview(&[0xff, 0xfe]), "<invalid utf-8>");
     }
 
-    fn test_env() -> Environment<'static> {
+    fn test_env() -> MessageEnvironment {
         let mut env = build_message_environment();
         env.add_global(
             "settings",
