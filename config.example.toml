@@ -13,9 +13,9 @@
 # environment, or {{ read('/path/to/file') }} to read a file from disk
 # (e.g. secrets exposed by sops/agenix/Docker).
 [settings]
-frigate_base_url = "{{ env(FRIGATE_BASE_URL) }}"
+frigate_base_url = "{{ env('FRIGATE_BASE_URL') }}"
 # direct address for go2rtc RTSP
-go2rtc_rtsp_url = "{{ env(GO2RTC_RTSP_URL) }}"
+go2rtc_rtsp_url = "{{ env('GO2RTC_RTSP_URL') }}"
 
 # Each [[topics]] rule assumes every payload its `match` pattern receives
 # shares one schema: title/body/image templates, action URLs/args, and dedup
@@ -84,10 +84,10 @@ label = "View"
 url   = "{{ url | default('') }}"
 
 [mqtt]
-host     = "{{ env(MQTT_BROKER_HOST) }}"
+host     = "{{ env('MQTT_BROKER_HOST') }}"
 port     = 1883
-username = "{{ env(MQTT_USER) | default('mqtt-user') }}"
-password = "{{ env(MQTT_PASSWORD) }}"
+username = "{{ env('MQTT_USER') | default('mqtt-user') }}"
+password = "{{ env('MQTT_PASSWORD') }}"
 
 # --- TLS / mTLS (optional) ---
 # Enabling any [mqtt.tls] field activates TLS. When TLS is active and no
