@@ -406,9 +406,12 @@ in {
       description = ''
         Exact hostnames (no scheme/port/wildcards) that image URLs and action
         URLs may target. Matching is case-insensitive and exact: subdomains of
-        a listed host are not matched. Empty (the default) means no
-        restriction — evaluation emits a warning in that case, and the field
-        is omitted from the generated config so the daemon default applies.
+        a listed host are not matched. Entries are plain strings but are
+        expanded as minijinja templates at daemon config load (env()/read()
+        available), so "{{ env('...') }}" entries work; each rendered value
+        must be a bare hostname. Empty (the default) means no restriction —
+        evaluation emits a warning in that case, and the field is omitted from
+        the generated config so the daemon default applies.
       '';
     };
   };

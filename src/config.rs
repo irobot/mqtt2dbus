@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use crate::path::DottedPath;
 use crate::render::ArgTemplate;
 use crate::template::{Rendered, Template};
-use crate::urlpolicy::AllowedHosts;
+use crate::urlpolicy::{AllowedHosts, HostTemplate};
 
 #[derive(Parser, Default)]
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
@@ -403,9 +403,11 @@ pub struct Config {
     #[serde(default)]
     pub mqtt: MqttSettings,
     /// Exact-host allow-list for image fetches and click-time action URLs.
+    /// Entries are minijinja templates, expanded at load time through the
+    /// load-time environment; each rendered value must be a bare hostname.
     /// Absent or empty means no restriction.
     #[serde(default)]
-    pub allowed_hosts: Option<AllowedHosts>,
+    pub allowed_hosts: Option<Vec<HostTemplate>>,
 }
 
 /// The post-finalize merge unit: [`Config::finalize`] output, merged across
@@ -468,11 +470,22 @@ impl Config {
         // Render mqtt connection fields through minijinja.
         let mqtt = self.mqtt.finalize(env)?;
 
+        // allowed_hosts entries are minijinja templates expanded through the
+        // same load-time environment; each rendered value must be a bare
+        // hostname (validated post-render, aborting load on failure).
+        let allowed_hosts = self
+            .allowed_hosts
+            .map(|templates| {
+                AllowedHosts::from_templates(templates, env)
+                    .context("failed to finalize allowed_hosts")
+            })
+            .transpose()?;
+
         Ok(FinalizedConfig {
             settings,
             topics: self.topics,
             mqtt,
-            allowed_hosts: self.allowed_hosts,
+            allowed_hosts,
         })
     }
 }
@@ -2019,12 +2032,51 @@ mod tests {
                 ("path in entry", "example.com/path"),
                 ("userinfo entry", "user@example.com"),
             ] {
-                let raw = format!("allowed_hosts = [\"{entry}\"]\n");
-                let err = toml::from_str::<Config>(&raw)
+                let path = write_temp_config(&format!("allowed_hosts = [\"{entry}\"]\n"));
+                let err = load_config_files(&[path.path().to_path_buf()], &Environment::new())
                     .expect_err("invalid entry should be rejected at load");
+                let chain = err_chain(&err);
                 assert!(
-                    err.to_string().contains(entry),
-                    "{name}: error should name the offending entry, got: {err}"
+                    chain.contains(entry),
+                    "{name}: error should name the offending entry, got: {chain}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_entries_expand_templates_via_env() -> Result<()> {
+            let path = write_temp_config("allowed_hosts = [\"{{ env('ALLOWED_HOST') }}\"]\n");
+            let env = test_env(&[("ALLOWED_HOST", "frigate.example.com")]);
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+
+            let allowlist = config
+                .allowed_hosts
+                .expect("field should be present as Some");
+            assert!(allowlist.check_host("frigate.example.com").is_ok());
+            assert!(allowlist.check_host("evil.com").is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn test_invalid_rendered_entries_fail_load() {
+            // Templates can only be checked after expansion, so the
+            // bare-hostname rule is enforced post-render; any invalid
+            // rendered value aborts config load.
+            for (name, rendered) in [
+                ("scheme", "http://example.com"),
+                ("port", "example.com:8080"),
+                ("path", "example.com/path"),
+                ("space", "exam ple.com"),
+                ("empty", ""),
+            ] {
+                let path = write_temp_config("allowed_hosts = [\"{{ env('BAD_HOST') }}\"]\n");
+                let env = test_env(&[("BAD_HOST", rendered)]);
+                let err = load_config_files(&[path.path().to_path_buf()], &env)
+                    .expect_err("invalid rendered entry should be rejected at load");
+                let chain = err_chain(&err);
+                assert!(
+                    chain.contains("allowed_hosts"),
+                    "{name}: error should mention allowed_hosts, got: {chain}"
                 );
             }
         }
@@ -2045,7 +2097,7 @@ mod tests {
 
             let allowlist = config
                 .allowed_hosts
-                .expect("empty list should deserialize as Some(empty)");
+                .expect("empty list should finalize as Some(empty)");
             assert!(allowlist.is_empty());
             Ok(())
         }
