@@ -127,11 +127,11 @@ pub async fn fetch_image_as_dbus_hint(
         resize_target(img.width(), img.height()).with_context(|| format!("image url: {url_str}"))?
     {
         info!(
-            "Downscaling image from {}x{} to {}x{}",
-            img.width(),
-            img.height(),
-            new_w,
-            new_h
+            from_w = img.width(),
+            from_h = img.height(),
+            to_w = new_w,
+            to_h = new_h,
+            "Downscaling image"
         );
         // resize() returns ImageBuffer<Rgba<u8>, _> for a DynamicImage input
         image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3)

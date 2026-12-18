@@ -19,6 +19,7 @@ use reqwest::Client;
 use reqwest::redirect::Policy;
 use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
 use tracing::{debug, error, info, warn};
+use tracing_subscriber::prelude::*;
 use zbus::Connection;
 
 use crate::{
@@ -151,7 +152,10 @@ fn request_rollback(
         event_key: event_key.clone(),
     }) {
         warn!(
-            "dedup rollback send failed ({e}); event key '{event_key}' on rule index {rule_idx} will not be rolled back"
+            error = %e,
+            event_key = %event_key,
+            rule_idx = %rule_idx,
+            "dedup rollback send failed; event key will not be rolled back"
         );
     }
 }
@@ -178,11 +182,12 @@ fn drain_rollbacks(
             Some(rt) => {
                 rt.store.forget(&event_key);
                 debug!(
-                    "rolled back dedup state for event key '{event_key}' on rule '{}'",
-                    rt.rule.pattern.as_str()
+                    event_key = %event_key,
+                    pattern = rt.rule.pattern.as_str(),
+                    "rolled back dedup state"
                 );
             }
-            None => warn!("rollback for out-of-range rule index {rule_idx}; dropped"),
+            None => warn!(rule_idx = %rule_idx, "rollback for out-of-range rule index; dropped"),
         }
     }
 }
@@ -254,8 +259,9 @@ fn handle_payload_input(
             serde_json::Value::Object(_) => "object", // unreachable
         };
         warn!(
-            "Skipping non-object JSON payload on topic '{}' (got {kind}); expected a JSON object for template context",
-            escape_for_log(topic)
+            topic = %escape_for_log(topic),
+            kind = %kind,
+            "Skipping non-object JSON payload; expected a JSON object for template context"
         );
         return Ok(None);
     }
@@ -285,10 +291,10 @@ fn handle_payload_input(
         store.commit(&decision, &rule.renotify_on, &json_value);
         if let EmitDecision::Suppress { reason, .. } = &decision {
             debug!(
-                "suppressed duplicate notification on topic '{}' \
-                 (event key path {:?}): {reason:?}",
-                escape_for_log(topic),
-                rule.event_key
+                topic = %escape_for_log(topic),
+                event_key_path = ?rule.event_key,
+                reason = ?reason,
+                "suppressed duplicate notification"
             );
             return Ok(None);
         }
@@ -311,7 +317,7 @@ fn render_notification(
 
     // Render templates; action payloads stay raw for click time
     let rendered = rule.render(env, &template_ctx)?;
-    tracing::debug!("rendered topic: {:#?}", rendered);
+    tracing::debug!(rendered = ?rendered, "rendered topic");
 
     // Build D-Bus flat action array + raw action map simultaneously
     let mut dbus_actions: Vec<String> = Vec::with_capacity(rendered.actions.len() * 2);
@@ -373,9 +379,8 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     // roll back after the commit).
     let Ok(dispatch_permit) = ctx.dispatch_sem.clone().try_acquire_owned() else {
         warn!(
-            "dispatch concurrency limit reached ({MAX_CONCURRENT_DISPATCHES} in flight); \
-             dropped notification on topic '{}'",
-            escape_for_log(ctx.topic)
+            topic = %escape_for_log(ctx.topic),
+            "dispatch concurrency limit reached ({MAX_CONCURRENT_DISPATCHES} in flight); dropped notification"
         );
         return Ok(());
     };
@@ -414,7 +419,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         // Held for the lifetime of the task; released when it completes.
         let _dispatch_permit = dispatch_permit;
         let Ok(proxy) = NotificationsProxy::new(&bus).await.inspect_err(|e| {
-            error!("failed to create D-Bus proxy: {e}");
+            error!(error = %e, "failed to create D-Bus proxy");
             // The dedup commit stands for a notification that was never
             // dispatched; roll it back like a dispatch failure.
             request_rollback(&rollback_tx, rule_idx, prepared.rollback.as_ref());
@@ -425,7 +430,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         let image_data = if let Some(url) = &prepared.image_url {
             fetch_image_as_dbus_hint(&http, url.as_str(), &allowlist)
                 .await
-                .inspect_err(|e| warn!("image fetch failed: {e:#}"))
+                .inspect_err(|e| warn!(error = ?e, "image fetch failed"))
                 .ok()
         } else {
             None
@@ -436,12 +441,12 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         spec.image_data = image_data;
 
         let Ok(id) = dispatch_notification(&proxy, spec).await.inspect_err(|e| {
-            error!("notification dispatch failed: {e}");
+            error!(error = %e, "notification dispatch failed");
             request_rollback(&rollback_tx, rule_idx, prepared.rollback.as_ref());
         }) else {
             return;
         };
-        info!("dbus notification sent, id={id}");
+        info!(id = id, "dbus notification sent");
         // Register actions only for notifications that have them; topics
         // without actions drop the payload snapshot here. The dispatch
         // payload is moved, never cloned, into the registry.
@@ -568,16 +573,17 @@ async fn setup_mqtt(
 
     for pattern in &patterns {
         client.subscribe(*pattern, QoS::AtMostOnce).await?;
-        info!("Subscribed to: {}", pattern);
+        info!(pattern = %pattern, "Subscribed");
     }
 
     let transport_str = if mqtt.tls.is_some() { "TLS" } else { "TCP" };
+    let patterns_joined = patterns.join(",");
     info!(
-        "Connecting to MQTT at {}:{} ({}) targeting '{}'...",
-        mqtt.host,
-        mqtt.port,
-        transport_str,
-        patterns.join(",")
+        host = %mqtt.host,
+        port = mqtt.port.as_u16(),
+        transport = %transport_str,
+        patterns = %patterns_joined,
+        "Connecting to MQTT"
     );
 
     // Connect and subscribe
@@ -593,18 +599,53 @@ async fn setup_mqtt(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    // Subscriber-layer log rate limiter. The throttle is a tracing filter
+    // (not a layer), attached to the fmt layer so suppressed events never
+    // reach the formatter. High-cardinality fields (raw MQTT topic,
+    // payload-resolved event keys, payload-derived error chains, and the
+    // payload-rendered topic snapshot) are excluded from signatures so a
+    // hostile publisher cannot mint unbounded signature churn; the
+    // signature space is otherwise a small fixed set (level x message
+    // template x target x stable fields), capped by LRU eviction.
+    //
+    // The explicit LevelFilter::INFO preserves the default max level of
+    // tracing_subscriber::fmt::init(), which a bare Registry does not impose.
+    let rate_limit = tracing_throttle::TracingRateLimitLayer::builder()
+        .with_policy(
+            tracing_throttle::Policy::token_bucket(10.0, 1.0)
+                .expect("token bucket with positive capacity and refill rate is always valid"),
+        )
+        .with_active_emission(true)
+        .with_summary_interval(std::time::Duration::from_secs(60))
+        .with_excluded_fields(vec![
+            "topic".to_string(),
+            "event_key".to_string(),
+            "key".to_string(),
+            "error".to_string(),
+            "rendered".to_string(),
+        ])
+        .with_max_signatures(10_000)
+        .build()
+        .expect("throttle layer configuration is valid");
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO)
+                .with_filter(rate_limit),
+        )
+        .init();
 
     let cli = Cli::parse();
     let config_paths = resolve_config_paths(&cli, std::env::var("MQTT2DBUS_CONFIG").ok());
+    let paths_joined = config_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     info!(
-        "Loading config from {} file(s): {}",
-        config_paths.len(),
-        config_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+        count = config_paths.len(),
+        paths = %paths_joined,
+        "Loading config"
     );
 
     // Config-load-time environment: `env()` + `read()`. Dropped after
@@ -634,11 +675,11 @@ async fn main() -> Result<()> {
     }
 
     info!(
-        "mqtt config: host={}, port={}, username={:?}, password={}",
-        mqtt.host,
-        mqtt.port,
-        mqtt.username,
-        crate::secrets::redacted_or_none(&mqtt.password)
+        host = %mqtt.host,
+        port = mqtt.port.as_u16(),
+        username = ?mqtt.username,
+        password = %crate::secrets::redacted_or_none(&mqtt.password),
+        "mqtt config"
     );
     if let Some(tls) = &mqtt.tls {
         let client_auth_desc = if tls_has_client_auth(tls) {
@@ -647,9 +688,9 @@ async fn main() -> Result<()> {
             "not configured (one-way TLS)"
         };
         info!(
-            "TLS enabled: ca_cert={}, client_auth={}",
-            tls.ca_cert.display(),
-            client_auth_desc
+            ca_cert = %tls.ca_cert.display(),
+            client_auth = %client_auth_desc,
+            "TLS enabled"
         );
     }
 
@@ -758,13 +799,14 @@ async fn main() -> Result<()> {
                             {
                                 Err(e) => {
                                     error!(
-                                        "Failed to re-subscribe to topic {}: {e}",
-                                        rt.rule.pattern
+                                        pattern = rt.rule.pattern.as_str(),
+                                        error = %e,
+                                        "Failed to re-subscribe"
                                     );
                                     all_ok = false;
                                 }
                                 Ok(_) => {
-                                    info!("Re-subscribed to {}", rt.rule.pattern)
+                                    info!(pattern = rt.rule.pattern.as_str(), "Re-subscribed")
                                 }
                             }
                         }
@@ -784,7 +826,7 @@ async fn main() -> Result<()> {
                         // To receive a message, it must have been published on a topic that we
                         // have subscribed to - one of the topic_runtimes' topics.
                         // Why are we receiving a message for a topic we're not subscribed to?!
-                        warn!("No rule matched topic: {}", escape_for_log(&publish.topic));
+                        warn!(topic = %escape_for_log(&publish.topic), "No rule matched topic");
                         continue;
                     };
 
@@ -803,11 +845,11 @@ async fn main() -> Result<()> {
                     };
 
                     if let Err(e) = handle_mqtt_payload(ctx).await {
-                        error!("mqtt payload error: {:?}", e);
+                        error!(error = ?e, "mqtt payload error");
                     }
                 }
                 Err(e) => {
-                    error!("MQTT error: {e}");
+                    error!(error = %e, "MQTT error");
                     drain_rollbacks(&mut rollback_rx, &mut topic_runtimes);
                     // Auto-reconnect relies on poll() retrying on the next
                     // iteration; it re-establishes the connection itself.
@@ -841,14 +883,14 @@ async fn main() -> Result<()> {
                 .await
             {
                 Ok(()) => info!("action_invoked_listener exited (stream ended)"),
-                Err(e) => error!("action_invoked_listener exited: {e:#}"),
+                Err(e) => error!(error = ?e, "action_invoked_listener exited"),
             }
         });
     }
     tokio::spawn(async move {
         match notification_closed_listener(bus, active).await {
             Ok(()) => info!("notification_closed_listener exited (stream ended)"),
-            Err(e) => error!("notification_closed_listener exited: {e:#}"),
+            Err(e) => error!(error = ?e, "notification_closed_listener exited"),
         }
     });
 
