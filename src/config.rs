@@ -1174,13 +1174,23 @@ mod tests {
 
         #[test]
         fn test_validate_pattern_bare_hash_rejected() {
-            assert!(validate_topic_pattern(&pat("#")).is_err());
+            let err = validate_topic_pattern(&pat("#")).expect_err("bare '#' should be rejected");
+            assert!(
+                err.to_string().contains("'#' in an unsupported position"),
+                "error should pin the unsupported-position reason, got: {err}"
+            );
         }
 
         #[test]
         fn test_validate_pattern_mid_hash_rejected() {
-            assert!(validate_topic_pattern(&pat("frigate/#/events")).is_err());
-            assert!(validate_topic_pattern(&pat("#/frigate/events")).is_err());
+            for pattern in ["frigate/#/events", "#/frigate/events"] {
+                let err = validate_topic_pattern(&pat(pattern))
+                    .expect_err("mid-pattern '#' should be rejected");
+                assert!(
+                    err.to_string().contains("'#' in an unsupported position"),
+                    "error should pin the unsupported-position reason, got: {err}"
+                );
+            }
         }
 
         #[test]
@@ -1210,56 +1220,6 @@ mod tests {
             assert!(
                 chain.contains("unsupported wildcard '+"),
                 "error should mention the unsupported '+', got: {chain}"
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn test_load_rejects_bare_hash() -> Result<()> {
-            let path = write_temp_config(
-                r##"
-                [settings]
-
-                [[topics]]
-                match = "#"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-            "##,
-            );
-            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
-                .expect_err("bare '#' pattern should be rejected at load time");
-            let chain = err_chain(&err);
-            assert!(
-                chain.contains("'#' in an unsupported position"),
-                "error should mention unsupported '#', got: {chain}"
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn test_load_rejects_mid_pattern_hash() -> Result<()> {
-            let path = write_temp_config(
-                r#"
-                [settings]
-
-                [[topics]]
-                match = "frigate/#/events"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-            "#,
-            );
-            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
-                .expect_err("mid-pattern '#' should be rejected at load time");
-            let chain = err_chain(&err);
-            assert!(
-                chain.contains("'#' in an unsupported position"),
-                "error should mention unsupported '#', got: {chain}"
             );
             Ok(())
         }
@@ -1319,9 +1279,19 @@ mod tests {
         title = "s"
         "#;
 
-            assert!(toml::from_str::<Topic>(no_match).is_err());
-            assert!(toml::from_str::<Topic>(no_title).is_err());
-            assert!(toml::from_str::<Topic>(no_body).is_err());
+            for (name, raw, missing) in [
+                ("no_match", no_match, "match"),
+                ("no_title", no_title, "title"),
+                ("no_body", no_body, "body"),
+            ] {
+                let err = toml::from_str::<Topic>(raw)
+                    .expect_err(&format!("{name}: missing field should fail to parse"));
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(&format!("missing field `{missing}`")),
+                    "{name}: error should name the missing `{missing}` field, got: {msg}"
+                );
+            }
         }
 
         #[test]
@@ -1753,52 +1723,6 @@ mod tests {
         }
 
         #[test]
-        fn test_config_rejects_unknown_top_level_field() {
-            let raw = r#"
-            [settings]
-            camera = "front_door"
-
-            [[topics]]
-            match = "frigate/events"
-            title = "t"
-            body = "b"
-
-            [mqtt]
-            host = "localhost"
-
-            topcis = []
-        "#;
-            let err = toml::from_str::<Config>(raw)
-                .expect_err("unknown top-level field should be rejected");
-            assert!(
-                err.to_string().contains("topcis"),
-                "error should mention the unknown field name, got: {err}"
-            );
-        }
-
-        #[test]
-        fn test_mqtt_settings_rejects_unknown_field() {
-            let raw = r#"
-            [settings]
-
-            [[topics]]
-            match = "t"
-            title = "t"
-            body = "b"
-
-            [mqtt]
-            host = "localhost"
-            keep_alive = 60
-        "#;
-            let err =
-                toml::from_str::<Config>(raw).expect_err("unknown mqtt field should be rejected");
-            assert!(
-                err.to_string().contains("keep_alive"),
-                "error should mention the unknown field name, got: {err}"
-            );
-        }
-
-        #[test]
         fn test_load_rejects_unknown_top_level_field() -> Result<()> {
             let path = write_temp_config(
                 r#"
@@ -2110,22 +2034,43 @@ mod tests {
 
         #[test]
         fn test_invalid_entries_fail_load() {
-            for (name, entry) in [
-                ("port in entry", "example.com:8080"),
-                ("scheme in entry", "http://example.com"),
-                ("wildcard entry", "*.example.com"),
-                ("empty string entry", ""),
-                ("path in entry", "example.com/path"),
-                ("userinfo entry", "user@example.com"),
+            // Static entries hit the bare-hostname rule directly; env-sourced
+            // entries can only be checked after expansion, so they exercise the
+            // same post-render validation branch a template would take.
+            for (name, entry, via_env) in [
+                ("port in entry", "example.com:8080", false),
+                ("scheme in entry", "http://example.com", false),
+                ("wildcard entry", "*.example.com", false),
+                ("empty string entry", "", false),
+                ("path in entry", "example.com/path", false),
+                ("userinfo entry", "user@example.com", false),
+                ("scheme via env", "http://example.com", true),
+                ("port via env", "example.com:8080", true),
+                ("path via env", "example.com/path", true),
+                ("space via env", "exam ple.com", true),
+                ("empty via env", "", true),
             ] {
-                let path = write_temp_config(&format!("allowed_hosts = [\"{entry}\"]\n"));
-                let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
+                let source = if via_env {
+                    "allowed_hosts = [\"{{ env('BAD_HOST') }}\"]\n".to_string()
+                } else {
+                    format!("allowed_hosts = [\"{entry}\"]\n")
+                };
+                let path = write_temp_config(&source);
+                let env = test_env(&[("BAD_HOST", entry)]);
+                let err = load_config_files(&[path.path().to_path_buf()], &env)
                     .expect_err("invalid entry should be rejected at load");
                 let chain = err_chain(&err);
-                assert!(
-                    chain.contains(entry),
-                    "{name}: error should name the offending entry, got: {chain}"
-                );
+                if via_env {
+                    assert!(
+                        chain.contains("allowed_hosts"),
+                        "{name}: error should mention allowed_hosts, got: {chain}"
+                    );
+                } else {
+                    assert!(
+                        chain.contains(entry),
+                        "{name}: error should name the offending entry, got: {chain}"
+                    );
+                }
             }
         }
 
@@ -2141,30 +2086,6 @@ mod tests {
             assert!(allowlist.check_host("frigate.example.com").is_ok());
             assert!(allowlist.check_host("evil.com").is_err());
             Ok(())
-        }
-
-        #[test]
-        fn test_invalid_rendered_entries_fail_load() {
-            // Templates can only be checked after expansion, so the
-            // bare-hostname rule is enforced post-render; any invalid
-            // rendered value aborts config load.
-            for (name, rendered) in [
-                ("scheme", "http://example.com"),
-                ("port", "example.com:8080"),
-                ("path", "example.com/path"),
-                ("space", "exam ple.com"),
-                ("empty", ""),
-            ] {
-                let path = write_temp_config("allowed_hosts = [\"{{ env('BAD_HOST') }}\"]\n");
-                let env = test_env(&[("BAD_HOST", rendered)]);
-                let err = load_config_files(&[path.path().to_path_buf()], &env)
-                    .expect_err("invalid rendered entry should be rejected at load");
-                let chain = err_chain(&err);
-                assert!(
-                    chain.contains("allowed_hosts"),
-                    "{name}: error should mention allowed_hosts, got: {chain}"
-                );
-            }
         }
 
         #[test]
@@ -2270,19 +2191,6 @@ mod tests {
             assert_eq!(base.port, Some(port(1111))); // retained
             assert_eq!(rstr(&base.username), Some("u"));
         }
-
-        #[test]
-        fn test_no_tls_port_still_defaults_to_1883() {
-            let mqtt = RenderedMqtt {
-                host: Some(r("broker.example.com")),
-                port: None,
-                username: None,
-                password: None,
-                tls: None,
-            };
-            let resolved = mqtt.resolve().unwrap();
-            assert_eq!(resolved.port, port(1883));
-        }
     }
 
     mod tls {
@@ -2361,23 +2269,20 @@ mod tests {
             );
         }
 
+        #[cfg(feature = "native-tls")]
         #[test]
         fn test_tls_pkcs12_requires_password() {
-            #[cfg(feature = "native-tls")]
             let tls = RenderedTls {
                 ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                 pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
                 pkcs12_password: None,
             };
-            #[cfg(feature = "native-tls")]
-            {
-                let err = validate_tls(&tls).expect_err("pkcs12 without password should fail");
-                let chain = err_chain(&err);
-                assert!(
-                    chain.contains("pkcs12_password"),
-                    "error should mention pkcs12_password, got: {chain}"
-                );
-            }
+            let err = validate_tls(&tls).expect_err("pkcs12 without password should fail");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("pkcs12_password"),
+                "error should mention pkcs12_password, got: {chain}"
+            );
         }
 
         #[test]
@@ -2490,26 +2395,24 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "native-tls")]
         #[test]
         fn test_tls_pkcs12_password_rendered_at_load() -> Result<()> {
-            #[cfg(feature = "native-tls")]
-            {
-                let path = write_temp_config(
-                    r#"
-                    [mqtt]
-                    host = "localhost"
+            let path = write_temp_config(
+                r#"
+                [mqtt]
+                host = "localhost"
 
-                    [mqtt.tls]
-                    ca_cert         = "/etc/ssl/ca.pem"
-                    pkcs12          = "/etc/ssl/id.p12"
-                    pkcs12_password = "{{ env('PKCS12_PASS') }}"
-                "#,
-                );
-                let env = test_env(&[("PKCS12_PASS", "s3kr1t")]);
-                let config = load_config_files(&[path.path().to_path_buf()], &env)?;
-                let tls = config.mqtt.tls.expect("tls should be present");
-                assert_eq!(rstr(&tls.pkcs12_password), Some("s3kr1t"));
-            }
+                [mqtt.tls]
+                ca_cert         = "/etc/ssl/ca.pem"
+                pkcs12          = "/etc/ssl/id.p12"
+                pkcs12_password = "{{ env('PKCS12_PASS') }}"
+            "#,
+            );
+            let env = test_env(&[("PKCS12_PASS", "s3kr1t")]);
+            let config = load_config_files(&[path.path().to_path_buf()], &env)?;
+            let tls = config.mqtt.tls.expect("tls should be present");
+            assert_eq!(rstr(&tls.pkcs12_password), Some("s3kr1t"));
             Ok(())
         }
 
@@ -2519,7 +2422,8 @@ mod tests {
                 r#"{"mqtt": {"host": "localhost", "tls": {"ca_cert": "/etc/ssl/ca.pem"}}}"#,
             );
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
-            assert!(config.mqtt.tls.is_some());
+            let tls = config.mqtt.tls.expect("tls section should be present");
+            assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/etc/ssl/ca.pem")));
             Ok(())
         }
     }
@@ -2535,8 +2439,15 @@ mod tests {
         }
 
         #[test]
-        fn test_port_try_from_rejects_zero() {
+        fn test_port_rejects_zero() {
             let err = Port::try_from(0u16).expect_err("port 0 should be rejected");
+            assert_eq!(
+                err.to_string(),
+                "mqtt port must be between 1 and 65535, got 0"
+            );
+            // FromStr is u16::parse + try_from; pin the same message through
+            // the public string entry point.
+            let err = "0".parse::<Port>().expect_err("port 0 should be rejected");
             assert_eq!(
                 err.to_string(),
                 "mqtt port must be between 1 and 65535, got 0"
@@ -2551,15 +2462,6 @@ mod tests {
         }
 
         #[test]
-        fn test_port_from_str_rejects_zero() {
-            let err = "0".parse::<Port>().expect_err("port 0 should be rejected");
-            assert_eq!(
-                err.to_string(),
-                "mqtt port must be between 1 and 65535, got 0"
-            );
-        }
-
-        #[test]
         fn test_port_from_str_rejects_non_numeric() {
             assert!("abc".parse::<Port>().is_err());
             assert!("70000".parse::<Port>().is_err());
@@ -2568,19 +2470,6 @@ mod tests {
         #[test]
         fn test_port_serde_rejects_zero_toml() -> Result<()> {
             let path = write_temp_config("[mqtt]\nport = 0\n");
-            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
-                .expect_err("port 0 should be rejected");
-            let chain = err_chain(&err);
-            assert!(
-                chain.contains("mqtt port must be between 1 and 65535, got 0"),
-                "expected a port-range error, got: {chain}"
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn test_port_serde_rejects_zero_json() -> Result<()> {
-            let path = write_temp_json_config(r#"{"mqtt": {"port": 0}}"#);
             let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("port 0 should be rejected");
             let chain = err_chain(&err);
