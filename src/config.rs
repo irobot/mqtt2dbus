@@ -1127,6 +1127,8 @@ mod tests {
         fn test_exact_match() {
             assert!(pat("frigate/events").matches("frigate/events"));
             assert!(!pat("frigate/events").matches("frigate/other"));
+            // A shared prefix is not a match: exact means the whole topic.
+            assert!(!pat("frigate/events").matches("frigate/events2"));
         }
 
         #[test]
@@ -1167,9 +1169,14 @@ mod tests {
 
         #[test]
         fn test_validate_pattern_plus_rejected() {
-            assert!(validate_topic_pattern(&pat("frigate/+")).is_err());
-            assert!(validate_topic_pattern(&pat("+/events")).is_err());
-            assert!(validate_topic_pattern(&pat("a/+/c")).is_err());
+            for pattern in ["frigate/+", "+/events", "a/+/c"] {
+                let err =
+                    validate_topic_pattern(&pat(pattern)).expect_err("'+' should be rejected");
+                assert!(
+                    err.to_string().contains("unsupported wildcard '+'"),
+                    "error should pin the unsupported '+' reason, got: {err}"
+                );
+            }
         }
 
         #[test]
@@ -1195,8 +1202,14 @@ mod tests {
 
         #[test]
         fn test_validate_pattern_multiple_hash_rejected() {
-            assert!(validate_topic_pattern(&pat("a/#/b/#")).is_err());
-            assert!(validate_topic_pattern(&pat("#/#")).is_err());
+            for pattern in ["a/#/b/#", "#/#"] {
+                let err = validate_topic_pattern(&pat(pattern))
+                    .expect_err("multiple '#' wildcards should be rejected");
+                assert!(
+                    err.to_string().contains("multiple '#' wildcards"),
+                    "error should pin the multiple-'#' reason, got: {err}"
+                );
+            }
         }
 
         #[test]
@@ -1549,6 +1562,19 @@ mod tests {
         fn test_action_requires_url_or_command() {
             let result: Result<Action, _> = serde_json::from_str(r#"{}"#);
             assert!(result.is_err());
+            // Wrong type for the url field.
+            let result: Result<Action, _> = serde_json::from_str(r#"{"url": 123}"#);
+            assert!(result.is_err());
+            // Unknown field alongside a valid command variant.
+            let result: Result<Action, _> = serde_json::from_str(r#"{"command": "x", "bogus": 1}"#);
+            assert!(result.is_err());
+            // LabeledAction requires a label, and a label alone is not
+            // an action: one of url/command is still required.
+            let result: Result<LabeledAction, _> =
+                serde_json::from_str(r#"{"url": "https://example.com"}"#);
+            assert!(result.is_err());
+            let result: Result<LabeledAction, _> = serde_json::from_str(r#"{"label": "Open"}"#);
+            assert!(result.is_err());
         }
 
         #[test]
@@ -1630,6 +1656,13 @@ mod tests {
                 chain.contains("failed to parse TOML config"),
                 "expected a TOML parse error, got: {chain}"
             );
+            // The untagged `Action` enum reports only the variant
+            // mismatch (the inner field reason is masked by serde), so
+            // pin that instead of a generic parse failure.
+            assert!(
+                chain.contains("did not match any variant of untagged enum Action"),
+                "error should pin the action-shape rejection, got: {chain}"
+            );
             Ok(())
         }
     }
@@ -1694,12 +1727,17 @@ mod tests {
         }
 
         #[test]
-        fn test_load_mqtt_without_host_defaults_to_empty() -> Result<()> {
+        fn test_load_mqtt_without_host_defaults_to_none() -> Result<()> {
             let path = write_temp_config("[mqtt]\nport = 1883\n");
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
+            // Unset fields stay None here; the concrete defaults
+            // (empty host, 1883) materialize only in resolve().
             assert_eq!(config.mqtt.host, None);
             assert_eq!(config.mqtt.port, Some(port(1883)));
+            assert_eq!(config.mqtt.username, None);
+            assert_eq!(config.mqtt.password, None);
+            assert!(config.mqtt.tls.is_none());
             Ok(())
         }
 
@@ -1953,6 +1991,10 @@ mod tests {
             assert_eq!(config.topics.len(), 2);
             assert_eq!(config.topics[0].rule.pattern.as_str(), "a");
             assert_eq!(config.topics[1].rule.pattern.as_str(), "b");
+            assert_eq!(config.topics[0].rule.title, t("t1"));
+            assert_eq!(config.topics[0].rule.body, t("b1"));
+            assert_eq!(config.topics[1].rule.title, t("t2"));
+            assert_eq!(config.topics[1].rule.body, t("b2"));
             Ok(())
         }
 
@@ -2060,12 +2102,20 @@ mod tests {
                 let err = load_config_files(&[path.path().to_path_buf()], &env)
                     .expect_err("invalid entry should be rejected at load");
                 let chain = err_chain(&err);
-                if via_env {
+                assert!(
+                    chain.contains("allowed_hosts"),
+                    "{name}: error should mention allowed_hosts, got: {chain}"
+                );
+                if entry.is_empty() {
+                    // chain.contains("") would be vacuous; pin the
+                    // empty-entry reason instead.
                     assert!(
-                        chain.contains("allowed_hosts"),
-                        "{name}: error should mention allowed_hosts, got: {chain}"
+                        chain.contains("allowed_hosts entry must not be empty"),
+                        "{name}: error should pin the empty-entry reason, got: {chain}"
                     );
                 } else {
+                    // Holds for static and env-sourced entries alike:
+                    // the post-render validation names the rendered value.
                     assert!(
                         chain.contains(entry),
                         "{name}: error should name the offending entry, got: {chain}"
@@ -2137,6 +2187,12 @@ mod tests {
 
             let allowlist = config.allowed_hosts.expect("base value should be kept");
             assert!(allowlist.check_host("base.com").is_ok());
+            // The second file's settings still merge in even though it
+            // omits allowed_hosts.
+            assert_eq!(
+                config.settings.get("key"),
+                Some(&serde_json::json!("value"))
+            );
             Ok(())
         }
     }
@@ -2176,20 +2232,70 @@ mod tests {
                 host: Some(r("base")),
                 port: Some(port(1111)),
                 username: None,
-                password: None,
-                tls: None,
+                password: Some(r("base-pass")),
+                tls: Some(RenderedTls {
+                    ca_cert: Some(PathBuf::from("/base/ca.pem")),
+                    #[cfg(feature = "rustls")]
+                    cert: None,
+                    #[cfg(feature = "rustls")]
+                    key: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12_password: None,
+                }),
             };
             let other = RenderedMqtt {
                 host: Some(r("other")),
                 port: None,
                 username: Some(r("u")),
                 password: None,
-                tls: None,
+                tls: Some(RenderedTls {
+                    ca_cert: Some(PathBuf::from("/other/ca.pem")),
+                    #[cfg(feature = "rustls")]
+                    cert: None,
+                    #[cfg(feature = "rustls")]
+                    key: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12_password: None,
+                }),
             };
             base.merge_from(other);
             assert_eq!(rstr(&base.host), Some("other"));
             assert_eq!(base.port, Some(port(1111))); // retained
             assert_eq!(rstr(&base.username), Some("u"));
+            assert_eq!(rstr(&base.password), Some("base-pass")); // retained
+            // TLS present on both sides delegates to RenderedTls::merge_from.
+            assert_eq!(
+                base.tls.as_ref().and_then(|tls| tls.ca_cert.as_deref()),
+                Some(Path::new("/other/ca.pem"))
+            );
+
+            // TLS absent on the base side is adopted wholesale.
+            let mut base_no_tls = RenderedMqtt::default();
+            base_no_tls.merge_from(RenderedMqtt {
+                tls: Some(RenderedTls {
+                    ca_cert: Some(PathBuf::from("/adopted/ca.pem")),
+                    #[cfg(feature = "rustls")]
+                    cert: None,
+                    #[cfg(feature = "rustls")]
+                    key: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12: None,
+                    #[cfg(feature = "native-tls")]
+                    pkcs12_password: None,
+                }),
+                ..Default::default()
+            });
+            assert_eq!(
+                base_no_tls
+                    .tls
+                    .as_ref()
+                    .and_then(|tls| tls.ca_cert.as_deref()),
+                Some(Path::new("/adopted/ca.pem"))
+            );
         }
     }
 
@@ -2215,7 +2321,9 @@ mod tests {
 
         #[test]
         fn test_tls_requires_ca_cert() -> Result<()> {
-            // cert without ca_cert should fail validation (structural check)
+            // Missing ca_cert should fail validation, regardless of which
+            // backend-specific fields (cert/key on rustls, pkcs12 on
+            // native-tls) are present (structural check)
             let tls = RenderedTls {
                 ca_cert: None,
                 #[cfg(feature = "rustls")]
@@ -2231,8 +2339,8 @@ mod tests {
             let err = validate_tls(&tls).expect_err("should fail");
             let chain = err_chain(&err);
             assert!(
-                chain.contains("ca_cert"),
-                "error should mention ca_cert, got: {chain}"
+                chain.contains("requires 'ca_cert'"),
+                "error should pin the ca_cert requirement, got: {chain}"
             );
             Ok(())
         }
@@ -2336,6 +2444,12 @@ mod tests {
             };
             let resolved = mqtt.resolve().unwrap();
             assert_eq!(resolved.port, port(8883));
+            let tls = resolved.tls.expect("TLS should be resolved");
+            assert_eq!(tls.ca_cert.as_path(), Path::new("/etc/ssl/ca.pem"));
+            #[cfg(feature = "rustls")]
+            assert!(tls.client_auth.is_none());
+            #[cfg(feature = "native-tls")]
+            assert!(tls.pkcs12_identity.is_none());
         }
 
         #[test]
@@ -2359,6 +2473,12 @@ mod tests {
             };
             let resolved = mqtt.resolve().unwrap();
             assert_eq!(resolved.port, port(9443));
+            let tls = resolved.tls.expect("TLS should be resolved");
+            assert_eq!(tls.ca_cert.as_path(), Path::new("/etc/ssl/ca.pem"));
+            #[cfg(feature = "rustls")]
+            assert!(tls.client_auth.is_none());
+            #[cfg(feature = "native-tls")]
+            assert!(tls.pkcs12_identity.is_none());
         }
 
         #[test]
@@ -2370,9 +2490,9 @@ mod tests {
                 #[cfg(feature = "rustls")]
                 key: None,
                 #[cfg(feature = "native-tls")]
-                pkcs12: None,
+                pkcs12: Some(PathBuf::from("/base/id.p12")),
                 #[cfg(feature = "native-tls")]
-                pkcs12_password: None,
+                pkcs12_password: Some(r("base-pass")),
             };
             let other = RenderedTls {
                 ca_cert: Some(PathBuf::from("/other/ca.pem")),
@@ -2383,7 +2503,7 @@ mod tests {
                 #[cfg(feature = "native-tls")]
                 pkcs12: None,
                 #[cfg(feature = "native-tls")]
-                pkcs12_password: None,
+                pkcs12_password: Some(r("other-pass")),
             };
             base.merge_from(other);
             assert_eq!(base.ca_cert.as_deref(), Some(Path::new("/other/ca.pem")));
@@ -2392,6 +2512,12 @@ mod tests {
                 // cert retained from base (other was None), key taken from other
                 assert_eq!(base.cert.as_deref(), Some(Path::new("/base/cert.pem")));
                 assert_eq!(base.key.as_deref(), Some(Path::new("/other/key.pem")));
+            }
+            #[cfg(feature = "native-tls")]
+            {
+                // pkcs12 retained from base (other was None), password taken from other
+                assert_eq!(base.pkcs12.as_deref(), Some(Path::new("/base/id.p12")));
+                assert_eq!(rstr(&base.pkcs12_password), Some("other-pass"));
             }
         }
 
@@ -2463,8 +2589,24 @@ mod tests {
 
         #[test]
         fn test_port_from_str_rejects_non_numeric() {
-            assert!("abc".parse::<Port>().is_err());
-            assert!("70000".parse::<Port>().is_err());
+            let err = "abc"
+                .parse::<Port>()
+                .expect_err("non-numeric port should be rejected");
+            assert!(matches!(err, PortError::NotANumber(_)));
+            assert_eq!(
+                err.to_string(),
+                "mqtt port must be a number: invalid digit found in string"
+            );
+            // Out of u16 range takes the same NotANumber variant, with
+            // the overflow message from ParseIntError.
+            let err = "70000"
+                .parse::<Port>()
+                .expect_err("port above 65535 should be rejected");
+            assert!(matches!(err, PortError::NotANumber(_)));
+            assert_eq!(
+                err.to_string(),
+                "mqtt port must be a number: number too large to fit in target type"
+            );
         }
 
         #[test]
@@ -2596,6 +2738,10 @@ mod tests {
                 [settings]
                 api_key = "{{ env('API_KEY') }}"
                 plain = "no_ref_here"
+                count = 42
+                enabled = true
+                nested = { key = "value" }
+                list = ["a", "b"]
 
                 [[topics]]
                 match = "t"
@@ -2616,6 +2762,31 @@ mod tests {
             assert_eq!(
                 config.settings.get("plain"),
                 Some(&serde_json::json!("no_ref_here"))
+            );
+            // Non-string values are not templates: they pass through
+            // unchanged.
+            assert_eq!(config.settings.get("count"), Some(&serde_json::json!(42)));
+            assert_eq!(
+                config.settings.get("enabled"),
+                Some(&serde_json::json!(true))
+            );
+            assert_eq!(
+                config.settings.get("nested"),
+                Some(&serde_json::json!({"key": "value"}))
+            );
+            assert_eq!(
+                config.settings.get("list"),
+                Some(&serde_json::json!(["a", "b"]))
+            );
+
+            // A malformed template in a string setting aborts the load.
+            let bad = write_temp_config("[settings]\nbad = \"{{ \"\n");
+            let err = load_config_files(&[bad.path().to_path_buf()], &test_load_env())
+                .expect_err("malformed setting template should fail the load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to render setting 'bad'"),
+                "expected a setting render error, got: {chain}"
             );
             Ok(())
         }
@@ -2746,6 +2917,28 @@ mod tests {
             let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
             assert_eq!(config.topics[0].icon, Rendered::EMPTY);
+
+            // Property access on an undefined payload variable is a hard
+            // render error at load time, unlike the bare variable above.
+            let path = write_temp_config(
+                r#"
+                [[topics]]
+                match = "t"
+                title = "t"
+                body = "b"
+                icon = "{{ after.camera }}"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &test_env(&[]))
+                .expect_err("payload property access in an icon should fail the load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("topic 't': icon"),
+                "expected an icon render error with topic context, got: {chain}"
+            );
             Ok(())
         }
 
@@ -2775,6 +2968,8 @@ mod tests {
         #[test]
         fn rendered_mqtt_debug_masks_password() {
             let mqtt = RenderedMqtt {
+                host: Some(r("broker.local")),
+                username: Some(r("alice")),
                 password: Some(r("hunter2")),
                 ..Default::default()
             };
@@ -2784,6 +2979,10 @@ mod tests {
                 debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
                 "placeholder missing: {debug}"
             );
+            // Non-secret fields stay visible: over-masking breaks the
+            // useful log line.
+            assert!(debug.contains("broker.local"), "host missing: {debug}");
+            assert!(debug.contains("alice"), "username missing: {debug}");
         }
 
         #[test]
@@ -2844,7 +3043,10 @@ mod tests {
         #[test]
         fn finalized_config_debug_masks_password() {
             let config = FinalizedConfig {
+                settings: HashMap::from([("camera".to_string(), serde_json::json!("front_door"))]),
                 mqtt: RenderedMqtt {
+                    host: Some(r("broker.local")),
+                    username: Some(r("alice")),
                     password: Some(r("hunter2")),
                     ..Default::default()
                 },
@@ -2856,6 +3058,11 @@ mod tests {
                 debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
                 "placeholder missing: {debug}"
             );
+            // Non-secret fields stay visible: over-masking breaks the
+            // useful log line.
+            assert!(debug.contains("broker.local"), "host missing: {debug}");
+            assert!(debug.contains("alice"), "username missing: {debug}");
+            assert!(debug.contains("front_door"), "settings missing: {debug}");
         }
     }
 }
