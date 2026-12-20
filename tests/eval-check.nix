@@ -95,17 +95,21 @@
                   actions = [
                     {
                       label = "Watch";
-                      url = "https://example.com/watch";
+                      navigate = "https://example.com/watch";
                     }
                     {
                       label = "Snapshot";
-                      command = "notify-send";
-                      args = ["mqtt2dbus"];
+                      exec = {
+                        command = "notify-send";
+                        args = ["mqtt2dbus"];
+                      };
                     }
                     {
                       label = "Unlock front door";
-                      topic = "home/door/lock/set";
-                      payload = "{{ after.camera }}:unlock";
+                      publish = {
+                        topic = "home/door/lock/set";
+                        payload = "{{ after.camera }}:unlock";
+                      };
                     }
                   ];
                 }

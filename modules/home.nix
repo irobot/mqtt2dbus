@@ -9,54 +9,71 @@
   # The submodules below declare no freeformType, so unknown attributes are
   # rejected at eval time, matching the daemon's deny_unknown_fields schemas.
 
-  # Action button: `label` plus exactly one of the untagged Action variants
-  # (`url`, `command`, or the MQTT publish pair `topic`/`payload`).
+  # `exec` action variant: a program plus its arguments.
+  execModule = lib.types.submodule {
+    options = {
+      command = lib.mkOption {
+        type = lib.types.str;
+        description = ''
+          Program spawned without a shell. Static string, never rendered
+          through templates.
+        '';
+      };
+      args = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Command arguments (each entry a minijinja template). A template may render to a leading '-' only if the template itself starts with '-'; otherwise such args are rejected at click time.";
+      };
+    };
+  };
+
+  # `publish` action variant: an MQTT topic plus a payload template.
+  publishModule = lib.types.submodule {
+    options = {
+      topic = lib.mkOption {
+        type = lib.types.str;
+        description = ''
+          MQTT publish topic (literal string, never rendered through templates).
+          The daemon publishes `payload` to this topic on the current broker
+          when the button is clicked, with QoS 0 and no retain.
+        '';
+      };
+      payload = lib.mkOption {
+        type = lib.types.str;
+        description = ''
+          Payload, rendered as a minijinja template at click time against
+          the retained event payload.
+        '';
+      };
+    };
+  };
+
+  # Action button: `label` plus exactly one of the Action variants
+  # (`navigate`, `exec`, or `publish`).
   actionModule = lib.types.submodule {
     options = {
       label = lib.mkOption {
         type = lib.types.str;
         description = "Button label (minijinja template rendered per message).";
       };
-      url = lib.mkOption {
+      navigate = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = ''
           URL opened via xdg-open (minijinja template). Must use the http or
           https scheme (enforced by the daemon at runtime). Mutually
-          exclusive with command.
+          exclusive with exec and publish.
         '';
       };
-      command = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+      exec = lib.mkOption {
+        type = lib.types.nullOr execModule;
         default = null;
-        description = ''
-          Program spawned without a shell. Static string, never rendered
-          through templates. Mutually exclusive with url.
-        '';
+        description = "Command action. Mutually exclusive with navigate and publish.";
       };
-      args = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        default = [];
-        description = "Command arguments (each entry a minijinja template). Only allowed with command. A template may render to a leading '-' only if the template itself starts with '-'; otherwise such args are rejected at click time.";
-      };
-      topic = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+      publish = lib.mkOption {
+        type = lib.types.nullOr publishModule;
         default = null;
-        description = ''
-          MQTT publish topic (literal string, never rendered through templates).
-          The daemon publishes `payload` to this topic on the current broker
-          when the button is clicked, with QoS 0 and no retain. Mutually
-          exclusive with url and command; requires payload.
-        '';
-      };
-      payload = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = ''
-          Payload for a `topic` action, rendered as a minijinja template at
-          click time against the retained event payload. Required exactly
-          when topic is set.
-        '';
+        description = "MQTT publish action. Mutually exclusive with navigate and exec.";
       };
     };
   };
@@ -203,19 +220,11 @@
   # top-level `config.assertions` below.
   actionAssertions = action: [
     {
-      message = "mqtt2dbus: each action must have exactly one of 'url', 'command', or 'topic'";
+      message = "mqtt2dbus: each action must have exactly one of 'navigate', 'exec', or 'publish'";
       assertion =
-        (if action.url != null then 1 else 0)
-        + (if action.command != null then 1 else 0)
-        + (if action.topic != null then 1 else 0) == 1;
-    }
-    {
-      message = "mqtt2dbus: action 'payload' is required exactly when 'topic' is set";
-      assertion = (action.topic != null) == (action.payload != null);
-    }
-    {
-      message = "mqtt2dbus: action 'args' is only allowed with 'command'";
-      assertion = action.command != null || action.args == [];
+        (if action.navigate != null then 1 else 0)
+        + (if action.exec != null then 1 else 0)
+        + (if action.publish != null then 1 else 0) == 1;
     }
   ];
 
@@ -284,12 +293,16 @@
   # Option defaults guarantee every key exists; null values and empty lists
   # are omitted so the generated JSON matches the daemon's serde defaults.
   serializeAction = action:
-    (lib.optionalAttrs (action.url != null) {url = action.url;})
-    // (lib.optionalAttrs (action.command != null) {command = action.command;})
-    // (lib.optionalAttrs (action.args != []) {args = action.args;})
-    // (lib.optionalAttrs (action.topic != null) {topic = action.topic;})
-    // (lib.optionalAttrs (action.payload != null) {payload = action.payload;})
-    // {label = action.label;};
+    {label = action.label;}
+    // (lib.optionalAttrs (action.navigate != null) {navigate = action.navigate;})
+    // (lib.optionalAttrs (action.exec != null) {
+      exec =
+        {command = action.exec.command;}
+        // (lib.optionalAttrs (action.exec.args != []) {args = action.exec.args;});
+    })
+    // (lib.optionalAttrs (action.publish != null) {
+      publish = {topic = action.publish.topic; payload = action.publish.payload;};
+    });
 
   serializeTopic = topic:
     (lib.optionalAttrs (topic.image != null) {image = topic.image;})
