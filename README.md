@@ -72,12 +72,11 @@ image = "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg
 
 [[topics.actions]]
 label = "View event"
-url   = "{{ settings.frigate_base_url }}/events/{{ after.id }}"
+navigate = "{{ settings.frigate_base_url }}/events/{{ after.id }}"
 
 [[topics.actions]]
 label = "Watch live"
-command = "mpv"
-args    = ["{{ settings.frigate_base_url }}/api/mastcam/stream.m3u8"]
+exec = { command = "mpv", args = ["{{ settings.frigate_base_url }}/api/mastcam/stream.m3u8"] }
 ```
 
 ### Home Assistant example
@@ -109,7 +108,7 @@ body  = "{{ message }} ({{ entity_id }})"
 
 [[topics.actions]]
 label = "Open dashboard"
-url   = "http://homeassistant.local:8123"
+navigate = "http://homeassistant.local:8123"
 ```
 
 ### Reference
@@ -235,41 +234,39 @@ applies) and extracted keys mix meaning (see the schema note under
 
 #### `[[topics.actions]]`
 
-Each action is a **URL**, a **command**, or an **MQTT publish**:
+Each action is a **`navigate`**, an **`exec`**, or a **`publish`**:
 
 ```toml
 # Open a URL via xdg-open
 [[topics.actions]]
 label = "Open"
-url   = "https://example.com/{{ some_field }}"
+navigate = "https://example.com/{{ some_field }}"
 
 # Spawn a command directly (no shell)
 [[topics.actions]]
 label = "Watch"
-command = "mpv"
-args    = ["{{ stream_url }}", "--no-video"]
+exec = { command = "mpv", args = ["{{ stream_url }}", "--no-video"] }
 
 # Publish a payload to a topic on the same broker
 [[topics.actions]]
-label   = "Unlock front door"
-topic   = "home/door/lock/set"
-payload = "{{ after.camera }}:unlock"
+label = "Unlock front door"
+publish = { topic = "home/door/lock/set", payload = "{{ after.camera }}:unlock" }
 ```
 
 - `label` — rendered as a template at dispatch time (shown on the button).
-- `url` — rendered as a template **at click time**, against the payload
+- `navigate` — rendered as a template **at click time**, against the payload
   selected by `retain` (see [Deduplication and renotify](#deduplication-and-renotify)),
   then validated to an `http`/`https` URL before `xdg-open` runs.
-- `command` — **static string, never rendered.** Must be the literal binary name
+- `exec.command` — **static string, never rendered.** Must be the literal binary name
   (e.g. `mpv`, `ffplay`).
-- `args` — each entry rendered as a template **at click time** (same payload
-  as `url`) and validated (no null bytes, max 4096 bytes) before spawning.
-- `topic` — **literal string, never rendered.** The MQTT topic to publish
+- `exec.args` — each entry rendered as a template **at click time** (same payload
+  as `navigate`) and validated (no null bytes, max 4096 bytes) before spawning.
+- `publish.topic` — **literal string, never rendered.** The MQTT topic to publish
   to; wildcards (`#`, `+`), whitespace, control characters, and template
-  syntax (`{{`, `{%`, `{#`) are rejected at config load. Both `topic` and
-  `payload` are required for an MQTT publish action.
-- `payload` — rendered as a template **at click time** (same payload as
-  `url` and `args`) and published to `topic` with QoS 0 and no retain;
+  syntax (`{{`, `{%`, `{#`) are rejected at config load. Both `publish.topic` and
+  `publish.payload` are required for an MQTT publish action.
+- `publish.payload` — rendered as a template **at click time** (same payload as
+  `navigate` and `exec.args`) and published to `publish.topic` with QoS 0 and no retain;
   rendered payloads must be at most 64 KiB and contain no null bytes.
 
 Action URLs and args are validated at click time, not at dispatch: a template
@@ -360,11 +357,11 @@ Because the template context is the MQTT payload, payload-controlled URL
 templates can point the daemon at `http://169.254.169.254/`, `localhost`, or
 internal hosts: a payload-controlled `image` template is an SSRF vector (the
 fetched bytes are decoded and embedded into the notification — an exfiltration
-channel), and a payload-controlled action `url` lets a publisher pick an
+channel), and a payload-controlled action `navigate` lets a publisher pick an
 arbitrary browser target at click time. The top-level
 [`allowed_hosts`](#allowed_hosts-top-level) exists to constrain both to a set
 of known hosts; templates that are fully payload-controlled (e.g. the example
-config's `url` action) are the sharpest edge.
+config's `navigate` action) are the sharpest edge.
 
 MQTT publish actions run with the daemon's MQTT credentials, so a click can
 actuate privileged topics (locks, relays) — but only via a local click on a
@@ -529,8 +526,8 @@ services.mqtt2dbus = {
       body = "{{ after.data.objects | join(', ') }} detected on {{ after.camera }}";
       image = "https://frigate.example.com/api/events/{{ after.id }}/thumbnail.jpg";
       actions = [
-        { label = "View event"; url = "https://frigate.example.com/events/{{ after.id }}"; }
-        { label = "Watch live"; command = "mpv"; args = [ "http://localhost:8080/mastcam/stream.m3u8" ]; }
+        { label = "View event"; navigate = "https://frigate.example.com/events/{{ after.id }}"; }
+        { label = "Watch live"; exec = { command = "mpv"; args = [ "http://localhost:8080/mastcam/stream.m3u8" ]; }; }
       ];
     }
   ];
@@ -541,9 +538,9 @@ Each topic supports the same fields as `[[topics]]` in TOML (field names use
 camelCase in Nix, e.g. `appName` instead of `app_name`); the per-option
 descriptions mirror the TOML field tables above. Topics and actions are typed
 submodules: field types and defaults are checked at eval time and unknown
-fields are rejected. Each action must have exactly one of `url`, `command`, or `topic`
-(`payload` is required exactly when `topic` is set; `args` is only allowed
-with `command`), and `renotifyOn`/`retain` require
+fields are rejected. Each action must have exactly one of `navigate`, `exec`, or `publish`
+(the nested `exec` and `publish` submodules enforce their required fields),
+and `renotifyOn`/`retain` require
 `eventKey`. As in TOML, `retain` governs which observed payload click-time
 action rendering uses per live notification; it is orthogonal to
 `renotifyOn`.
