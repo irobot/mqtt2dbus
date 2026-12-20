@@ -10,7 +10,7 @@
   # rejected at eval time, matching the daemon's deny_unknown_fields schemas.
 
   # Action button: `label` plus exactly one of the untagged Action variants
-  # (`url` or `command`).
+  # (`url`, `command`, or the MQTT publish pair `topic`/`payload`).
   actionModule = lib.types.submodule {
     options = {
       label = lib.mkOption {
@@ -38,6 +38,25 @@
         type = lib.types.listOf lib.types.str;
         default = [];
         description = "Command arguments (each entry a minijinja template). Only allowed with command. A template may render to a leading '-' only if the template itself starts with '-'; otherwise such args are rejected at click time.";
+      };
+      topic = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          MQTT publish topic (literal string, never rendered through templates).
+          The daemon publishes `payload` to this topic on the current broker
+          when the button is clicked, with QoS 0 and no retain. Mutually
+          exclusive with url and command; requires payload.
+        '';
+      };
+      payload = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Payload for a `topic` action, rendered as a minijinja template at
+          click time against the retained event payload. Required exactly
+          when topic is set.
+        '';
       };
     };
   };
@@ -184,8 +203,15 @@
   # top-level `config.assertions` below.
   actionAssertions = action: [
     {
-      message = "mqtt2dbus: each action must have exactly one of 'url' or 'command'";
-      assertion = (action.url != null) != (action.command != null);
+      message = "mqtt2dbus: each action must have exactly one of 'url', 'command', or 'topic'";
+      assertion =
+        (if action.url != null then 1 else 0)
+        + (if action.command != null then 1 else 0)
+        + (if action.topic != null then 1 else 0) == 1;
+    }
+    {
+      message = "mqtt2dbus: action 'payload' is required exactly when 'topic' is set";
+      assertion = (action.topic != null) == (action.payload != null);
     }
     {
       message = "mqtt2dbus: action 'args' is only allowed with 'command'";
@@ -261,6 +287,8 @@
     (lib.optionalAttrs (action.url != null) {url = action.url;})
     // (lib.optionalAttrs (action.command != null) {command = action.command;})
     // (lib.optionalAttrs (action.args != []) {args = action.args;})
+    // (lib.optionalAttrs (action.topic != null) {topic = action.topic;})
+    // (lib.optionalAttrs (action.payload != null) {payload = action.payload;})
     // {label = action.label;};
 
   serializeTopic = topic:

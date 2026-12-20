@@ -264,6 +264,26 @@ check "action with both url and command" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
       actions = [ { label = "l"; url = "https://x/"; command = "c"; } ]; } ]; }'
 
+check "action with url and topic" \
+  "each action must have exactly one of" \
+  '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
+      actions = [ { label = "l"; url = "https://x/"; topic = "home/door/set"; payload = "unlock"; } ]; } ]; }'
+
+check "action with topic but no payload" \
+  "action 'payload' is required exactly when 'topic' is set" \
+  '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
+      actions = [ { label = "l"; topic = "home/door/set"; } ]; } ]; }'
+
+check "action with payload but no topic" \
+  "action 'payload' is required exactly when 'topic' is set" \
+  '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
+      actions = [ { label = "l"; payload = "unlock"; } ]; } ]; }'
+
+check "action with args and topic" \
+  "only allowed with" \
+  '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
+      actions = [ { label = "l"; topic = "home/door/set"; payload = "unlock"; args = [ "y" ]; } ]; } ]; }'
+
 check "action args without command" \
   "only allowed with" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
