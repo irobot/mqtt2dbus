@@ -1174,7 +1174,7 @@ mod tests {
                     validate_topic_pattern(&pat(pattern)).expect_err("'+' should be rejected");
                 assert!(
                     err.to_string().contains("unsupported wildcard '+'"),
-                    "error should pin the unsupported '+' reason, got: {err}"
+                    "error should mention the unsupported '+' reason, got: {err}"
                 );
             }
         }
@@ -1184,7 +1184,7 @@ mod tests {
             let err = validate_topic_pattern(&pat("#")).expect_err("bare '#' should be rejected");
             assert!(
                 err.to_string().contains("'#' in an unsupported position"),
-                "error should pin the unsupported-position reason, got: {err}"
+                "error should mention the unsupported-position reason, got: {err}"
             );
         }
 
@@ -1195,7 +1195,7 @@ mod tests {
                     .expect_err("mid-pattern '#' should be rejected");
                 assert!(
                     err.to_string().contains("'#' in an unsupported position"),
-                    "error should pin the unsupported-position reason, got: {err}"
+                    "error should mention the unsupported-position reason, got: {err}"
                 );
             }
         }
@@ -1207,7 +1207,7 @@ mod tests {
                     .expect_err("multiple '#' wildcards should be rejected");
                 assert!(
                     err.to_string().contains("multiple '#' wildcards"),
-                    "error should pin the multiple-'#' reason, got: {err}"
+                    "error should mention the multiple-'#' reason, got: {err}"
                 );
             }
         }
@@ -1658,10 +1658,10 @@ mod tests {
             );
             // The untagged `Action` enum reports only the variant
             // mismatch (the inner field reason is masked by serde), so
-            // pin that instead of a generic parse failure.
+            // assert on that instead of a generic parse failure.
             assert!(
                 chain.contains("did not match any variant of untagged enum Action"),
-                "error should pin the action-shape rejection, got: {chain}"
+                "error should mention the action-shape rejection, got: {chain}"
             );
             Ok(())
         }
@@ -2107,11 +2107,11 @@ mod tests {
                     "{name}: error should mention allowed_hosts, got: {chain}"
                 );
                 if entry.is_empty() {
-                    // chain.contains("") would be vacuous; pin the
+                    // chain.contains("") would be vacuous; assert the
                     // empty-entry reason instead.
                     assert!(
                         chain.contains("allowed_hosts entry must not be empty"),
-                        "{name}: error should pin the empty-entry reason, got: {chain}"
+                        "{name}: error should mention the empty-entry reason, got: {chain}"
                     );
                 } else {
                     // Holds for static and env-sourced entries alike:
@@ -2340,7 +2340,7 @@ mod tests {
             let chain = err_chain(&err);
             assert!(
                 chain.contains("requires 'ca_cert'"),
-                "error should pin the ca_cert requirement, got: {chain}"
+                "error should mention the ca_cert requirement, got: {chain}"
             );
             Ok(())
         }
@@ -2571,7 +2571,7 @@ mod tests {
                 err.to_string(),
                 "mqtt port must be between 1 and 65535, got 0"
             );
-            // FromStr is u16::parse + try_from; pin the same message through
+            // FromStr is u16::parse + try_from; assert the same message through
             // the public string entry point.
             let err = "0".parse::<Port>().expect_err("port 0 should be rejected");
             assert_eq!(

@@ -12,7 +12,7 @@
 //!    regular-file check, and a size cap enforced from metadata and again
 //!    during the read.
 //! 2. `read_bytes_bounded` / `read_file_bounded_with_limit` — production
-//!    entry points pinned to [`MAX_READ_FILE_BYTES`]; the latter adds strict
+//!    entry points using the [`MAX_READ_FILE_BYTES`] cap; the latter adds strict
 //!    UTF-8 validation for text content.
 //! 3. `read_file_bounded` — thin wrapper over
 //!    `read_file_bounded_with_limit` with the default cap.

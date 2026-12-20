@@ -11,8 +11,8 @@
 # resolves to an absolute path outside the Nix store, and absolute path access
 # is forbidden. The harness file also imports ../modules/home.nix by path, so
 # the whole file tree needs impure path access. The impure steps are limited to
-# reading local files; nixpkgs and home-manager are fetchTarball-pinned with
-# hashes in tests/eval-check.nix.
+# reading local files; nixpkgs and home-manager are fetched with
+# fetchTarball hashes in tests/eval-check.nix.
 #
 # The first run downloads those tarballs (~55 MB, cached afterwards). To
 # evaluate against different sources, export MQTT2DBUS_NIXPKGS /
@@ -298,7 +298,7 @@ check "passwordFile that is not an absolute path" \
   "mqtt.passwordFile must be an absolute path" \
   '{ config.services.mqtt2dbus.mqtt.passwordFile = "secrets/mqtt2dbus-password"; }'
 
-# The expected reason pins the single-quote check; the module does not
+# The expected reason covers the single-quote check; the module does not
 # inspect the path, so the file's presence is irrelevant.
 check "passwordFile containing a single quote" \
   "must not contain a single quote" \
@@ -308,7 +308,7 @@ check "password and passwordFile both set" \
   "mqtt.password and mqtt.passwordFile are mutually exclusive" \
   '{ config.services.mqtt2dbus.mqtt = { password = "p"; passwordFile = "/tmp/mqtt2dbus-password"; }; }'
 
-# Pins the tlsBackend assertion: with packageSet = false the fixture leaves
+# Covers the tlsBackend assertion: with packageSet = false the fixture leaves
 # `package` at its null default and backendPackages is empty, so the config
 # must be rejected instead of failing later on the missing attribute lookup.
 check "enable with no package and empty backendPackages" \
