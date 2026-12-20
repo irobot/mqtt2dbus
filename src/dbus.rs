@@ -10,9 +10,11 @@ use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 use zbus::{Connection, DeserializeDict, SerializeDict, Type};
 
+use rumqttc::{AsyncClient, QoS};
+
 use crate::active::ActiveEvents;
 use crate::image::ImageData;
-use crate::render::{ExecutableAction, MessageEnvironment, RenderedArg};
+use crate::render::{ExecutableAction, ExecutableMqttAction, MessageEnvironment, RenderedArg};
 use crate::template::Rendered;
 use crate::urlpolicy::AllowedHosts;
 
@@ -74,17 +76,47 @@ pub struct NotifyHints {
 // attempted. This is acceptable because the session bus is highly stable and
 // the daemon runs as a user service that dies with the session.
 //
+/// Publishes a message to the broker. The production implementation wraps
+/// `rumqttc::AsyncClient`; tests substitute a recording fake.
+pub trait MqttPublisher {
+    async fn publish(&self, topic: &str, payload: &[u8]) -> Result<()>;
+}
+
+impl MqttPublisher for AsyncClient {
+    async fn publish(&self, topic: &str, payload: &[u8]) -> Result<()> {
+        // QoS 0, not retained: a click is a one-shot, best-effort intent.
+        // `AsyncClient::publish` only enqueues the request into the
+        // bounded channel consumed by the event-loop task; it does not
+        // wait for a broker acknowledgement, so awaiting it inline is
+        // safe under QoS 0.
+        AsyncClient::publish(self, topic, QoS::AtMostOnce, false, payload.to_vec())
+            .await
+            .context("failed to publish mqtt action")
+    }
+}
+
+/// Send a validated MQTT action through the given publisher.
+async fn publish_mqtt_action<P: MqttPublisher>(
+    publisher: &P,
+    action: &ExecutableMqttAction,
+) -> Result<()> {
+    publisher
+        .publish(&action.topic, action.payload.as_str().as_bytes())
+        .await
+}
+
 // Action rendering and validation happen here, at click time: the entry is
 // taken from the registry (payload resolved per its retention policy), the
 // raw action template is rendered against that payload, and any failure
 // (template, URL scheme, URL host allow-list, command validation) is logged
-// and the action dropped. The allow-list is taken by value: this listener is
-// spawned once and moved into its task.
-pub async fn action_invoked_listener(
+// and the action dropped. The allow-list and the MQTT publisher are taken
+// by value: this listener is spawned once and moved into its task.
+pub async fn action_invoked_listener<P: MqttPublisher>(
     bus: Arc<Connection>,
     active: Arc<ActiveEvents>,
     env: MessageEnvironment,
     allowlist: AllowedHosts,
+    mqtt: P,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)
         .await
@@ -137,13 +169,19 @@ pub async fn action_invoked_listener(
                     .ok();
             }
             ExecutableAction::Mqtt(action) => {
-                warn!(
-                    id = id,
-                    action_key = %action_key,
-                    topic = %action.topic,
-                    payload_len = action.payload.as_str().len(),
-                    "mqtt action not yet wired up"
-                );
+                publish_mqtt_action(&mqtt, &action)
+                    .await
+                    .inspect_err(|err| {
+                        warn!(
+                            id = id,
+                            action_key = %action_key,
+                            topic = %action.topic,
+                            payload_len = action.payload.as_str().len(),
+                            error = ?err,
+                            "failed to publish mqtt action"
+                        );
+                    })
+                    .ok();
             }
             ExecutableAction::Command(cmd) => {
                 debug!(command = %cmd.command, args = ?cmd.args, "spawning command");
@@ -225,4 +263,88 @@ pub trait Notifications {
         hints: NotifyHints,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakePublisher {
+        calls: Mutex<Vec<(String, Vec<u8>)>>,
+        fail: bool,
+    }
+
+    impl FakePublisher {
+        fn recording() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                fail: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                fail: true,
+            }
+        }
+    }
+
+    impl MqttPublisher for FakePublisher {
+        async fn publish(&self, topic: &str, payload: &[u8]) -> Result<()> {
+            if self.fail {
+                anyhow::bail!("fake publish failure");
+            }
+            self.calls
+                .lock()
+                .expect("fake publisher lock poisoned")
+                .push((topic.to_string(), payload.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn mqtt_action(topic: &str, payload: &str) -> ExecutableMqttAction {
+        ExecutableMqttAction::new(topic.to_string(), Rendered::literal(payload)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_publish_mqtt_action_records_topic_and_bytes() {
+        let fake = FakePublisher::recording();
+        publish_mqtt_action(
+            &fake,
+            &mqtt_action("home/door/lock/set", "front_door:unlock"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            vec![(
+                "home/door/lock/set".to_string(),
+                b"front_door:unlock".to_vec()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_publish_mqtt_action_empty_payload() {
+        let fake = FakePublisher::recording();
+        publish_mqtt_action(&fake, &mqtt_action("home/door/lock/set", ""))
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            vec![("home/door/lock/set".to_string(), Vec::new())]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_publish_mqtt_action_error_propagates() {
+        let fake = FakePublisher::failing();
+        let err = publish_mqtt_action(&fake, &mqtt_action("home/door/lock/set", "unlock"))
+            .await
+            .expect_err("publisher error should propagate");
+        assert!(err.to_string().contains("fake publish failure"));
+        assert!(fake.calls.lock().unwrap().is_empty());
+    }
 }
