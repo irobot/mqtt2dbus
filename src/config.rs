@@ -459,6 +459,16 @@ impl Config {
         for topic in &self.topics {
             validate_topic_pattern(&topic.pattern)?;
             validate_topic_event_fields(topic)?;
+            for action in &topic.actions {
+                if let Action::Mqtt(mqtt) = &action.config {
+                    validate_publish_topic(&mqtt.topic).map_err(|e| {
+                        anyhow::anyhow!(
+                            "topic '{}': invalid mqtt action publish topic: {e}",
+                            topic.pattern
+                        )
+                    })?;
+                }
+            }
         }
 
         // Render settings values through minijinja (resolves {{ env('VAR') }}).
@@ -548,6 +558,7 @@ pub struct LabeledAction {
 pub enum Action {
     Url(UrlAction),
     Command(CommandAction),
+    Mqtt(MqttAction),
 }
 
 /// Schema-based open via xdg-open (e.g. in browser).
@@ -575,6 +586,19 @@ pub struct CommandAction {
     /// (literal-prefix rule; enforced in `ArgTemplate::render`).
     #[serde(default)]
     pub args: Vec<ArgTemplate>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MqttAction {
+    /// Publish topic: a literal string, never template-rendered (plain
+    /// `String`, not `Template`), so a payload cannot steer the publish
+    /// destination. Validated at load time by
+    /// [`validate_publish_topic`].
+    pub topic: String,
+    /// Payload template, rendered at click time against the retained
+    /// payload (like `url` and command `args`).
+    pub payload: Template,
 }
 
 /// Default MQTT port when TLS is not active.
@@ -837,6 +861,43 @@ fn validate_event_field_path(path: &DottedPath, pattern: &TopicPattern, field: &
             field,
             path
         );
+    }
+    Ok(())
+}
+
+/// Validate a publish topic for an MQTT action. The topic is a static
+/// literal (never rendered), so every defect is knowable at load time.
+/// Rejects empty topics, wildcard characters anywhere, whitespace,
+/// control characters, template delimiters, and topics longer than the
+/// MQTT topic-name bound of 65535 bytes. The same rules are re-applied
+/// at click time by `ExecutableMqttAction::new`.
+pub(crate) fn validate_publish_topic(topic: &str) -> Result<(), String> {
+    if topic.is_empty() {
+        return Err("publish topic must not be empty".into());
+    }
+    if topic.len() > 65535 {
+        return Err(format!(
+            "publish topic is {} bytes (max 65535)",
+            topic.len()
+        ));
+    }
+    if topic.chars().any(|c| c.is_whitespace()) {
+        return Err(format!(
+            "publish topic '{topic}' must not contain whitespace"
+        ));
+    }
+    if topic.chars().any(|c| c.is_control()) {
+        return Err("publish topic must not contain control characters".into());
+    }
+    if ["{{", "{%", "{#"].iter().any(|d| topic.contains(d)) {
+        return Err(format!(
+            "publish topic '{topic}' contains template syntax; the publish topic is a literal and is never rendered"
+        ));
+    }
+    if topic.contains('#') || topic.contains('+') {
+        return Err(format!(
+            "publish topic '{topic}' must not contain wildcard characters '#' or '+'"
+        ));
     }
     Ok(())
 }
@@ -1526,6 +1587,182 @@ mod tests {
             };
             assert_eq!(command, "mpv");
             assert!(args.is_empty());
+        }
+
+        #[test]
+        fn test_action_mqtt_json() {
+            let action: Action = serde_json::from_str(
+                r#"{"topic": "home/door/lock/set", "payload": "{{ after.camera }}:unlock"}"#,
+            )
+            .unwrap();
+            let Action::Mqtt(MqttAction { topic, payload }) = action else {
+                panic!("expected Action::Mqtt");
+            };
+            assert_eq!(topic, "home/door/lock/set");
+            assert_eq!(payload, t("{{ after.camera }}:unlock"));
+        }
+
+        #[test]
+        fn test_action_mqtt_toml() {
+            let action: Action =
+                toml::from_str("topic = \"home/door/lock/set\"\npayload = \"unlock\"").unwrap();
+            let Action::Mqtt(MqttAction { topic, payload }) = action else {
+                panic!("expected Action::Mqtt");
+            };
+            assert_eq!(topic, "home/door/lock/set");
+            assert_eq!(payload, t("unlock"));
+        }
+
+        #[test]
+        fn test_action_mqtt_preserves_topic_verbatim_at_parse() {
+            // Parsing only: template delimiters in a literal topic are
+            // preserved here and rejected later, at load time.
+            let action: Action = serde_json::from_str(
+                r#"{"topic": "home/{{ after.camera }}/set", "payload": "unlock"}"#,
+            )
+            .unwrap();
+            let Action::Mqtt(MqttAction { topic, .. }) = action else {
+                panic!("expected Action::Mqtt");
+            };
+            assert_eq!(topic, "home/{{ after.camera }}/set");
+        }
+
+        #[test]
+        fn test_action_mqtt_requires_topic_and_payload() {
+            let result: Result<Action, _> = serde_json::from_str(r#"{"topic": "home/door/set"}"#);
+            assert!(result.is_err(), "missing payload should be rejected");
+            let result: Result<Action, _> = serde_json::from_str(r#"{"payload": "unlock"}"#);
+            assert!(result.is_err(), "missing topic should be rejected");
+            let result: Result<Action, _> =
+                serde_json::from_str(r#"{"topic": 123, "payload": "unlock"}"#);
+            assert!(result.is_err(), "non-string topic should be rejected");
+        }
+
+        #[test]
+        fn test_action_mqtt_with_url_rejected() {
+            let result: Result<Action, _> = serde_json::from_str(
+                r#"{"url": "https://example.com", "topic": "home/door/set", "payload": "unlock"}"#,
+            );
+            assert!(result.is_err(), "url + topic should be rejected");
+            let result: Result<Action, _> = serde_json::from_str(
+                r#"{"command": "mpv", "topic": "home/door/set", "payload": "unlock"}"#,
+            );
+            assert!(result.is_err(), "command + topic should be rejected");
+        }
+
+        #[test]
+        fn test_validate_publish_topic_accepts_valid() {
+            for topic in ["home/door/lock/set", "single", "a/b/c", "home-1/door_2"] {
+                assert!(
+                    validate_publish_topic(topic).is_ok(),
+                    "'{topic}' should be accepted"
+                );
+            }
+        }
+
+        #[test]
+        fn test_validate_publish_topic_rejects_wildcards_and_empty() {
+            for topic in ["", "home/#", "home/door/+", "#", "+", "home/#/set"] {
+                let err = validate_publish_topic(topic).expect_err("should be rejected");
+                assert!(!err.is_empty());
+            }
+        }
+
+        #[test]
+        fn test_validate_publish_topic_rejects_control_and_whitespace() {
+            for topic in ["home/door\0set", "home/door\nset", "home/door\u{7f}set"] {
+                assert!(
+                    validate_publish_topic(topic).is_err(),
+                    "control character in '{topic}' should be rejected"
+                );
+            }
+            for topic in [
+                "home door/set",
+                "home/door\tset",
+                " home/door/set",
+                "home/door/set ",
+            ] {
+                let err = validate_publish_topic(topic)
+                    .expect_err("whitespace in publish topic should be rejected");
+                assert!(
+                    err.contains("whitespace"),
+                    "error should mention whitespace, got: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_validate_publish_topic_rejects_template_delimiters() {
+            for topic in [
+                "home/{{after.camera}}/set",
+                "home/{%ifx%}/set",
+                "home/{#note#}/set",
+            ] {
+                let err = validate_publish_topic(topic)
+                    .expect_err("template syntax in literal topic should be rejected");
+                assert!(
+                    err.contains("template syntax"),
+                    "error should mention template syntax, got: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_validate_publish_topic_rejects_overlong() {
+            let topic = "a".repeat(65536);
+            assert!(validate_publish_topic(&topic).is_err());
+            assert!(validate_publish_topic(&"a".repeat(65535)).is_ok());
+        }
+
+        #[test]
+        fn test_load_mqtt_action() -> Result<()> {
+            let path = write_temp_config(
+                r#"
+                [[topics]]
+                match = "frigate/events"
+                title = "t"
+                body = "b"
+
+                [[topics.actions]]
+                label = "Unlock"
+                topic = "home/door/lock/set"
+                payload = "{{ after.camera }}:unlock"
+
+                [mqtt]
+                host = "localhost"
+            "#,
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
+            match &config.topics[0].rule.actions[0].config {
+                Action::Mqtt(MqttAction { topic, payload }) => {
+                    assert_eq!(topic, "home/door/lock/set");
+                    assert_eq!(payload, &t("{{ after.camera }}:unlock"));
+                }
+                other => panic!("expected Action::Mqtt, got: {other:?}"),
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_rejects_invalid_mqtt_publish_topic() -> Result<()> {
+            for bad_topic in [
+                "home/#/set",
+                "home/door/+",
+                "",
+                "home/{{ after.camera }}/set",
+            ] {
+                let path = write_temp_config(&format!(
+                    "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\n\n[[topics.actions]]\nlabel = \"Unlock\"\ntopic = \"{bad_topic}\"\npayload = \"unlock\"\n\n[mqtt]\nhost = \"localhost\"\n"
+                ));
+                let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
+                    .expect_err("invalid publish topic should be rejected at load time");
+                let chain = err_chain(&err);
+                assert!(
+                    chain.contains("invalid mqtt action publish topic"),
+                    "error should mention the publish topic, got: {chain}"
+                );
+            }
+            Ok(())
         }
 
         #[test]

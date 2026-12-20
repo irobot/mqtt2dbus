@@ -136,6 +136,15 @@ pub async fn action_invoked_listener(
                     })
                     .ok();
             }
+            ExecutableAction::Mqtt(action) => {
+                warn!(
+                    id = id,
+                    action_key = %action_key,
+                    topic = %action.topic,
+                    payload_len = action.payload.as_str().len(),
+                    "mqtt action not yet wired up"
+                );
+            }
             ExecutableAction::Command(cmd) => {
                 debug!(command = %cmd.command, args = ?cmd.args, "spawning command");
                 Command::new(&cmd.command)
