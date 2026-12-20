@@ -66,6 +66,17 @@ args    = ["{{ settings.go2rtc_rtsp_url }}/{{ after.camera }}", "--gpu-api=openg
 label = "Frigate"
 url   = "{{ settings.frigate_base_url }}/review?id={{ after.id }}"
 
+# Publish a payload to an MQTT topic on the same broker when clicked.
+# `topic` is a literal string, never rendered (no `{{ }}`); `payload` is
+# rendered at click time against the retained event payload. The publish
+# uses QoS 0 and is not retained. The topic below is illustrative only —
+# replace it with a topic your broker ACLs for this use, and note that
+# payload fields are published to whoever can subscribe to that topic.
+[[topics.actions]]
+label   = "Unlock front door"
+topic   = "home/door/lock/set"
+payload = "{\"camera\": \"{{ after.camera }}\", \"event\": \"{{ after.id }}\", \"action\": \"unlock\"}"
+
 # Generic Home Assistant notifications
 [[topics]]
 match = "homeassistant/notifications/#"
