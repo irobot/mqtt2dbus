@@ -1215,17 +1215,7 @@ mod tests {
         #[test]
         fn test_load_rejects_plus_wildcard() -> Result<()> {
             let path = write_temp_config(
-                r#"
-                [settings]
-
-                [[topics]]
-                match = "frigate/+"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-            "#,
+                "[[topics]]\nmatch = \"frigate/+\"\ntitle = \"t\"\nbody = \"b\"\n",
             );
             let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("pattern with '+' should be rejected at load time");
@@ -1316,8 +1306,16 @@ mod tests {
         "#;
             let topic: Topic = toml::from_str(raw).unwrap();
 
+            // Every serde-defaulted field on a minimal topic rule.
             assert!(topic.image.is_none());
             assert!(topic.actions.is_empty());
+            assert!(topic.app_name.is_none());
+            assert!(topic.icon.is_none());
+            assert_eq!(topic.event_key, None);
+            assert!(topic.renotify_on.is_empty());
+            assert_eq!(topic.retain, None);
+            // The derived default, not a serde default.
+            assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
         }
 
         #[test]
@@ -1363,21 +1361,6 @@ mod tests {
         "#;
             let topic: Topic = toml::from_str(raw_last).unwrap();
             assert_eq!(topic.retain, Some(RetainStrategy::Last));
-            assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
-        }
-
-        #[test]
-        fn test_topic_event_fields_default() {
-            let raw = r#"
-        match = "a"
-        title = "t"
-        body = "b"
-        "#;
-            let topic: Topic = toml::from_str(raw).unwrap();
-
-            assert_eq!(topic.event_key, None);
-            assert!(topic.renotify_on.is_empty());
-            assert_eq!(topic.retain, None);
             assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
         }
 
@@ -1494,19 +1477,6 @@ mod tests {
         }
 
         #[test]
-        fn test_topic_app_name_and_icon_default() {
-            let raw = r#"
-            match = "frigate/events"
-            title = "Front door"
-            body = "Someone is home"
-        "#;
-            let topic: Topic = toml::from_str(raw).unwrap();
-
-            assert!(topic.app_name.is_none());
-            assert!(topic.icon.is_none());
-        }
-
-        #[test]
         fn test_topic_app_name_and_icon_parsed() {
             let raw = r#"
             match = "frigate/events"
@@ -1581,9 +1551,6 @@ mod tests {
         fn test_load_actions_toml_both_variants() -> Result<()> {
             let path = write_temp_config(
                 r#"
-                [settings]
-                camera = "front_door"
-
                 [[topics]]
                 match = "frigate/events"
                 title = "Front door event"
@@ -1632,22 +1599,7 @@ mod tests {
         #[test]
         fn test_load_action_with_url_and_command_rejected() -> Result<()> {
             let path = write_temp_config(
-                r#"
-                [settings]
-
-                [[topics]]
-                match = "frigate/events"
-                title = "t"
-                body = "b"
-
-                [[topics.actions]]
-                label = "Both"
-                url = "https://example.com"
-                command = "mpv"
-
-                [mqtt]
-                host = "localhost"
-            "#,
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\n\n[[topics.actions]]\nlabel = \"Both\"\nurl = \"https://example.com\"\ncommand = \"mpv\"\n",
             );
             let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("an action with both `url` and `command` should be rejected");
@@ -1762,22 +1714,7 @@ mod tests {
 
         #[test]
         fn test_load_rejects_unknown_top_level_field() -> Result<()> {
-            let path = write_temp_config(
-                r#"
-                [settings]
-                camera = "front_door"
-
-                [[topics]]
-                match = "frigate/events"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-
-                brocker = "localhost"
-            "#,
-            );
+            let path = write_temp_config("brocker = \"localhost\"\n");
             let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("unknown top-level field should be rejected at load time");
             let chain = err_chain(&err);
@@ -1794,20 +1731,7 @@ mod tests {
 
         #[test]
         fn test_load_rejects_unknown_mqtt_field() -> Result<()> {
-            let path = write_temp_config(
-                r#"
-                [settings]
-
-                [[topics]]
-                match = "t"
-                title = "t"
-                body = "b"
-
-                [mqtt]
-                host = "localhost"
-                keep_alive = 60
-            "#,
-            );
+            let path = write_temp_config("[mqtt]\nkeep_alive = 60\n");
             let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                 .expect_err("unknown mqtt field should be rejected at load time");
             let chain = err_chain(&err);
@@ -1843,10 +1767,22 @@ mod tests {
             let path = write_temp_json_config(TOPICS_ONLY_JSON);
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
+            // Absent `mqtt` and `settings` keys take the defaulting
+            // path, distinct from a config that sets them explicitly.
             assert_eq!(config.mqtt.host, None);
-            assert_eq!(config.topics.len(), 1);
-            assert_eq!(config.topics[0].rule.pattern.as_str(), "frigate/events");
+            assert_eq!(config.mqtt.port, None);
+            assert_eq!(config.mqtt.username, None);
+            assert_eq!(config.mqtt.password, None);
+            assert!(config.mqtt.tls.is_none());
             assert!(config.settings.is_empty());
+            assert_eq!(config.topics.len(), 1);
+            let topic = &config.topics[0];
+            assert_eq!(topic.rule.pattern.as_str(), "frigate/events");
+            assert_eq!(topic.rule.title, t("Front door event"));
+            assert_eq!(topic.rule.body, t("Someone is at the front door"));
+            assert_eq!(topic.icon, Rendered::EMPTY);
+            assert!(topic.rule.image.is_none());
+            assert!(topic.rule.actions.is_empty());
             Ok(())
         }
 
