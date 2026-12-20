@@ -51,31 +51,30 @@ retain      = "last"
 
 [[topics.actions]]
 label = "Event"
-command = "mpv"
-args = [
+exec.command = "mpv"
+exec.args = [
   "{{ settings.frigate_base_url }}/vod/event/{{ after.data.detections[0] }}/index.m3u8",
   "--gpu-api=opengl",
 ]
 
 [[topics.actions]]
-label   = "Live"
-command = "mpv"
-args    = ["{{ settings.go2rtc_rtsp_url }}/{{ after.camera }}", "--gpu-api=opengl"]
+label = "Live"
+exec = { command = "mpv", args = ["{{ settings.go2rtc_rtsp_url }}/{{ after.camera }}", "--gpu-api=opengl"] }
 
 [[topics.actions]]
 label = "Frigate"
-url   = "{{ settings.frigate_base_url }}/review?id={{ after.id }}"
+navigate = "{{ settings.frigate_base_url }}/review?id={{ after.id }}"
 
 # Publish a payload to an MQTT topic on the same broker when clicked.
-# `topic` is a literal string, never rendered (no `{{ }}`); `payload` is
-# rendered at click time against the retained event payload. The publish
-# uses QoS 0 and is not retained. The topic below is illustrative only —
-# replace it with a topic your broker ACLs for this use, and note that
-# payload fields are published to whoever can subscribe to that topic.
+# `publish.topic` is a literal string, never rendered (no `{{ }}`);
+# `publish.payload` is rendered at click time against the retained event
+# payload. The publish uses QoS 0 and is not retained. The topic below is
+# illustrative only — replace it with a topic your broker ACLs for this
+# use, and note that payload fields are published to whoever can
+# subscribe to that topic.
 [[topics.actions]]
-label   = "Unlock front door"
-topic   = "home/door/lock/set"
-payload = "{\"camera\": \"{{ after.camera }}\", \"event\": \"{{ after.id }}\", \"action\": \"unlock\"}"
+label = "Unlock front door"
+publish = { topic = "home/door/lock/set", payload = "{\"camera\": \"{{ after.camera }}\", \"event\": \"{{ after.id }}\", \"action\": \"unlock\"}" }
 
 # Generic Home Assistant notifications
 [[topics]]
@@ -95,7 +94,7 @@ icon  = "mail-send"
 label = "View"
 # Fully payload-controlled URL — the sharpest SSRF/browser-abuse edge here;
 # consider a top-level `allowed_hosts` to restrict target hosts.
-url   = "{{ url | default('') }}"
+navigate = "{{ url | default('') }}"
 
 [mqtt]
 host     = "{{ env('MQTT_BROKER_HOST') }}"
