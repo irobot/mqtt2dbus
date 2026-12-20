@@ -874,13 +874,22 @@ async fn main() -> Result<()> {
         click_env
     };
 
-    // Spawn D-Bus signal listener tasks
+    // Spawn D-Bus signal listener tasks. The MQTT client is cloneable:
+    // a third clone serves the click-time publish path (the other two
+    // drive the event loop and reconnect resubscribes).
     {
         let bus = bus.clone();
         let active = Arc::clone(&active);
+        let mqtt_for_click: AsyncClient = client.clone();
         tokio::spawn(async move {
-            match action_invoked_listener(bus, active, click_env, (*allowlist_for_click).clone())
-                .await
+            match action_invoked_listener(
+                bus,
+                active,
+                click_env,
+                (*allowlist_for_click).clone(),
+                mqtt_for_click,
+            )
+            .await
             {
                 Ok(()) => info!("action_invoked_listener exited (stream ended)"),
                 Err(e) => error!(error = ?e, "action_invoked_listener exited"),
