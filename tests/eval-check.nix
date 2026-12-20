@@ -12,9 +12,9 @@
 # resolves to an absolute path outside the Nix store, and pure evaluation mode
 # forbids access to such paths. The same applies to the ../modules/home.nix
 # import below. Only local file reads are impure; nixpkgs and home-manager are
-# pinned with fetchTarball hashes.
+# fetched with fetchTarball hashes.
 #
-# The default sources are pinned to the revisions in flake.lock. Override
+# The default sources use the revisions in flake.lock. Override
 # nixpkgsSrc/home-managerSrc with any expression evaluating to a nixpkgs /
 # home-manager source (e.g. a local checkout path) to evaluate against
 # something else — tests/negative-cases.sh wires this up to the
@@ -34,13 +34,13 @@
 # and prints the forced result. tests/negative-cases.sh interprets the exit
 # code and matches the expected rejection reason against the error text.
 {
-  # nixpkgs source; defaults to the revision pinned in flake.lock.
+  # nixpkgs source; defaults to the revision recorded in flake.lock.
   nixpkgsSrc ?
     fetchTarball {
       url = "https://github.com/NixOS/nixpkgs/archive/7fd4004d0511991fff3a0524856a9be09e28c5f0.tar.gz";
       sha256 = "i5qk1kLiit98rRbh1AXmWBNT9QXC/y4l5Wk/u5EdpDQ=";
     },
-  # home-manager source; defaults to the revision pinned in flake.lock.
+  # home-manager source; defaults to the revision recorded in flake.lock.
   home-managerSrc ?
     fetchTarball {
       url = "https://github.com/nix-community/home-manager/archive/095fef2f265c3c0da4fe315efba8f8a04495ab34.tar.gz";
