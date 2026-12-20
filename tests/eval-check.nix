@@ -102,6 +102,11 @@
                       command = "notify-send";
                       args = ["mqtt2dbus"];
                     }
+                    {
+                      label = "Unlock front door";
+                      topic = "home/door/lock/set";
+                      payload = "{{ after.camera }}:unlock";
+                    }
                   ];
                 }
               ];
