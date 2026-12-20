@@ -259,35 +259,35 @@ check_accepts "passwordFile whose file does not exist on the eval host" \
 # Assertion-driven cases: each declares the exact message the assertion in
 # modules/home.nix carries.
 
-check "action with both url and command" \
+check "action with both navigate and exec" \
   "each action must have exactly one of" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
-      actions = [ { label = "l"; url = "https://x/"; command = "c"; } ]; } ]; }'
+      actions = [ { label = "l"; navigate = "https://x/"; exec = { command = "c"; }; } ]; } ]; }'
 
-check "action with url and topic" \
+check "action with both navigate and publish" \
   "each action must have exactly one of" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
-      actions = [ { label = "l"; url = "https://x/"; topic = "home/door/set"; payload = "unlock"; } ]; } ]; }'
+      actions = [ { label = "l"; navigate = "https://x/"; publish = { topic = "home/door/set"; payload = "unlock"; }; } ]; } ]; }'
 
-check "action with topic but no payload" \
-  "action 'payload' is required exactly when 'topic' is set" \
+check "action with both exec and publish" \
+  "each action must have exactly one of" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
-      actions = [ { label = "l"; topic = "home/door/set"; } ]; } ]; }'
+      actions = [ { label = "l"; exec = { command = "c"; }; publish = { topic = "home/door/set"; payload = "unlock"; }; } ]; } ]; }'
 
-check "action with payload but no topic" \
-  "action 'payload' is required exactly when 'topic' is set" \
+check "action with label but no variant" \
+  "each action must have exactly one of" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
-      actions = [ { label = "l"; payload = "unlock"; } ]; } ]; }'
+      actions = [ { label = "l"; } ]; } ]; }'
 
-check "action with args and topic" \
-  "only allowed with" \
+check "exec without command" \
+  "exec'.'command|exec.command" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
-      actions = [ { label = "l"; topic = "home/door/set"; payload = "unlock"; args = [ "y" ]; } ]; } ]; }'
+      actions = [ { label = "l"; exec = { args = [ "y" ]; }; } ]; } ]; }'
 
-check "action args without command" \
-  "only allowed with" \
+check "publish without payload" \
+  "publish'.'payload|publish.payload" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b";
-      actions = [ { label = "l"; url = "https://x/"; args = [ "y" ]; } ]; } ]; }'
+      actions = [ { label = "l"; publish = { topic = "home/door/set"; }; } ]; } ]; }'
 
 check "renotifyOn without eventKey" \
   "topic 'renotifyOn' requires 'eventKey'" \
