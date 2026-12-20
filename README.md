@@ -235,7 +235,7 @@ applies) and extracted keys mix meaning (see the schema note under
 
 #### `[[topics.actions]]`
 
-Each action is either a **URL** or a **command**:
+Each action is a **URL**, a **command**, or an **MQTT publish**:
 
 ```toml
 # Open a URL via xdg-open
@@ -248,6 +248,12 @@ url   = "https://example.com/{{ some_field }}"
 label = "Watch"
 command = "mpv"
 args    = ["{{ stream_url }}", "--no-video"]
+
+# Publish a payload to a topic on the same broker
+[[topics.actions]]
+label   = "Unlock front door"
+topic   = "home/door/lock/set"
+payload = "{{ after.camera }}:unlock"
 ```
 
 - `label` — rendered as a template at dispatch time (shown on the button).
@@ -258,6 +264,13 @@ args    = ["{{ stream_url }}", "--no-video"]
   (e.g. `mpv`, `ffplay`).
 - `args` — each entry rendered as a template **at click time** (same payload
   as `url`) and validated (no null bytes, max 4096 bytes) before spawning.
+- `topic` — **literal string, never rendered.** The MQTT topic to publish
+  to; wildcards (`#`, `+`), whitespace, control characters, and template
+  syntax (`{{`, `{%`, `{#`) are rejected at config load. Both `topic` and
+  `payload` are required for an MQTT publish action.
+- `payload` — rendered as a template **at click time** (same payload as
+  `url` and `args`) and published to `topic` with QoS 0 and no retain;
+  rendered payloads must be at most 64 KiB and contain no null bytes.
 
 Action URLs and args are validated at click time, not at dispatch: a template
 that fails to render, a non-`http`/`https` URL, or an invalid command is
@@ -352,6 +365,14 @@ arbitrary browser target at click time. The top-level
 [`allowed_hosts`](#allowed_hosts-top-level) exists to constrain both to a set
 of known hosts; templates that are fully payload-controlled (e.g. the example
 config's `url` action) are the sharpest edge.
+
+MQTT publish actions run with the daemon's MQTT credentials, so a click can
+actuate privileged topics (locks, relays) — but only via a local click on a
+notification the daemon itself dispatched; a remote publisher cannot trigger
+the click, only influence template inputs. There is currently no outbound
+analogue of `allowed_hosts` for publish topics, and payload templates may
+embed sensitive event fields (event ids, camera names) on broker topics
+visible to other subscribers, so keep publish payloads minimal.
 
 ### Topic matching
 
@@ -520,8 +541,9 @@ Each topic supports the same fields as `[[topics]]` in TOML (field names use
 camelCase in Nix, e.g. `appName` instead of `app_name`); the per-option
 descriptions mirror the TOML field tables above. Topics and actions are typed
 submodules: field types and defaults are checked at eval time and unknown
-fields are rejected. Each action must have exactly one of `url` or `command`
-(`args` is only allowed with `command`), and `renotifyOn`/`retain` require
+fields are rejected. Each action must have exactly one of `url`, `command`, or `topic`
+(`payload` is required exactly when `topic` is set; `args` is only allowed
+with `command`), and `renotifyOn`/`retain` require
 `eventKey`. As in TOML, `retain` governs which observed payload click-time
 action rendering uses per live notification; it is orthogonal to
 `renotifyOn`.
