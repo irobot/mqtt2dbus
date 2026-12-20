@@ -1060,9 +1060,9 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(config::UrlAction {
-                        url: "https://example.com".into(),
-                    }),
+                    config: Action::Url(crate::render::UrlTemplate::new(
+                        "https://example.com".into(),
+                    )),
                 }],
                 app_name: None,
                 icon: None,
@@ -1150,9 +1150,9 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(config::UrlAction {
-                        url: "https://example.com".into(),
-                    }),
+                    config: Action::Url(crate::render::UrlTemplate::new(
+                        "https://example.com".into(),
+                    )),
                 }],
                 app_name: None,
                 icon: None,
@@ -1265,9 +1265,9 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(config::UrlAction {
-                        url: "https://example.com".into(),
-                    }),
+                    config: Action::Url(crate::render::UrlTemplate::new(
+                        "https://example.com".into(),
+                    )),
                 }],
                 app_name: None,
                 icon: None,
@@ -1393,9 +1393,9 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(config::UrlAction {
-                        url: "https://example.com/{{ id }}".into(),
-                    }),
+                    config: Action::Url(crate::render::UrlTemplate::new(
+                        "https://example.com/{{ id }}".into(),
+                    )),
                 }],
                 app_name: None,
                 icon: None,
@@ -1412,7 +1412,10 @@ mod tests {
             // The raw template is retained for click-time rendering.
             match &prepared.actions["action_0"] {
                 Action::Url(url_action) => {
-                    assert_eq!(url_action.url, "https://example.com/{{ id }}".into())
+                    assert_eq!(
+                        url_action,
+                        &crate::render::UrlTemplate::new("https://example.com/{{ id }}".into())
+                    )
                 }
                 other => panic!("expected Action::Url, got: {other:?}"),
             }
@@ -1431,9 +1434,9 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(config::UrlAction {
-                        url: "https://example.com/{{ unclosed".into(),
-                    }),
+                    config: Action::Url(crate::render::UrlTemplate::new(
+                        "https://example.com/{{ unclosed".into(),
+                    )),
                 }],
                 app_name: None,
                 icon: None,
@@ -1556,9 +1559,9 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(config::UrlAction {
-                        url: "https://example.com".into(),
-                    }),
+                    config: Action::Url(crate::render::UrlTemplate::new(
+                        "https://example.com".into(),
+                    )),
                 }],
                 app_name: None,
                 icon: None,

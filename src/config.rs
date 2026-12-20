@@ -1,12 +1,12 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use minijinja::Value;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as DeError};
 use std::{collections::HashMap, fmt, path::PathBuf, str::FromStr};
 use tracing::{debug, warn};
 
 use crate::path::DottedPath;
-use crate::render::{ArgTemplate, LoadEnvironment};
+use crate::render::{ArgTemplate, LoadEnvironment, UrlTemplate};
 use crate::template::{Rendered, Template};
 use crate::urlpolicy::{AllowedHosts, HostTemplate};
 
@@ -545,30 +545,62 @@ impl Config {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct LabeledAction {
     pub label: Template,
     // fixme(rename): Is this a config, an action or a configuration/templates for the action?
-    #[serde(flatten)]
     pub config: Action,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum Action {
-    Url(UrlAction),
-    Command(CommandAction),
-    Mqtt(MqttAction),
+impl<'de> Deserialize<'de> for LabeledAction {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // Explicitly capture the three variant keys rather than using
+        // `#[serde(flatten)]` on the enum: the flattened deserializer
+        // buffers the remaining entries, and the externally tagged enum
+        // deserializer does not drain that buffer, so a second variant
+        // key would be silently dropped instead of rejected.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Helper {
+            label: Template,
+            navigate: Option<UrlTemplate>,
+            exec: Option<CommandAction>,
+            publish: Option<MqttAction>,
+        }
+        let helper = Helper::deserialize(deserializer)?;
+        let count = helper.navigate.is_some() as usize
+            + helper.exec.is_some() as usize
+            + helper.publish.is_some() as usize;
+        if count != 1 {
+            return Err(DeError::custom(
+                "action must have exactly one of 'navigate', 'exec', or 'publish'",
+            ));
+        }
+        let config = if let Some(navigate) = helper.navigate {
+            Action::Url(navigate)
+        } else if let Some(exec) = helper.exec {
+            Action::Command(exec)
+        } else {
+            Action::Mqtt(helper.publish.expect("count checked above"))
+        };
+        Ok(Self {
+            label: helper.label,
+            config,
+        })
+    }
 }
 
-/// Schema-based open via xdg-open (e.g. in browser).
-/// `deny_unknown_fields` so a config with both `url` and `command`
-/// is rejected instead of silently matching the first variant
-/// and dropping the other key.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UrlAction {
-    pub url: Template,
+pub enum Action {
+    #[serde(rename = "navigate")]
+    Url(UrlTemplate),
+    #[serde(rename = "exec")]
+    Command(CommandAction),
+    #[serde(rename = "publish")]
+    Mqtt(MqttAction),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1073,6 +1105,10 @@ mod tests {
         ArgTemplate::new(t(s))
     }
 
+    fn url(s: &str) -> UrlTemplate {
+        UrlTemplate::new(t(s))
+    }
+
     fn icon(s: &str) -> IconTemplate {
         IconTemplate::new(t(s))
     }
@@ -1558,17 +1594,23 @@ mod tests {
 
         #[test]
         fn test_action_url() {
-            let action: Action = serde_json::from_str(r#"{"url": "https://example.com"}"#).unwrap();
-            let Action::Url(UrlAction { url }) = action else {
+            let action: Action =
+                serde_json::from_str(r#"{"navigate": "https://example.com"}"#).unwrap();
+            let Action::Url(u) = action else {
                 panic!("expected Action::Url");
             };
-            assert_eq!(url, t("https://example.com"));
+            assert_eq!(u, url("https://example.com"));
+            let action: Action = toml::from_str(r#"navigate = "https://example.com""#).unwrap();
+            let Action::Url(u) = action else {
+                panic!("expected Action::Url");
+            };
+            assert_eq!(u, url("https://example.com"));
         }
 
         #[test]
         fn test_action_command_with_args() {
             let action: Action = serde_json::from_str(
-                r#"{"command": "somecommand", "args": ["-e", "display notification"]}"#,
+                r#"{"exec": {"command": "somecommand", "args": ["-e", "display notification"]}}"#,
             )
             .unwrap();
             let Action::Command(CommandAction { command, args }) = action else {
@@ -1581,7 +1623,7 @@ mod tests {
         #[test]
         fn test_action_command_without_args() {
             // Requires #[serde(default)] on args in the Command variant.
-            let action: Action = serde_json::from_str(r#"{"command": "mpv"}"#).unwrap();
+            let action: Action = serde_json::from_str(r#"{"exec": {"command": "mpv"}}"#).unwrap();
             let Action::Command(CommandAction { command, args }) = action else {
                 panic!("expected Action::Command");
             };
@@ -1592,7 +1634,7 @@ mod tests {
         #[test]
         fn test_action_mqtt_json() {
             let action: Action = serde_json::from_str(
-                r#"{"topic": "home/door/lock/set", "payload": "{{ after.camera }}:unlock"}"#,
+                r#"{"publish": {"topic": "home/door/lock/set", "payload": "{{ after.camera }}:unlock"}}"#,
             )
             .unwrap();
             let Action::Mqtt(MqttAction { topic, payload }) = action else {
@@ -1605,7 +1647,8 @@ mod tests {
         #[test]
         fn test_action_mqtt_toml() {
             let action: Action =
-                toml::from_str("topic = \"home/door/lock/set\"\npayload = \"unlock\"").unwrap();
+                toml::from_str(r#"publish = { topic = "home/door/lock/set", payload = "unlock" }"#)
+                    .unwrap();
             let Action::Mqtt(MqttAction { topic, payload }) = action else {
                 panic!("expected Action::Mqtt");
             };
@@ -1618,7 +1661,7 @@ mod tests {
             // Parsing only: template delimiters in a literal topic are
             // preserved here and rejected later, at load time.
             let action: Action = serde_json::from_str(
-                r#"{"topic": "home/{{ after.camera }}/set", "payload": "unlock"}"#,
+                r#"{"publish": {"topic": "home/{{ after.camera }}/set", "payload": "unlock"}}"#,
             )
             .unwrap();
             let Action::Mqtt(MqttAction { topic, .. }) = action else {
@@ -1629,25 +1672,36 @@ mod tests {
 
         #[test]
         fn test_action_mqtt_requires_topic_and_payload() {
-            let result: Result<Action, _> = serde_json::from_str(r#"{"topic": "home/door/set"}"#);
+            let result: Result<Action, _> =
+                serde_json::from_str(r#"{"publish": {"topic": "home/door/set"}}"#);
             assert!(result.is_err(), "missing payload should be rejected");
-            let result: Result<Action, _> = serde_json::from_str(r#"{"payload": "unlock"}"#);
+            let result: Result<Action, _> =
+                serde_json::from_str(r#"{"publish": {"payload": "unlock"}}"#);
             assert!(result.is_err(), "missing topic should be rejected");
             let result: Result<Action, _> =
-                serde_json::from_str(r#"{"topic": 123, "payload": "unlock"}"#);
+                serde_json::from_str(r#"{"publish": {"topic": 123, "payload": "unlock"}}"#);
             assert!(result.is_err(), "non-string topic should be rejected");
+            let result: Result<Action, _> = serde_json::from_str(r#"{"topic": "home/door/set"}"#);
+            assert!(
+                result.is_err(),
+                "bare top-level topic is an unknown variant"
+            );
         }
 
         #[test]
-        fn test_action_mqtt_with_url_rejected() {
+        fn test_action_two_variants_rejected() {
             let result: Result<Action, _> = serde_json::from_str(
-                r#"{"url": "https://example.com", "topic": "home/door/set", "payload": "unlock"}"#,
+                r#"{"navigate": "https://example.com", "publish": {"topic": "home/door/set", "payload": "unlock"}}"#,
             );
-            assert!(result.is_err(), "url + topic should be rejected");
+            assert!(result.is_err(), "navigate + publish should be rejected");
             let result: Result<Action, _> = serde_json::from_str(
-                r#"{"command": "mpv", "topic": "home/door/set", "payload": "unlock"}"#,
+                r#"{"exec": {"command": "mpv"}, "publish": {"topic": "home/door/set", "payload": "unlock"}}"#,
             );
-            assert!(result.is_err(), "command + topic should be rejected");
+            assert!(result.is_err(), "exec + publish should be rejected");
+            let result: Result<Action, _> = serde_json::from_str(
+                r#"{"navigate": "https://example.com", "exec": {"command": "mpv"}}"#,
+            );
+            assert!(result.is_err(), "navigate + exec should be rejected");
         }
 
         #[test]
@@ -1725,8 +1779,7 @@ mod tests {
 
                 [[topics.actions]]
                 label = "Unlock"
-                topic = "home/door/lock/set"
-                payload = "{{ after.camera }}:unlock"
+                publish = { topic = "home/door/lock/set", payload = "{{ after.camera }}:unlock" }
 
                 [mqtt]
                 host = "localhost"
@@ -1752,7 +1805,7 @@ mod tests {
                 "home/{{ after.camera }}/set",
             ] {
                 let path = write_temp_config(&format!(
-                    "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\n\n[[topics.actions]]\nlabel = \"Unlock\"\ntopic = \"{bad_topic}\"\npayload = \"unlock\"\n\n[mqtt]\nhost = \"localhost\"\n"
+                    "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\n\n[[topics.actions]]\nlabel = \"Unlock\"\npublish = {{ topic = \"{bad_topic}\", payload = \"unlock\" }}\n\n[mqtt]\nhost = \"localhost\"\n"
                 ));
                 let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
                     .expect_err("invalid publish topic should be rejected at load time");
@@ -1766,21 +1819,39 @@ mod tests {
         }
 
         #[test]
-        fn test_action_requires_url_or_command() {
+        fn test_action_requires_exactly_one_variant() {
             let result: Result<Action, _> = serde_json::from_str(r#"{}"#);
             assert!(result.is_err());
-            // Wrong type for the url field.
-            let result: Result<Action, _> = serde_json::from_str(r#"{"url": 123}"#);
+            // Wrong type for the navigate payload.
+            let result: Result<Action, _> = serde_json::from_str(r#"{"navigate": 123}"#);
             assert!(result.is_err());
-            // Unknown field alongside a valid command variant.
-            let result: Result<Action, _> = serde_json::from_str(r#"{"command": "x", "bogus": 1}"#);
+            // Unknown field inside a valid exec variant.
+            let result: Result<Action, _> =
+                serde_json::from_str(r#"{"exec": {"command": "x", "bogus": 1}}"#);
+            assert!(result.is_err());
+            // Wrong type for the exec command.
+            let result: Result<Action, _> = serde_json::from_str(r#"{"exec": {"command": 123}}"#);
+            assert!(result.is_err());
+            // navigate is a scalar template, not a nested table.
+            let result: Result<Action, _> =
+                serde_json::from_str(r#"{"navigate": {"url": "https://example.com"}}"#);
+            assert!(result.is_err());
+            // exec is a table, not a bare string.
+            let result: Result<Action, _> = serde_json::from_str(r#"{"exec": "mpv"}"#);
+            assert!(result.is_err());
+            // publish requires topic and payload.
+            let result: Result<Action, _> = serde_json::from_str(r#"{"publish": {"topic": "t"}}"#);
             assert!(result.is_err());
             // LabeledAction requires a label, and a label alone is not
-            // an action: one of url/command is still required.
+            // an action: one variant key is still required.
             let result: Result<LabeledAction, _> =
-                serde_json::from_str(r#"{"url": "https://example.com"}"#);
+                serde_json::from_str(r#"{"navigate": "https://example.com"}"#);
             assert!(result.is_err());
             let result: Result<LabeledAction, _> = serde_json::from_str(r#"{"label": "Open"}"#);
+            assert!(result.is_err());
+            // The old flat key is now an unknown variant.
+            let result: Result<LabeledAction, _> =
+                serde_json::from_str(r#"{"label": "Open", "url": "https://example.com"}"#);
             assert!(result.is_err());
         }
 
@@ -1795,12 +1866,11 @@ mod tests {
 
                 [[topics.actions]]
                 label = "Open"
-                url = "https://example.com/{{ camera }}"
+                navigate = "https://example.com/{{ camera }}"
 
                 [[topics.actions]]
                 label = "Play"
-                command = "mpv"
-                args = ["{{ camera }}"]
+                exec = { command = "mpv", args = ["{{ camera }}"] }
 
                 [mqtt]
                 host = "localhost"
@@ -1815,8 +1885,8 @@ mod tests {
             // First action: Url variant.
             assert_eq!(actions[0].label, t("Open"));
             match &actions[0].config {
-                Action::Url(UrlAction { url }) => {
-                    assert_eq!(url, &t("https://example.com/{{ camera }}"));
+                Action::Url(u) => {
+                    assert_eq!(u, &url("https://example.com/{{ camera }}"));
                 }
                 other => panic!("expected Action::Url for first action, got: {other:?}"),
             }
@@ -1836,24 +1906,137 @@ mod tests {
         #[test]
         fn test_load_action_with_url_and_command_rejected() -> Result<()> {
             let path = write_temp_config(
-                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\n\n[[topics.actions]]\nlabel = \"Both\"\nurl = \"https://example.com\"\ncommand = \"mpv\"\n",
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\n\n[[topics.actions]]\nlabel = \"Both\"\nnavigate = \"https://example.com\"\nexec = { command = \"mpv\" }\n",
             );
             let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
-                .expect_err("an action with both `url` and `command` should be rejected");
+                .expect_err("an action with both `navigate` and `exec` should be rejected");
             let chain = err_chain(&err);
             assert!(
                 chain.contains("failed to parse TOML config"),
                 "expected a TOML parse error, got: {chain}"
             );
-            // The untagged `Action` enum reports only the variant
-            // mismatch (the inner field reason is masked by serde), so
-            // assert on that instead of a generic parse failure.
             assert!(
-                chain.contains("did not match any variant of untagged enum Action"),
-                "error should mention the action-shape rejection, got: {chain}"
+                !chain.contains("did not match any variant of untagged enum"),
+                "error should not use the old untagged wording, got: {chain}"
+            );
+            assert!(
+                chain.contains("exactly one of 'navigate', 'exec', or 'publish'"),
+                "error should name the exactly-one rule, got: {chain}"
             );
             Ok(())
         }
+    }
+
+    #[test]
+    fn test_labeled_action_flatten_json_navigate() {
+        let labeled: LabeledAction =
+            serde_json::from_str(r#"{"label": "Open", "navigate": "https://example.com"}"#)
+                .unwrap();
+        assert_eq!(labeled.label, t("Open"));
+        match &labeled.config {
+            Action::Url(u) => assert_eq!(u, &url("https://example.com")),
+            other => panic!("expected Action::Url, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_labeled_action_flatten_toml_navigate() {
+        let labeled: LabeledAction = toml::from_str(
+            r#"label = "Open"
+navigate = "https://example.com""#,
+        )
+        .unwrap();
+        assert_eq!(labeled.label, t("Open"));
+        match &labeled.config {
+            Action::Url(u) => assert_eq!(u, &url("https://example.com")),
+            other => panic!("expected Action::Url, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_labeled_action_flatten_exec_and_publish_json() {
+        let labeled: LabeledAction =
+            serde_json::from_str(r#"{"label": "Play", "exec": {"command": "mpv", "args": ["x"]}}"#)
+                .unwrap();
+        match &labeled.config {
+            Action::Command(CommandAction { command, args }) => {
+                assert_eq!(command, "mpv");
+                assert_eq!(args.as_slice(), [a("x")]);
+            }
+            other => panic!("expected Action::Command, got: {other:?}"),
+        }
+        let labeled: LabeledAction = serde_json::from_str(
+            r#"{"label": "Unlock", "publish": {"topic": "home/door/set", "payload": "unlock"}}"#,
+        )
+        .unwrap();
+        match &labeled.config {
+            Action::Mqtt(MqttAction { topic, payload }) => {
+                assert_eq!(topic, "home/door/set");
+                assert_eq!(payload, &t("unlock"));
+            }
+            other => panic!("expected Action::Mqtt, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_load_actions_toml_all_variants() -> Result<()> {
+        let path = write_temp_config(
+            r#"
+                [[topics]]
+                match = "frigate/events"
+                title = "t"
+                body = "b"
+
+                [[topics.actions]]
+                label = "Open"
+                navigate = "https://example.com"
+
+                [[topics.actions]]
+                label = "Play"
+                exec.command = "mpv"
+                exec.args = ["{{ camera }}"]
+
+                [[topics.actions]]
+                label = "Unlock"
+                publish = { topic = "home/door/set", payload = "unlock" }
+
+                [mqtt]
+                host = "localhost"
+            "#,
+        );
+        let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
+        let actions = &config.topics[0].rule.actions;
+        assert_eq!(actions.len(), 3);
+        assert!(matches!(&actions[0].config, Action::Url(_)));
+        assert!(matches!(&actions[1].config, Action::Command(_)));
+        assert!(matches!(&actions[2].config, Action::Mqtt(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_actions_json_all_variants() -> Result<()> {
+        let path = write_temp_json_config(
+            r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [
+                    {"label": "Open", "navigate": "https://example.com"},
+                    {"label": "Play", "exec": {"command": "mpv"}},
+                    {"label": "Unlock", "publish": {"topic": "home/door/set", "payload": "unlock"}}
+                ]}], "mqtt": {"host": "localhost"}}"#,
+        );
+        let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
+        let actions = &config.topics[0].rule.actions;
+        assert_eq!(actions.len(), 3);
+        assert!(matches!(&actions[0].config, Action::Url(_)));
+        assert!(matches!(&actions[1].config, Action::Command(_)));
+        assert!(matches!(&actions[2].config, Action::Mqtt(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_action_unknown_variant_rejected() {
+        let result: Result<Action, _> = serde_json::from_str(r#"{"bogus": "x"}"#);
+        assert!(result.is_err(), "unknown variant should be rejected");
+        let result: Result<Action, _> = serde_json::from_str(r#"{"url": "https://example.com"}"#);
+        assert!(result.is_err(), "old flat url key should be rejected");
     }
 
     mod loading {
@@ -2045,14 +2228,14 @@ mod tests {
         #[test]
         fn test_load_json_action_url() -> Result<()> {
             let path = write_temp_json_config(
-                r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Open", "url": "https://example.com"}]}], "mqtt": {"host": "localhost"}}"#,
+                r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Open", "navigate": "https://example.com"}]}], "mqtt": {"host": "localhost"}}"#,
             );
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.topics[0].rule.actions.len(), 1);
             assert_eq!(config.topics[0].rule.actions[0].label, t("Open"));
             match &config.topics[0].rule.actions[0].config {
-                Action::Url(UrlAction { url }) => assert_eq!(url, &t("https://example.com")),
+                Action::Url(u) => assert_eq!(u, &url("https://example.com")),
                 other => panic!("expected Action::Url, got: {other:?}"),
             }
             Ok(())
@@ -2061,7 +2244,7 @@ mod tests {
         #[test]
         fn test_load_json_action_command() -> Result<()> {
             let path = write_temp_json_config(
-                r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Run", "command": "/bin/echo", "args": ["hi"]}]}], "mqtt": {"host": "localhost"}}"#,
+                r#"{"topics": [{"match": "t", "title": "t", "body": "b", "actions": [{"label": "Run", "exec": {"command": "/bin/echo", "args": ["hi"]}}]}], "mqtt": {"host": "localhost"}}"#,
             );
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
