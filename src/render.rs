@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use minijinja::{Environment, Value};
 use tracing::warn;
 
-use crate::config::{Action, CommandAction, LabeledAction, MqttAction, Topic, UrlAction};
+use crate::config::{Action, CommandAction, LabeledAction, MqttAction, Topic};
 use crate::secrets::read_file_bounded;
 use crate::template::{Rendered, Template};
 use crate::urlpolicy::AllowedHosts;
@@ -227,6 +227,50 @@ impl ArgTemplate {
     }
 }
 
+/// Config-side newtype for the `navigate` action payload. Serde-transparent;
+/// the inner Template is private and [`UrlTemplate::render`] is the only
+/// way out, and it applies the URL scheme and host allow-list rules.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct UrlTemplate(Template);
+
+impl UrlTemplate {
+    // Deserialization goes through the serde-transparent newtype; this is
+    // the construction API for tests and non-serde callers.
+    #[allow(dead_code)]
+    pub fn new(t: Template) -> Self {
+        Self(t)
+    }
+
+    /// Render and validate this URL template. This is the single validation
+    /// point for action URLs: renders the template, parses the result,
+    /// requires an `http`/`https` scheme, and checks the host against
+    /// the configured allow-list.
+    pub fn render(
+        &self,
+        env: &MessageEnvironment,
+        ctx: &Value,
+        allowlist: &AllowedHosts,
+    ) -> Result<Rendered> {
+        let rendered = env
+            .render(&self.0, ctx)
+            .with_context(|| format!("failed to render action URL template '{}'", self.0))?;
+        let url_str = rendered.as_str();
+        let parsed = url::Url::parse(url_str)
+            .with_context(|| format!("rendered action URL is not a valid URL: '{url_str}'"))?;
+        if !ALLOWED_URL_SCHEMES.contains(&parsed.scheme()) {
+            bail!(
+                "action URL scheme '{}' is not allowed (only {} permitted): '{}'",
+                parsed.scheme(),
+                ALLOWED_URL_SCHEMES.join("/"),
+                url_str
+            );
+        }
+        allowlist.check_url(&parsed)?;
+        Ok(rendered)
+    }
+}
+
 /// Spawn-safe rendered command arg. Cannot be constructed outside the
 /// [`ArgTemplate`] path: the field is private and there is no other
 /// constructor, so every value of this type has passed the
@@ -344,24 +388,6 @@ pub struct RenderedTopic {
     pub app_name: Rendered,
 }
 
-/// Validate a rendered action URL: allowed scheme and, unless empty,
-/// a host on the configured allow-list.
-fn validate_action_url(url: &Rendered, allowlist: &AllowedHosts) -> Result<Rendered> {
-    let url_str = url.as_str();
-    let parsed = url::Url::parse(url_str)
-        .with_context(|| format!("rendered action URL is not a valid URL: '{url_str}'"))?;
-    if !ALLOWED_URL_SCHEMES.contains(&parsed.scheme()) {
-        bail!(
-            "action URL scheme '{}' is not allowed (only {} permitted): '{}'",
-            parsed.scheme(),
-            ALLOWED_URL_SCHEMES.join("/"),
-            url_str
-        );
-    }
-    allowlist.check_url(&parsed)?;
-    Ok(url.clone())
-}
-
 impl Topic {
     /// Render all templates. Action labels are rendered; action payloads are
     /// carried through raw for click-time rendering and validation.
@@ -442,13 +468,7 @@ impl Action {
         allowlist: &AllowedHosts,
     ) -> Result<ExecutableAction> {
         match self {
-            Action::Url(UrlAction { url }) => {
-                let rendered_url = env
-                    .render(url, ctx)
-                    .with_context(|| format!("failed to render action URL template '{url}'"))?;
-                let validated = validate_action_url(&rendered_url, allowlist)?;
-                Ok(ExecutableAction::Url(validated))
-            }
+            Action::Url(url) => Ok(ExecutableAction::Url(url.render(env, ctx, allowlist)?)),
             Action::Command(CommandAction { command, args }) => {
                 let rendered_args = args
                     .iter()
@@ -481,6 +501,10 @@ mod tests {
 
     fn arg(s: &str) -> ArgTemplate {
         ArgTemplate::new(tmpl(s))
+    }
+
+    fn url_template(s: &str) -> UrlTemplate {
+        UrlTemplate::new(tmpl(s))
     }
 
     fn render_ctx(json: &str) -> Value {
@@ -670,9 +694,7 @@ mod tests {
                 actions: vec![
                     LabeledAction {
                         label: tmpl("Open {{ camera }}"),
-                        config: Action::Url(UrlAction {
-                            url: "https://ex.com/{{ camera }}".into(),
-                        }),
+                        config: Action::Url(url_template("https://ex.com/{{ camera }}")),
                     },
                     LabeledAction {
                         label: tmpl("Play"),
@@ -695,8 +717,8 @@ mod tests {
             assert_eq!(rendered.actions[0].label.as_str(), "Open front");
             // ...action payloads stay raw (templates intact) for click time.
             match &rendered.actions[0].action {
-                Action::Url(UrlAction { url }) => {
-                    assert_eq!(url, &tmpl("https://ex.com/{{ camera }}"))
+                Action::Url(url) => {
+                    assert_eq!(url, &url_template("https://ex.com/{{ camera }}"))
                 }
                 _ => panic!("expected Url"),
             }
@@ -767,17 +789,15 @@ mod tests {
 
             let labeled = LabeledAction {
                 label: tmpl("Open {{ camera_name }}"),
-                config: Action::Url(UrlAction {
-                    url: tmpl("https://example.com/{{ camera_name }}"),
-                }),
+                config: Action::Url(url_template("https://example.com/{{ camera_name }}")),
             };
 
             let label = labeled.render_label(&env, &ctx).unwrap();
             assert_eq!(label.as_str(), "Open front_door");
             // The action config is untouched by label rendering.
             match &labeled.config {
-                Action::Url(UrlAction { url }) => {
-                    assert_eq!(url, &tmpl("https://example.com/{{ camera_name }}"))
+                Action::Url(url) => {
+                    assert_eq!(url, &url_template("https://example.com/{{ camera_name }}"))
                 }
                 _ => panic!("expected an Action::Url"),
             }
@@ -831,9 +851,7 @@ mod tests {
             let env = msg_env();
             let ctx = render_ctx(r#"{"camera_name": "front_door"}"#);
 
-            let action = Action::Url(UrlAction {
-                url: tmpl("https://example.com/{{ camera_name }}"),
-            });
+            let action = Action::Url(url_template("https://example.com/{{ camera_name }}"));
 
             let rendered = action
                 .to_executable(&env, &ctx, &AllowedHosts::default())
@@ -1009,95 +1027,6 @@ mod tests {
         }
 
         #[test]
-        fn test_url_scheme_http_allowed() {
-            let env = msg_env();
-            let ctx = render_ctx(r#"{}"#);
-            let action = Action::Url(UrlAction {
-                url: tmpl("http://example.com"),
-            });
-            let rendered = action
-                .to_executable(&env, &ctx, &AllowedHosts::default())
-                .unwrap();
-            match rendered {
-                ExecutableAction::Url(url) => assert_eq!(url.as_str(), "http://example.com"),
-                _ => panic!("expected Url variant"),
-            }
-        }
-
-        #[test]
-        fn test_url_scheme_https_allowed() {
-            let env = msg_env();
-            let ctx = render_ctx(r#"{}"#);
-            let action = Action::Url(UrlAction {
-                url: tmpl("https://example.com"),
-            });
-            let rendered = action
-                .to_executable(&env, &ctx, &AllowedHosts::default())
-                .unwrap();
-            match rendered {
-                ExecutableAction::Url(url) => assert_eq!(url.as_str(), "https://example.com"),
-                _ => panic!("expected Url variant"),
-            }
-        }
-
-        #[test]
-        fn test_url_scheme_file_rejected() {
-            let env = msg_env();
-            let ctx = render_ctx(r#"{}"#);
-            let action = Action::Url(UrlAction {
-                url: tmpl("file:///etc/passwd"),
-            });
-            assert!(
-                action
-                    .to_executable(&env, &ctx, &AllowedHosts::default())
-                    .is_err()
-            );
-        }
-
-        #[test]
-        fn test_url_scheme_custom_app_rejected() {
-            let env = msg_env();
-            let ctx = render_ctx(r#"{}"#);
-            let action = Action::Url(UrlAction {
-                url: tmpl("myapp://open/something"),
-            });
-            assert!(
-                action
-                    .to_executable(&env, &ctx, &AllowedHosts::default())
-                    .is_err()
-            );
-        }
-
-        #[test]
-        fn test_url_scheme_payload_controlled_rejected() {
-            // Simulates a compromised publisher injecting a file:// URL via template
-            let env = msg_env();
-            let ctx = render_ctx(r#"{"url": "file:///etc/shadow"}"#);
-            let action = Action::Url(UrlAction {
-                url: tmpl("{{ url }}"),
-            });
-            assert!(
-                action
-                    .to_executable(&env, &ctx, &AllowedHosts::default())
-                    .is_err()
-            );
-        }
-
-        #[test]
-        fn test_url_scheme_invalid_url_rejected() {
-            let env = msg_env();
-            let ctx = render_ctx(r#"{}"#);
-            let action = Action::Url(UrlAction {
-                url: tmpl("not a url"),
-            });
-            assert!(
-                action
-                    .to_executable(&env, &ctx, &AllowedHosts::default())
-                    .is_err()
-            );
-        }
-
-        #[test]
         fn test_render_topic_with_invalid_command_fails_at_click_time() {
             let env = msg_env();
             let ctx = render_ctx("{}");
@@ -1146,9 +1075,7 @@ mod tests {
                 image: None,
                 actions: vec![LabeledAction {
                     label: tmpl("Open"),
-                    config: Action::Url(UrlAction {
-                        url: tmpl("{{ url }}"),
-                    }),
+                    config: Action::Url(url_template("{{ url }}")),
                 }],
                 app_name: None,
                 icon: None,
@@ -1168,45 +1095,6 @@ mod tests {
         }
 
         #[test]
-        fn test_payload_controlled_url_to_disallowed_host_rejected_at_click() {
-            // Same shape as the file:// test, but for the host allow-list:
-            // dispatch-time rendering keeps the template verbatim; the
-            // host policy applies when the action is rendered at click time.
-            let env = msg_env();
-            let ctx = render_ctx(r#"{"url": "http://169.254.169.254/latest/meta-data"}"#);
-            let allowlist = AllowedHosts::from_templates(
-                vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
-                &test_load_env(),
-            )
-            .expect("valid test allow-list");
-
-            let topic = Topic {
-                pattern: "test".into(),
-                title: tmpl("T"),
-                body: tmpl("B"),
-                image: None,
-                actions: vec![LabeledAction {
-                    label: tmpl("Open"),
-                    config: Action::Url(UrlAction {
-                        url: tmpl("{{ url }}"),
-                    }),
-                }],
-                app_name: None,
-                icon: None,
-                event_key: None,
-                renotify_on: Vec::new(),
-                retain: None,
-            };
-
-            let rendered = topic.render(&env, &ctx).expect("render should succeed");
-            let action = &rendered.actions[0].action;
-            let err = action
-                .to_executable(&env, &ctx, &allowlist)
-                .expect_err("click-time validation should reject the disallowed host");
-            assert!(err.to_string().contains("allowed_hosts"), "got: {err}");
-        }
-
-        #[test]
         fn test_payload_controlled_url_to_allowed_host_passes_at_click() {
             let env = msg_env();
             let ctx = render_ctx(r#"{"url": "http://example.com/open"}"#);
@@ -1223,9 +1111,7 @@ mod tests {
                 image: None,
                 actions: vec![LabeledAction {
                     label: tmpl("Open"),
-                    config: Action::Url(UrlAction {
-                        url: tmpl("{{ url }}"),
-                    }),
+                    config: Action::Url(url_template("{{ url }}")),
                 }],
                 app_name: None,
                 icon: None,
@@ -1357,6 +1243,107 @@ mod tests {
                 }
                 _ => panic!("expected an ExecutableAction::Command"),
             }
+        }
+    }
+
+    mod url_template {
+        use super::*;
+
+        fn render_url(
+            template: &str,
+            ctx_json: &str,
+            allowlist: &AllowedHosts,
+        ) -> Result<Rendered> {
+            let env = msg_env();
+            let ctx = render_ctx(ctx_json);
+            url_template(template).render(&env, &ctx, allowlist)
+        }
+
+        #[test]
+        fn test_url_scheme_http_allowed() {
+            let rendered =
+                render_url("http://example.com", r#"{}"#, &AllowedHosts::default()).unwrap();
+            assert_eq!(rendered.as_str(), "http://example.com");
+        }
+
+        #[test]
+        fn test_url_scheme_https_allowed() {
+            let rendered =
+                render_url("https://example.com", r#"{}"#, &AllowedHosts::default()).unwrap();
+            assert_eq!(rendered.as_str(), "https://example.com");
+        }
+
+        #[test]
+        fn test_url_scheme_file_rejected() {
+            assert!(render_url("file:///etc/passwd", r#"{}"#, &AllowedHosts::default()).is_err());
+        }
+
+        #[test]
+        fn test_url_scheme_custom_app_rejected() {
+            assert!(
+                render_url("myapp://open/something", r#"{}"#, &AllowedHosts::default()).is_err()
+            );
+        }
+
+        #[test]
+        fn test_url_scheme_payload_controlled_rejected() {
+            // Simulates a compromised publisher injecting a file:// URL via template
+            assert!(
+                render_url(
+                    "{{ url }}",
+                    r#"{"url": "file:///etc/shadow"}"#,
+                    &AllowedHosts::default()
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn test_url_scheme_invalid_url_rejected() {
+            assert!(render_url("not a url", r#"{}"#, &AllowedHosts::default()).is_err());
+        }
+
+        #[test]
+        fn test_payload_controlled_url_to_disallowed_host_rejected() {
+            let allowlist = AllowedHosts::from_templates(
+                vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
+                &test_load_env(),
+            )
+            .expect("valid test allow-list");
+            let err = render_url(
+                "{{ url }}",
+                r#"{"url": "http://169.254.169.254/latest/meta-data"}"#,
+                &allowlist,
+            )
+            .expect_err("validation should reject the disallowed host");
+            assert!(err.to_string().contains("allowed_hosts"), "got: {err}");
+        }
+
+        #[test]
+        fn test_url_template_on_allowed_host_returns_rendered_url() {
+            let allowlist = AllowedHosts::from_templates(
+                vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
+                &test_load_env(),
+            )
+            .expect("valid test allow-list");
+            let rendered = render_url(
+                "https://example.com/{{ id }}",
+                r#"{"id": "42"}"#,
+                &allowlist,
+            )
+            .unwrap();
+            assert_eq!(rendered.as_str(), "https://example.com/42");
+        }
+
+        #[test]
+        fn test_url_template_render_failure_carries_context() {
+            let err = render_url("{{ unclosed", r#"{}"#, &AllowedHosts::default())
+                .expect_err("broken template should fail");
+            assert!(
+                err.to_string()
+                    .contains("failed to render action URL template"),
+                "got: {err}"
+            );
         }
     }
 

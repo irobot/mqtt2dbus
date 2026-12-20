@@ -278,16 +278,14 @@ fn oldest_stamped_key(store: &LatestPayloadStore) -> Option<(RuleIndex, EventKey
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::UrlAction;
+    use crate::render::UrlTemplate;
     use serde_json::json;
 
     fn actions() -> HashMap<String, Action> {
         let mut map = HashMap::new();
         map.insert(
             "action_0".to_string(),
-            Action::Url(UrlAction {
-                url: "https://example.com".into(),
-            }),
+            Action::Url(UrlTemplate::new("https://example.com".into())),
         );
         map
     }
