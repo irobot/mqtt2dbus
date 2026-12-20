@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use minijinja::{Environment, Value};
 use tracing::warn;
 
-use crate::config::{Action, CommandAction, LabeledAction, Topic, UrlAction};
+use crate::config::{Action, CommandAction, LabeledAction, MqttAction, Topic, UrlAction};
 use crate::secrets::read_file_bounded;
 use crate::template::{Rendered, Template};
 use crate::urlpolicy::AllowedHosts;
@@ -26,6 +26,9 @@ use serde::Deserialize;
 
 /// Maximum allowed length (in bytes) for a command or any single argument.
 pub const MAX_COMMAND_LEN: usize = 4096;
+
+/// Maximum allowed length (in bytes) for a rendered MQTT action payload.
+pub const MAX_PUBLISH_PAYLOAD_LEN: usize = 64 * 1024;
 
 /// Schemes permitted for action-button URLs.
 const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https"];
@@ -276,12 +279,48 @@ impl ExecutableCommandAction {
     }
 }
 
+/// A fully-rendered, validated MQTT publish ready for sending. The topic
+/// is a literal, re-validated at construction; the payload is rendered
+/// and capped at click time, so an invalid value cannot exist in this type.
+#[derive(Clone, Debug)]
+pub struct ExecutableMqttAction {
+    /// Literal publish topic; never template-rendered.
+    pub topic: String,
+    /// Rendered payload, at most [`MAX_PUBLISH_PAYLOAD_LEN`] bytes and
+    /// free of null bytes.
+    pub payload: Rendered,
+}
+
+impl ExecutableMqttAction {
+    /// Fails on a topic rejected by `validate_publish_topic`, on null
+    /// bytes in the payload, and on payloads exceeding
+    /// [`MAX_PUBLISH_PAYLOAD_LEN`]. An empty payload is allowed.
+    pub fn new(topic: String, payload: Rendered) -> Result<Self, String> {
+        crate::config::validate_publish_topic(&topic)?;
+        let payload_str = payload.as_str();
+        if let Some(pos) = payload_str.find('\0') {
+            return Err(format!(
+                "mqtt action payload contains a null byte at offset {pos}"
+            ));
+        }
+        if payload_str.len() > MAX_PUBLISH_PAYLOAD_LEN {
+            return Err(format!(
+                "mqtt action payload is {} bytes (max {})",
+                payload_str.len(),
+                MAX_PUBLISH_PAYLOAD_LEN
+            ));
+        }
+        Ok(Self { topic, payload })
+    }
+}
+
 /// Runtime counterpart to the config-level `Action` enum.
 /// Carries final values, validated at construction.
 #[derive(Clone, Debug)]
 pub enum ExecutableAction {
     Url(Rendered),
     Command(ExecutableCommandAction),
+    Mqtt(ExecutableMqttAction),
 }
 
 /// A dispatch-time rendered action: rendered label + the raw, unrendered
@@ -418,6 +457,14 @@ impl Action {
                 let exec = ExecutableCommandAction::new(command.clone(), rendered_args)
                     .map_err(|e| anyhow::anyhow!("command action validation failed: {e}"))?;
                 Ok(ExecutableAction::Command(exec))
+            }
+            Action::Mqtt(MqttAction { topic, payload }) => {
+                let rendered = env.render(payload, ctx).with_context(|| {
+                    format!("failed to render action payload template '{payload}'")
+                })?;
+                let exec = ExecutableMqttAction::new(topic.clone(), rendered)
+                    .map_err(|e| anyhow::anyhow!("mqtt action validation failed: {e}"))?;
+                Ok(ExecutableAction::Mqtt(exec))
             }
         }
     }
@@ -824,6 +871,141 @@ mod tests {
             let exec = ExecutableCommandAction::new("mpv".into(), vec![rendered_arg]).unwrap();
             assert_eq!(exec.command, "mpv");
             assert_eq!(exec.args[0].as_str(), "-q");
+        }
+
+        #[test]
+        fn test_render_action_mqtt_renders_payload_against_context() {
+            let mut env = test_env(&[("DOOR_TOKEN", "s3cret")]);
+            env.add_global(
+                "settings",
+                Value::from_pairs([("door_prefix", "home/door")]),
+            );
+            let ctx = render_ctx(r#"{"after": {"camera": "front_door"}}"#);
+            let action = Action::Mqtt(MqttAction {
+                topic: "home/door/lock/set".to_string(),
+                payload: tmpl("{{ after.camera }}:{{ env('DOOR_TOKEN') }}"),
+            });
+            let rendered = action
+                .to_executable(&env, &ctx, &AllowedHosts::default())
+                .unwrap();
+            match rendered {
+                ExecutableAction::Mqtt(ExecutableMqttAction { topic, payload }) => {
+                    assert_eq!(topic, "home/door/lock/set");
+                    assert_eq!(payload.as_str(), "front_door:s3cret");
+                }
+                _ => panic!("expected an ExecutableAction::Mqtt"),
+            }
+        }
+
+        #[test]
+        fn test_render_action_mqtt_topic_not_rendered() {
+            let env = msg_env();
+            let ctx = render_ctx(r#"{"camera": "evil"}"#);
+            let action = Action::Mqtt(MqttAction {
+                topic: "home/door/lock/set".to_string(),
+                payload: tmpl("{{ camera }}"),
+            });
+            let rendered = action
+                .to_executable(&env, &ctx, &AllowedHosts::default())
+                .unwrap();
+            match rendered {
+                ExecutableAction::Mqtt(ExecutableMqttAction { topic, .. }) => {
+                    assert_eq!(topic, "home/door/lock/set");
+                }
+                _ => panic!("expected an ExecutableAction::Mqtt"),
+            }
+        }
+
+        #[test]
+        fn test_render_action_mqtt_empty_payload_allowed() {
+            let env = msg_env();
+            let ctx = render_ctx(r#"{"missing": "x"}"#);
+            let action = Action::Mqtt(MqttAction {
+                topic: "home/door/lock/set".to_string(),
+                payload: tmpl("{{ absent }}"),
+            });
+            let rendered = action
+                .to_executable(&env, &ctx, &AllowedHosts::default())
+                .unwrap();
+            match rendered {
+                ExecutableAction::Mqtt(ExecutableMqttAction { payload, .. }) => {
+                    assert_eq!(payload.as_str(), "");
+                }
+                _ => panic!("expected an ExecutableAction::Mqtt"),
+            }
+        }
+
+        #[test]
+        fn test_render_action_mqtt_over_cap_payload_rejected() {
+            let env = msg_env();
+            let action = Action::Mqtt(MqttAction {
+                topic: "home/door/lock/set".to_string(),
+                payload: tmpl("{{ big }}"),
+            });
+            let ctx = render_ctx(
+                &serde_json::json!({"big": "x".repeat(MAX_PUBLISH_PAYLOAD_LEN + 1)}).to_string(),
+            );
+            let err = action
+                .to_executable(&env, &ctx, &AllowedHosts::default())
+                .expect_err("over-cap payload should be rejected");
+            assert!(
+                format!("{err:#}").contains("mqtt action validation failed"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        #[test]
+        fn test_render_action_mqtt_null_byte_payload_rejected() {
+            let env = msg_env();
+            let ctx = render_ctx(r#"{"value": "a\u0000b"}"#);
+            let action = Action::Mqtt(MqttAction {
+                topic: "home/door/lock/set".to_string(),
+                payload: tmpl("{{ value }}"),
+            });
+            assert!(
+                action
+                    .to_executable(&env, &ctx, &AllowedHosts::default())
+                    .is_err(),
+                "payload with a null byte should be rejected"
+            );
+        }
+
+        #[test]
+        fn test_render_action_mqtt_template_error_propagates() {
+            let env = msg_env();
+            let ctx = render_ctx(r#"{"value": 42}"#);
+            let action = Action::Mqtt(MqttAction {
+                topic: "home/door/lock/set".to_string(),
+                payload: tmpl("{{ value | unknown_filter }}"),
+            });
+            assert!(
+                action
+                    .to_executable(&env, &ctx, &AllowedHosts::default())
+                    .is_err(),
+                "template error should propagate"
+            );
+        }
+
+        #[test]
+        fn test_executable_mqtt_new_rejects_invalid_topic() {
+            let err =
+                ExecutableMqttAction::new("home/#/set".into(), Rendered::literal("x")).unwrap_err();
+            assert!(err.contains("wildcard"), "unexpected error: {err}");
+            let err = ExecutableMqttAction::new("home door/set".into(), Rendered::literal("x"))
+                .unwrap_err();
+            assert!(err.contains("whitespace"), "unexpected error: {err}");
+            let err = ExecutableMqttAction::new("home/{{x}}/set".into(), Rendered::literal("x"))
+                .unwrap_err();
+            assert!(err.contains("template syntax"), "unexpected error: {err}");
+        }
+
+        #[test]
+        fn test_executable_mqtt_new_accepts_valid() {
+            let exec =
+                ExecutableMqttAction::new("home/door/lock/set".into(), Rendered::literal("unlock"))
+                    .unwrap();
+            assert_eq!(exec.topic, "home/door/lock/set");
+            assert_eq!(exec.payload.as_str(), "unlock");
         }
 
         #[test]
