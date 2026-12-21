@@ -564,6 +564,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -586,6 +587,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             assert!(topic.render(&env, &ctx).is_err());
@@ -607,6 +609,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -639,6 +642,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -670,6 +674,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -709,6 +714,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -748,6 +754,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -772,6 +779,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -1048,6 +1056,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             // Dispatch-time rendering no longer validates action payloads...
@@ -1082,6 +1091,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).expect("render should succeed");
@@ -1118,6 +1128,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).expect("render should succeed");
@@ -1366,6 +1377,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -1388,6 +1400,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();
@@ -1411,6 +1424,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
 
             let rendered = topic.render(&env, &ctx).unwrap();

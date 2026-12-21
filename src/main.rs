@@ -994,6 +994,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
             let mut runtimes: Vec<TopicRuntime> = vec![
                 runtime(make_topic("cam/#")),
@@ -1024,6 +1025,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let active = ActiveEvents::default();
             let result =
@@ -1044,6 +1046,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let active = ActiveEvents::default();
             let result =
@@ -1069,6 +1072,7 @@ mod tests {
                 event_key: Some("after.id".into()),
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let active = ActiveEvents::default();
             let payload = json!({"after": {"id": "abc", "severity": "alert"}});
@@ -1115,6 +1119,7 @@ mod tests {
                 event_key: Some("after.id".into()),
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let payload =
                 to_bytes(&json!({"after":{"id":"abc","camera":"Backyard","severity":"alert"}}));
@@ -1159,6 +1164,7 @@ mod tests {
                 event_key: Some("after.id".into()),
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let active = ActiveEvents::default();
 
@@ -1224,6 +1230,7 @@ mod tests {
                 event_key: Some("after.id".into()),
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
             let mut runtimes: Vec<TopicRuntime> =
                 vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
@@ -1274,6 +1281,7 @@ mod tests {
                 event_key: Some("after.id".into()),
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
             let mut runtimes = vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
             let payload = to_bytes(&json!({"after":{"id":"shared"}}));
@@ -1324,6 +1332,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let payload = json!({"name": "front", "count": 3});
             let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload).unwrap();
@@ -1347,6 +1356,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             rt.icon = Rendered::literal("video-camera");
             let payload = json!({"name": "front"});
@@ -1375,6 +1385,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let payload = json!({});
             let result = render_notification(&rt.rule, &rt.icon, &test_env(), &payload);
@@ -1402,6 +1413,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let payload = json!({"id": "42"});
             let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload).unwrap();
@@ -1443,6 +1455,7 @@ mod tests {
                 event_key: None,
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let payload = json!({});
             let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload)
@@ -1467,6 +1480,7 @@ mod tests {
                 event_key: Some("after.id".into()),
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             };
             let mut runtimes = vec![runtime(make_topic("cam/a")), runtime(make_topic("cam/b"))];
             let payload = to_bytes(&json!({"after":{"id":"shared-id"}}));
@@ -1522,6 +1536,7 @@ mod tests {
                 event_key: Some("after.id".into()),
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             })];
             let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
             request_rollback(
@@ -1568,6 +1583,7 @@ mod tests {
                 event_key: Some("after.id".into()),
                 renotify_on: Vec::new(),
                 retain: None,
+                ignore: Default::default(),
             });
             let payload = to_bytes(&json!({"after":{"id":"abc"}}));
             let json_value: serde_json::Value = serde_json::from_slice(&payload).unwrap();

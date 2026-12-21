@@ -2,7 +2,12 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use minijinja::Value;
 use serde::{Deserialize, Deserializer, de::Error as DeError};
-use std::{collections::HashMap, fmt, path::PathBuf, str::FromStr};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    path::PathBuf,
+    str::FromStr,
+};
 use tracing::{debug, warn};
 
 use crate::path::DottedPath;
@@ -824,6 +829,13 @@ pub struct Topic {
     /// Requires `event_key`. Consumed by [`crate::active::ActiveEvents`].
     #[serde(default)]
     pub retain: Option<RetainStrategy>,
+    /// Payload deny-list: dotted paths (e.g. `after.data.person`) mapped to
+    /// string literals. A message whose value at any listed path is exactly
+    /// (case-sensitive) one of the listed strings is suppressed before
+    /// dedup and observation recording. Missing or non-string values do not
+    /// suppress. Paths are not templates; literals are not patterns.
+    #[serde(default)]
+    pub ignore: BTreeMap<DottedPath, Vec<String>>,
 }
 
 /// Config-side icon template. Rendered exactly once, at config load time,
@@ -878,11 +890,23 @@ impl Topic {
     }
 }
 
-/// Validate a topic's `event_key`, `renotify_on`, and `retain` fields.
-/// `renotify_on` and `retain` require `event_key`; all paths must be
-/// supported by [`crate::path::value_at`] so bad configuration fails
-/// at load time instead of failing open at runtime.
+/// Validate a topic's `event_key`, `renotify_on`, `retain`, and `ignore`
+/// fields. `renotify_on` and `retain` require `event_key`; `ignore` does
+/// not. All paths must be supported by [`crate::path::value_at`] so bad
+/// configuration fails at load time instead of failing open at runtime.
 fn validate_topic_event_fields(topic: &Topic) -> Result<()> {
+    // `ignore` is independent of `event_key`, so it is checked before the
+    // keyless early return below.
+    for (path, literals) in &topic.ignore {
+        validate_event_field_path(path, &topic.pattern, "ignore")?;
+        if literals.is_empty() {
+            bail!(
+                "topic '{}': 'ignore' path {:?} has an empty literal list",
+                topic.pattern,
+                path
+            );
+        }
+    }
     if topic.event_key.is_none() {
         if !topic.renotify_on.is_empty() {
             bail!(
@@ -1431,6 +1455,7 @@ mod tests {
             assert_eq!(topic.event_key, None);
             assert!(topic.renotify_on.is_empty());
             assert_eq!(topic.retain, None);
+            assert!(topic.ignore.is_empty());
             // The derived default, not a serde default.
             assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
         }
@@ -1572,6 +1597,20 @@ mod tests {
                     chain.contains("renotify_on"),
                     "error should mention the offending field, got: {chain}"
                 );
+
+                // No event_key here: `ignore` validation must not be
+                // skipped by the keyless early return.
+                let topic_toml = format!(
+                    "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nignore = {{ {bad_path:?} = [\"x\"] }}\n"
+                );
+                let path = write_temp_config(&topic_toml);
+                let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
+                    .expect_err("invalid ignore path should fail to load");
+                let chain = err_chain(&err);
+                assert!(
+                    chain.contains("ignore"),
+                    "error should mention the offending field, got: {chain}"
+                );
             }
             Ok(())
         }
@@ -1591,6 +1630,99 @@ mod tests {
             );
             assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
             Ok(())
+        }
+
+        #[test]
+        fn test_topic_ignore_parsed_from_toml_inline_table() {
+            let raw = r#"
+            match = "frigate/events"
+            title = "t"
+            body = "b"
+            ignore = { "after.data.person" = ["me", "alice"] }
+            "#;
+            let topic: Topic = toml::from_str(raw).unwrap();
+            assert_eq!(
+                topic.ignore,
+                BTreeMap::from([(
+                    p("after.data.person"),
+                    vec!["me".to_string(), "alice".to_string()],
+                )])
+            );
+        }
+
+        #[test]
+        fn test_topic_ignore_parsed_from_toml_sub_table() {
+            let raw = r#"
+            match = "frigate/events"
+            title = "t"
+            body = "b"
+            [ignore]
+            "after.data.person" = ["me"]
+            "#;
+            let topic: Topic = toml::from_str(raw).unwrap();
+            assert_eq!(
+                topic.ignore,
+                BTreeMap::from([(p("after.data.person"), vec!["me".to_string()])])
+            );
+        }
+
+        #[test]
+        fn test_topic_ignore_parsed_from_json() -> Result<()> {
+            let path = write_temp_json_config(
+                r#"{"topics": [{"match": "frigate/events", "title": "t", "body": "b", "ignore": {"after.data.person": ["me", "alice"]}}], "mqtt": {"host": "localhost"}}"#,
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
+            assert_eq!(
+                config.topics[0].rule.ignore,
+                BTreeMap::from([(
+                    p("after.data.person"),
+                    vec!["me".to_string(), "alice".to_string()],
+                )])
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_topic_ignore_without_event_key_loads() -> Result<()> {
+            let path = write_temp_config(
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nignore = { \"after.data.person\" = [\"me\"] }\n",
+            );
+            let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
+            assert_eq!(config.topics[0].rule.event_key, None);
+            assert_eq!(
+                config.topics[0].rule.ignore,
+                BTreeMap::from([(p("after.data.person"), vec!["me".to_string()])])
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_topic_ignore_empty_literal_list_rejected() {
+            let path = write_temp_config(
+                "[[topics]]\nmatch = \"frigate/events\"\ntitle = \"t\"\nbody = \"b\"\nignore = { \"after.data.person\" = [] }\n",
+            );
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
+                .expect_err("empty ignore literal list should fail to load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("ignore"),
+                "error should mention the offending field, got: {chain}"
+            );
+        }
+
+        #[test]
+        fn test_topic_ignore_non_string_literal_rejected() {
+            let raw = r#"
+            match = "frigate/events"
+            title = "t"
+            body = "b"
+            ignore = { "after.x" = [42] }
+            "#;
+            let result = toml::from_str::<Topic>(raw);
+            assert!(
+                result.is_err(),
+                "non-string ignore literal should fail to parse"
+            );
         }
 
         #[test]
