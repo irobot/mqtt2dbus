@@ -460,7 +460,7 @@ impl Config {
             validate_topic_pattern(&topic.pattern)?;
             validate_topic_event_fields(topic)?;
             for action in &topic.actions {
-                if let Action::Mqtt(mqtt) = &action.config {
+                if let Action::Mqtt(mqtt) = &action.action {
                     validate_publish_topic(&mqtt.topic).map_err(|e| {
                         anyhow::anyhow!(
                             "topic '{}': invalid mqtt action publish topic: {e}",
@@ -545,62 +545,82 @@ impl Config {
     }
 }
 
+macro_rules! action_variants {
+    (
+        ($first_key:literal, $first_field:ident, $first_variant:ident, $first_payload:ty)
+        $(, ($key:literal, $field:ident, $variant:ident, $payload:ty))*
+        $(,)?
+    ) => {
+        #[derive(Clone, Debug, Deserialize)]
+        pub enum Action {
+            #[serde(rename = $first_key)]
+            $first_variant($first_payload),
+            $( #[serde(rename = $key)] $variant($payload), )*
+        }
+
+        impl<'de> Deserialize<'de> for LabeledAction {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                // Explicitly capture the variant keys rather than using
+                // `#[serde(flatten)]` on the enum: the flattened deserializer
+                // buffers the remaining entries, and the externally tagged enum
+                // deserializer does not drain that buffer, so a second variant
+                // key would be silently dropped instead of rejected.
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Helper {
+                    label: Template,
+                    #[serde(rename = $first_key)]
+                    $first_field: Option<$first_payload>,
+                    $( #[serde(rename = $key)] $field: Option<$payload>, )*
+                }
+                let helper = Helper::deserialize(deserializer)?;
+                let count = helper.$first_field.is_some() as usize
+                    $( + helper.$field.is_some() as usize )*;
+                if count != 1 {
+                    let keys: [&str; _] = [$first_key, $($key),*];
+                    let quoted: Vec<String> =
+                        keys.iter().map(|key| format!("'{key}'")).collect();
+                    let list = match quoted.split_last() {
+                        Some((last, rest)) if rest.is_empty() => last.clone(),
+                        Some((last, rest)) if rest.len() == 1 => {
+                            format!("{} or {}", rest[0], last)
+                        }
+                        Some((last, rest)) => format!("{}, or {}", rest.join(", "), last),
+                        None => String::new(),
+                    };
+                    return Err(DeError::custom(format!(
+                        "action must have exactly one of {list}"
+                    )));
+                }
+                let action = if let Some($first_field) = helper.$first_field {
+                    Action::$first_variant($first_field)
+                } $( else if let Some($field) = helper.$field {
+                    Action::$variant($field)
+                } )* else {
+                    unreachable!("exactly one variant was present (count checked above)")
+                };
+                Ok(Self {
+                    label: helper.label,
+                    action,
+                })
+            }
+        }
+    };
+}
+
 #[derive(Debug)]
 pub struct LabeledAction {
     pub label: Template,
-    // fixme(rename): Is this a config, an action or a configuration/templates for the action?
-    pub config: Action,
+    pub action: Action,
 }
 
-impl<'de> Deserialize<'de> for LabeledAction {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        // Explicitly capture the three variant keys rather than using
-        // `#[serde(flatten)]` on the enum: the flattened deserializer
-        // buffers the remaining entries, and the externally tagged enum
-        // deserializer does not drain that buffer, so a second variant
-        // key would be silently dropped instead of rejected.
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Helper {
-            label: Template,
-            navigate: Option<UrlTemplate>,
-            exec: Option<CommandAction>,
-            publish: Option<MqttAction>,
-        }
-        let helper = Helper::deserialize(deserializer)?;
-        let count = helper.navigate.is_some() as usize
-            + helper.exec.is_some() as usize
-            + helper.publish.is_some() as usize;
-        if count != 1 {
-            return Err(DeError::custom(
-                "action must have exactly one of 'navigate', 'exec', or 'publish'",
-            ));
-        }
-        let config = if let Some(navigate) = helper.navigate {
-            Action::Url(navigate)
-        } else if let Some(exec) = helper.exec {
-            Action::Command(exec)
-        } else {
-            Action::Mqtt(helper.publish.expect("count checked above"))
-        };
-        Ok(Self {
-            label: helper.label,
-            config,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub enum Action {
-    #[serde(rename = "navigate")]
-    Url(UrlTemplate),
-    #[serde(rename = "exec")]
-    Command(CommandAction),
-    #[serde(rename = "publish")]
-    Mqtt(MqttAction),
+action_variants! {
+    ("navigate", navigate, Url, UrlTemplate),
+    ("exec", exec, Command, CommandAction),
+    ("publish", publish, Mqtt, MqttAction),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1786,7 +1806,7 @@ mod tests {
             "#,
             );
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
-            match &config.topics[0].rule.actions[0].config {
+            match &config.topics[0].rule.actions[0].action {
                 Action::Mqtt(MqttAction { topic, payload }) => {
                     assert_eq!(topic, "home/door/lock/set");
                     assert_eq!(payload, &t("{{ after.camera }}:unlock"));
@@ -1884,7 +1904,7 @@ mod tests {
 
             // First action: Url variant.
             assert_eq!(actions[0].label, t("Open"));
-            match &actions[0].config {
+            match &actions[0].action {
                 Action::Url(u) => {
                     assert_eq!(u, &url("https://example.com/{{ camera }}"));
                 }
@@ -1893,7 +1913,7 @@ mod tests {
 
             // Second action: Command variant with args.
             assert_eq!(actions[1].label, t("Play"));
-            match &actions[1].config {
+            match &actions[1].action {
                 Action::Command(CommandAction { command, args }) => {
                     assert_eq!(command, "mpv");
                     assert_eq!(args.as_slice(), [a("{{ camera }}")]);
@@ -1933,7 +1953,7 @@ mod tests {
             serde_json::from_str(r#"{"label": "Open", "navigate": "https://example.com"}"#)
                 .unwrap();
         assert_eq!(labeled.label, t("Open"));
-        match &labeled.config {
+        match &labeled.action {
             Action::Url(u) => assert_eq!(u, &url("https://example.com")),
             other => panic!("expected Action::Url, got: {other:?}"),
         }
@@ -1947,7 +1967,7 @@ navigate = "https://example.com""#,
         )
         .unwrap();
         assert_eq!(labeled.label, t("Open"));
-        match &labeled.config {
+        match &labeled.action {
             Action::Url(u) => assert_eq!(u, &url("https://example.com")),
             other => panic!("expected Action::Url, got: {other:?}"),
         }
@@ -1958,7 +1978,7 @@ navigate = "https://example.com""#,
         let labeled: LabeledAction =
             serde_json::from_str(r#"{"label": "Play", "exec": {"command": "mpv", "args": ["x"]}}"#)
                 .unwrap();
-        match &labeled.config {
+        match &labeled.action {
             Action::Command(CommandAction { command, args }) => {
                 assert_eq!(command, "mpv");
                 assert_eq!(args.as_slice(), [a("x")]);
@@ -1969,7 +1989,7 @@ navigate = "https://example.com""#,
             r#"{"label": "Unlock", "publish": {"topic": "home/door/set", "payload": "unlock"}}"#,
         )
         .unwrap();
-        match &labeled.config {
+        match &labeled.action {
             Action::Mqtt(MqttAction { topic, payload }) => {
                 assert_eq!(topic, "home/door/set");
                 assert_eq!(payload, &t("unlock"));
@@ -2007,9 +2027,9 @@ navigate = "https://example.com""#,
         let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
         let actions = &config.topics[0].rule.actions;
         assert_eq!(actions.len(), 3);
-        assert!(matches!(&actions[0].config, Action::Url(_)));
-        assert!(matches!(&actions[1].config, Action::Command(_)));
-        assert!(matches!(&actions[2].config, Action::Mqtt(_)));
+        assert!(matches!(&actions[0].action, Action::Url(_)));
+        assert!(matches!(&actions[1].action, Action::Command(_)));
+        assert!(matches!(&actions[2].action, Action::Mqtt(_)));
         Ok(())
     }
 
@@ -2025,9 +2045,9 @@ navigate = "https://example.com""#,
         let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
         let actions = &config.topics[0].rule.actions;
         assert_eq!(actions.len(), 3);
-        assert!(matches!(&actions[0].config, Action::Url(_)));
-        assert!(matches!(&actions[1].config, Action::Command(_)));
-        assert!(matches!(&actions[2].config, Action::Mqtt(_)));
+        assert!(matches!(&actions[0].action, Action::Url(_)));
+        assert!(matches!(&actions[1].action, Action::Command(_)));
+        assert!(matches!(&actions[2].action, Action::Mqtt(_)));
         Ok(())
     }
 
@@ -2037,6 +2057,30 @@ navigate = "https://example.com""#,
         assert!(result.is_err(), "unknown variant should be rejected");
         let result: Result<Action, _> = serde_json::from_str(r#"{"url": "https://example.com"}"#);
         assert!(result.is_err(), "old flat url key should be rejected");
+    }
+
+    #[test]
+    fn test_labeled_action_two_non_adjacent_variant_keys_rejected() {
+        let err = serde_json::from_str::<LabeledAction>(
+            r#"{"label": "Both", "navigate": "https://example.com", "publish": {"topic": "t", "payload": "p"}}"#,
+        )
+        .expect_err("two variant keys should be rejected");
+        assert!(
+            err.to_string()
+                .contains("exactly one of 'navigate', 'exec', or 'publish'"),
+            "error should name the exactly-one rule, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_labeled_action_zero_variant_keys_error_message() {
+        let err = serde_json::from_str::<LabeledAction>(r#"{"label": "Open"}"#)
+            .expect_err("a label alone should be rejected");
+        assert!(
+            err.to_string()
+                .contains("exactly one of 'navigate', 'exec', or 'publish'"),
+            "error should name all variant keys, got: {err}"
+        );
     }
 
     mod loading {
@@ -2234,7 +2278,7 @@ navigate = "https://example.com""#,
 
             assert_eq!(config.topics[0].rule.actions.len(), 1);
             assert_eq!(config.topics[0].rule.actions[0].label, t("Open"));
-            match &config.topics[0].rule.actions[0].config {
+            match &config.topics[0].rule.actions[0].action {
                 Action::Url(u) => assert_eq!(u, &url("https://example.com")),
                 other => panic!("expected Action::Url, got: {other:?}"),
             }
@@ -2250,7 +2294,7 @@ navigate = "https://example.com""#,
 
             assert_eq!(config.topics[0].rule.actions.len(), 1);
             assert_eq!(config.topics[0].rule.actions[0].label, t("Run"));
-            match &config.topics[0].rule.actions[0].config {
+            match &config.topics[0].rule.actions[0].action {
                 Action::Command(CommandAction { command, args }) => {
                     assert_eq!(command, "/bin/echo");
                     assert_eq!(args.as_slice(), [a("hi")]);
