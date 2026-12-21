@@ -123,6 +123,11 @@
         default = null;
         description = "Payload retained per event key: \"first\" or \"last\". null means the daemon default (\"last\"). Requires eventKey.";
       };
+      ignore = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.listOf lib.types.str);
+        default = {};
+        description = "Dotted JSON paths mapped to string literals; a message whose string value at any listed path exactly matches one of its literals is suppressed before deduplication. Missing or non-string values do not suppress. No eventKey required.";
+      };
       actions = lib.mkOption {
         type = lib.types.listOf actionModule;
         default = [];
@@ -311,6 +316,7 @@
     // (lib.optionalAttrs (topic.eventKey != null) {event_key = topic.eventKey;})
     // (lib.optionalAttrs (topic.renotifyOn != []) {renotify_on = topic.renotifyOn;})
     // (lib.optionalAttrs (topic.retain != null) {retain = topic.retain;})
+    // (lib.optionalAttrs (topic.ignore != {}) {ignore = topic.ignore;})
     // {
       match = topic.match;
       title = topic.title;

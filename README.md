@@ -180,6 +180,7 @@ where they are type-checked at eval time — see
 | `event_key`   | no       | Dotted JSON path identifying duplicate events (see Deduplication below). Requires valid path syntax.                                                                                                               |
 | `renotify_on` | no       | List of dotted JSON paths; a suppressed message re-notifies when any of these changes value. Requires `event_key`.                                                                                                 |
 | `retain`      | no       | `"first"` or `"last"` (default): which observed payload click-time action rendering uses for a live notification. Orthogonal to `renotify_on`. Requires `event_key`.                                                |
+| `ignore`      | no       | Map of dotted JSON paths to string literals; a message whose string value at any listed path exactly matches one of its literals is dropped before dedup (see below). Missing or non-string values do not suppress. Does not require `event_key`. |
 
 Every field of a topic rule reads from the message payload —
 `title`/`body`/`image` templates, action URLs and args, and dedup keys alike —
@@ -231,6 +232,24 @@ recent events.
 schemas, messages whose key does not resolve are still emitted (no dedup
 applies) and extracted keys mix meaning (see the schema note under
 `[[topics]]`).
+
+#### Ignoring messages
+
+`ignore` is a deny-list mapping dotted JSON paths to string literals:
+
+```toml
+ignore = { "after.data.person" = ["me", "alice"] }
+```
+
+A message whose string value at any listed path exactly (case-sensitively)
+matches one of that path's literals is dropped before event-key resolution,
+dedup, and observation recording — ignored messages never commit dedup state
+or retained-payload observations. Only string values match; missing paths
+and non-string values (numbers, booleans, arrays, objects, `null`) fail open
+and the message proceeds normally. Paths are dotted JSON paths, not
+templates, and literals are plain strings, not patterns. `ignore` does not
+require `event_key`; malformed paths and empty literal lists are rejected at
+config load.
 
 #### `[[topics.actions]]`
 
@@ -543,7 +562,9 @@ submodules: field types and defaults are checked at eval time and unknown
 fields are rejected. Each action must have exactly one of `navigate`, `exec`, or `publish`
 (the nested `exec` and `publish` submodules enforce their required fields),
 and `renotifyOn`/`retain` require
-`eventKey`. As in TOML, `retain` governs which observed payload click-time
+`eventKey`. Topics also support `ignore` (same spelling), typed as
+`attrsOf (listOf str)`; it is passed through to the generated config
+unchanged when non-empty. As in TOML, `retain` governs which observed payload click-time
 action rendering uses per live notification; it is orthogonal to
 `renotifyOn`.
 
