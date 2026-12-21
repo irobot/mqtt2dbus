@@ -11,7 +11,7 @@ use tracing::warn;
 /// Dotted JSON path from a topic rule's `event_key`/`renotify_on` fields
 /// (`after.data.detections[0]` style). Never template-rendered: values of
 /// this type reach [`key_at`]/[`value_at`] verbatim.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(transparent)]
 pub struct DottedPath(String);
 
