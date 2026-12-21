@@ -34,7 +34,7 @@ use crate::{
     },
     emit::{EmitDecision, EventStore},
     image::fetch_image_as_dbus_hint,
-    path::{EventKey, key_at},
+    path::{EventKey, key_at, value_at},
     render::{MessageEnvironment, build_load_environment, build_message_environment},
     template::Rendered,
     urlpolicy::AllowedHosts,
@@ -222,13 +222,42 @@ fn payload_preview(payload: &[u8]) -> String {
     }
 }
 
+/// Whether `rule`'s `ignore` deny-list matches `payload`: true when the
+/// string value at any configured path is exactly one of that path's
+/// literals. Missing paths and non-string values fail open (no match).
+fn is_ignored(rule: &Topic, payload: &serde_json::Value) -> bool {
+    if rule.ignore.is_empty() {
+        return false;
+    }
+    for (path, literals) in &rule.ignore {
+        match value_at(payload, path) {
+            Some(serde_json::Value::String(s)) if literals.contains(s) => {
+                debug!(
+                    topic = %rule.pattern,
+                    path = ?path,
+                    value = %s,
+                    "ignoring message matching deny-list"
+                );
+                return true;
+            }
+            Some(_) => {}
+            None => debug!(
+                topic = %rule.pattern,
+                path = ?path,
+                "ignore path did not resolve; not ignoring"
+            ),
+        }
+    }
+    false
+}
+
 /// Caller-side input handling for a single, already-selected rule: parse,
-/// object check, event-key resolution, dedup, and the observation record
-/// for click-time rendering.
+/// object check, deny-list check, event-key resolution, dedup, and the
+/// observation record for click-time rendering.
 ///
 /// Returns:
 /// - `Ok(None)` when the message should be silently skipped (non-object JSON,
-///   or suppressed by the event store).
+///   matched by the deny-list, or suppressed by the event store).
 /// - `Ok(Some((payload, resolved_key)))` to proceed to rendering.
 /// - `Err` for malformed JSON.
 fn handle_payload_input(
@@ -263,6 +292,10 @@ fn handle_payload_input(
             kind = %kind,
             "Skipping non-object JSON payload; expected a JSON object for template context"
         );
+        return Ok(None);
+    }
+
+    if is_ignored(rule, &json_value) {
         return Ok(None);
     }
 
@@ -1052,6 +1085,243 @@ mod tests {
             let result =
                 handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", b"not json");
             assert!(result.is_err());
+        }
+
+        fn ignore_topic(event_key: Option<&str>) -> Topic {
+            Topic {
+                pattern: "t".into(),
+                title: "T".into(),
+                body: "B".into(),
+                image: None,
+                actions: vec![config::LabeledAction {
+                    label: "Open".into(),
+                    action: Action::Url(crate::render::UrlTemplate::new(
+                        "https://example.com".into(),
+                    )),
+                }],
+                app_name: None,
+                icon: None,
+                event_key: event_key.map(Into::into),
+                renotify_on: Vec::new(),
+                retain: None,
+                ignore: std::collections::BTreeMap::from([(
+                    "after.data.person".into(),
+                    vec!["me".to_string(), "alice".to_string()],
+                )]),
+            }
+        }
+
+        fn ignore_topic_two_paths() -> Topic {
+            let mut topic = ignore_topic(None);
+            topic
+                .ignore
+                .insert("after.data.camera".into(), vec!["porch".to_string()]);
+            topic
+        }
+
+        #[test]
+        fn ignore_suppresses_exact_match_without_committing_dedup() {
+            let mut rt = runtime(ignore_topic(Some("after.id")));
+            let active = ActiveEvents::default();
+
+            let ignored = json!({"after": {"id": "abc", "data": {"person": "me"}}});
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "t",
+                    &to_bytes(&ignored)
+                )
+                .unwrap()
+                .is_none(),
+                "deny-list match should be dropped"
+            );
+
+            // Same key, non-matching value: proceeds, proving the ignored
+            // message did not commit dedup state.
+            let other = json!({"after": {"id": "abc", "data": {"person": "bob"}}});
+            assert!(
+                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", &to_bytes(&other))
+                    .unwrap()
+                    .is_some(),
+                "non-matching message with the same key should proceed"
+            );
+
+            // Repeating the non-matching payload is now dedup-suppressed.
+            assert!(
+                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", &to_bytes(&other))
+                    .unwrap()
+                    .is_none(),
+                "repeat should be suppressed by dedup"
+            );
+        }
+
+        #[test]
+        fn ignore_records_no_observation() {
+            let mut rt = runtime(ignore_topic(Some("after.id")));
+            let active = ActiveEvents::default();
+            let ignored = json!({"after": {"id": "abc", "data": {"person": "me"}}});
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "t",
+                    &to_bytes(&ignored)
+                )
+                .unwrap()
+                .is_none()
+            );
+
+            active.insert(
+                1,
+                ActiveEvent {
+                    rule_idx: RuleIndex::from(0),
+                    event_key: Some(EventKey::from("abc")),
+                    payload: json!({"stale": true}),
+                    actions: HashMap::new(),
+                    retain: RetainStrategy::Last,
+                },
+            );
+            let taken = active.take(1).expect("entry should be present");
+            assert_eq!(
+                taken.payload,
+                json!({"stale": true}),
+                "ignored message must not record an observation"
+            );
+        }
+
+        #[test]
+        fn ignore_case_sensitive() {
+            let mut rt = runtime(ignore_topic(None));
+            let active = ActiveEvents::default();
+            let payload = json!({"after": {"data": {"person": "Me"}}});
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "t",
+                    &to_bytes(&payload)
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+
+        #[test]
+        fn ignore_matches_second_literal() {
+            let mut rt = runtime(ignore_topic(None));
+            let active = ActiveEvents::default();
+            let payload = json!({"after": {"data": {"person": "alice"}}});
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "t",
+                    &to_bytes(&payload)
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        #[test]
+        fn ignore_matches_second_path() {
+            let mut rt = runtime(ignore_topic_two_paths());
+            let active = ActiveEvents::default();
+            let payload = json!({"after": {"data": {"person": "bob", "camera": "porch"}}});
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "t",
+                    &to_bytes(&payload)
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        #[test]
+        fn ignore_missing_path_fails_open() {
+            let mut rt = runtime(ignore_topic(None));
+            let active = ActiveEvents::default();
+            let payload = json!({"after": {}});
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "t",
+                    &to_bytes(&payload)
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+
+        #[test]
+        fn ignore_non_scalar_fails_open() {
+            for value in [json!(["me"]), json!({"name": "me"}), json!(null), json!(42)] {
+                let mut rt = runtime(ignore_topic(None));
+                let active = ActiveEvents::default();
+                let payload = json!({"after": {"data": {"person": value}}});
+                assert!(
+                    handle_payload_input(
+                        &mut rt,
+                        RuleIndex::from(0),
+                        &active,
+                        "t",
+                        &to_bytes(&payload)
+                    )
+                    .unwrap()
+                    .is_some(),
+                    "non-string value {value} must fail open"
+                );
+            }
+            // Literal "42" must not match numeric 42: strings only.
+            let mut rt = runtime(Topic {
+                ignore: std::collections::BTreeMap::from([(
+                    "after.data.count".into(),
+                    vec!["42".to_string()],
+                )]),
+                ..ignore_topic(None)
+            });
+            let active = ActiveEvents::default();
+            let payload = json!({"after": {"data": {"count": 42}}});
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "t",
+                    &to_bytes(&payload)
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+
+        #[test]
+        fn ignore_without_event_key_suppresses() {
+            let mut rt = runtime(ignore_topic(None));
+            let active = ActiveEvents::default();
+            let payload = json!({"after": {"data": {"person": "me"}}});
+            assert!(
+                handle_payload_input(
+                    &mut rt,
+                    RuleIndex::from(0),
+                    &active,
+                    "t",
+                    &to_bytes(&payload)
+                )
+                .unwrap()
+                .is_none()
+            );
         }
 
         #[test]
