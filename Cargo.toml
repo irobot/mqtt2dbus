@@ -5,13 +5,16 @@ edition = "2024"
 
 
 # TLS backend selection (mutually exclusive at compile time):
-#   native-tls (default) — links OpenSSL; mTLS requires a PKCS12 bundle.
-#   rustls               — no system deps; mTLS uses standard PEM files.
-# For mTLS, the rustls variant is recommended: most Linux CA/broker tooling
-# (mosquitto, Let's Encrypt, sops-nix) produces separate PEM cert+key files,
-# which map directly to TlsConfiguration::Simple without a conversion step.
+#   rustls (default)     — no system deps; mTLS uses standard PEM files.
+#   native-tls           — links OpenSSL; mTLS requires a PKCS12 bundle.
+#   Build the native-tls variant with:
+#     cargo build --release --no-default-features --features native-tls
+# For mTLS, the rustls (default) variant is recommended: most Linux CA/broker
+# tooling (mosquitto, Let's Encrypt, sops-nix) produces separate PEM cert+key
+# files, which map directly to TlsConfiguration::Simple without a conversion
+# step.
 [features]
-default    = ["native-tls"]
+default    = ["rustls"]
 native-tls = ["rumqttc/use-native-tls", "reqwest/native-tls"]
 rustls     = ["rumqttc/use-rustls", "reqwest/rustls"]
 
