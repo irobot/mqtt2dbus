@@ -117,17 +117,26 @@ echo "ok (positive control evaluated)"
 # Source guard: modules/home.nix must not run filesystem checks on
 # user-supplied paths. Under the pure evaluation that flake commands
 # enforce, builtins.pathExists silently returns false for out-of-store
-# paths and builtins.readDir / builtins.readFile throw, so such checks
-# are unreliable for runtime paths (e.g. /run/secrets/...) that are
-# read on the service host. This guard fails if any such builtin
-# reappears in the module source, independent of how the nix commands
-# below happen to evaluate. lib.fileExists is covered because nixpkgs
-# defines it in terms of builtins.pathExists.
-if grep -nE 'builtins\.(pathExists|readDir|readFile|filterSource|readFileType)|lib\.fileExists' modules/home.nix; then
+# paths and builtins.readDir throws, so such checks are unreliable for
+# runtime paths (e.g. /run/secrets/...) that are read on the service host.
+# This guard fails if any such builtin reappears in the module source,
+# independent of how the nix commands below happen to evaluate.
+# lib.fileExists is covered because nixpkgs defines it in terms of
+# builtins.pathExists.
+if grep -nE 'builtins\.(pathExists|readDir|filterSource|readFileType)|lib\.fileExists' modules/home.nix; then
   echo "FAIL (modules/home.nix contains a pure-eval-fragile filesystem check)"
   exit 1
 fi
 echo "ok (no pure-eval-fragile filesystem checks in modules/home.nix)"
+
+# builtins.readFile is permitted only to copy the path-typed configFile
+# option into the Nix store at evaluation time; every other read would
+# be a runtime-path check of the kind guarded above.
+if grep -n 'builtins\.readFile' modules/home.nix | grep -v 'builtins\.readFile cfg\.configFile'; then
+  echo "FAIL (builtins.readFile used for something other than cfg.configFile)"
+  exit 1
+fi
+echo "ok (builtins.readFile used only for cfg.configFile materialization)"
 
 # check <description> <expected reason> <module> [harness args]
 # <expected reason> is a substring the rejection message must contain; use
@@ -263,6 +272,69 @@ check_accepts() {
 # config is rejected and this case fails.
 check_accepts "passwordFile whose file does not exist on the eval host" \
   '{ config.services.mqtt2dbus.mqtt.passwordFile = "/run/mqtt2dbus-does-not-exist/password"; }'
+
+# check_config_file <description> <fixture> <expected extension>
+# The config produced with the named tests/fixtures fixture must evaluate
+# cleanly, and its ExecStart must reference the materialized store copy
+# (first --config-file argument, extension preserved) rather than the raw
+# fixture path. The ExecStart shape is enforced by the harness itself;
+# this wrapper additionally requires the store path and extension to be
+# visible in the printed result and the raw fixture path to be absent.
+check_config_file() {
+  local desc="$1"
+  local fixture="$2"
+  local extension="$3"
+  local out
+  total=$((total + 1))
+  if ! out=$(nix eval --impure --show-trace --expr "(import ./tests/eval-check.nix) {
+        configFile = \"${fixture}\";
+        ${src_overrides}
+      }" 2>&1); then
+    echo "FAIL (configFile fixture was rejected but must evaluate): ${desc}"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - ${desc}"$'\n'
+    return
+  fi
+  case "${out}" in
+  *error:*)
+    echo "FAIL (evaluation succeeded but output contains error text): ${desc}"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - ${desc}"$'\n'
+    return
+    ;;
+  esac
+  case "${out}" in
+  *'--config-file /nix/store/'*.*"${extension}"*)
+    ;;
+  *)
+    echo "FAIL (ExecStart missing --config-file /nix/store/ path with .${extension} extension): ${desc}"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - ${desc}"$'\n'
+    return
+    ;;
+  esac
+  case "${out}" in
+  *fixtures/empty*)
+    echo "FAIL (ExecStart leaks the raw fixture path): ${desc}"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - ${desc}"$'\n'
+    return
+    ;;
+  esac
+  echo "ok (configFile materialized into the store): ${desc}"
+}
+
+check_config_file "configFile .toml is materialized into the Nix store" "toml" "toml"
+check_config_file "configFile .json is materialized into the Nix store" "json" "json"
+
+check "configFile with unsupported .txt extension" \
+  "configFile must have a .toml or .json extension" \
+  "" \
+  'configFile = "txt";'
 
 # Assertion-driven cases: each declares the exact message the assertion in
 # modules/home.nix carries.

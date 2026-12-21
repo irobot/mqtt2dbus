@@ -369,20 +369,32 @@
     })
     // (lib.optionalAttrs (tlsJson != {}) {tls = tlsJson;});
 
-  # Escape one value for systemd's ExecStart command-line parser (systemd
-  # quoting, not shell quoting): wrap in double quotes and backslash-escape
-  # the characters that are special there, including '$' (systemd resolves
-  # ${VAR}/$VAR in ExecStart arguments). Shell-style escaping such as
-  # lib.escapeShellArg is not equivalent: systemd does not perform the
-  # shell's adjacent-quoted-string concatenation. Backslash escaping runs
-  # first so later steps never double an existing escape. The toString
-  # coercion restores pre-c5709b4 behavior for path-typed inputs (e.g.
-  # configFile): replaceStrings does not coerce Nix paths to strings.
-  escapeExecArg = arg:
-    let s = toString arg;
-    in "\"" + lib.replaceStrings ["$"] ["\\$"]
-      (lib.replaceStrings ["\""] ["\\\""]
-        (lib.replaceStrings ["\\"] ["\\\\"] s)) + "\"";
+  # Extension of the user-supplied configFile (for example "toml"), taken
+  # from the file name so the store copy below keeps the suffix the daemon
+  # uses to select its TOML or JSON parser. A file name without a dot
+  # yields "".
+  configFileExtension =
+    if cfg.configFile == null
+    then ""
+    else let
+      parts = lib.splitString "." (baseNameOf cfg.configFile);
+    in
+      if builtins.length parts < 2 then "" else lib.last parts;
+
+  # Copy the user-supplied configFile into the Nix store, preserving its
+  # extension. Reading the file at evaluation time means ExecStart refers
+  # to a store path whose contents are fixed by the evaluation, instead of
+  # a path that only exists on the machine that happened to run evaluation.
+  # This is the one filesystem read in the module: configFile is a
+  # path-typed option supplied by the configuration being evaluated, not a
+  # runtime path on the service host (unlike mqtt.passwordFile, which the
+  # daemon reads itself at startup). Lazy, so a null configFile and a
+  # disabled service never touch the file.
+  materializedConfigFile =
+    if cfg.configFile == null
+    then null
+    else
+      pkgs.writeText ("mqtt2dbus-config." + configFileExtension) (builtins.readFile cfg.configFile);
 
   # Eval-time warning for an empty allowedHosts (no URL host restriction).
   # lib.warnIf is lazy, so the result must be forced during eval to fire:
@@ -432,7 +444,7 @@ in {
     configFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "Path to a base mqtt2dbus config file (TOML or JSON). Loaded before the generated config.";
+      description = "Path to a base mqtt2dbus config file (TOML or JSON, by file extension). The file is copied into the Nix store at evaluation time, preserving its extension, and the store copy is loaded before the generated config.";
     };
 
     mqtt = lib.mkOption {
@@ -491,6 +503,10 @@ in {
           message = "mqtt2dbus: no package available for tlsBackend '${cfg.tlsBackend}'; set 'package' explicitly or ensure backendPackages contains a '${cfg.tlsBackend}' entry";
           assertion = !cfg.enable || cfg.package != null || (lib.hasAttr cfg.tlsBackend cfg.backendPackages);
         }
+        {
+          message = "mqtt2dbus: services.mqtt2dbus.configFile must have a .toml or .json extension";
+          assertion = !cfg.enable || cfg.configFile == null || lib.elem configFileExtension ["toml" "json"];
+        }
       ]
       # Contributes nothing; forces the allowedHosts eval-time warning even
       # when the service is disabled (generatedConfig is lazy under mkIf).
@@ -499,13 +515,14 @@ in {
     systemd.user.services.mqtt2dbus = lib.mkIf cfg.enable {
       Unit.Description = "Relay notification messages from MQTT to D-Bus";
       Service.Type = "simple";
-      # Only the user-supplied configFile needs ExecStart escaping: it can
-      # contain spaces or systemd-special characters. The generated config
-      # path is a Nix store path (structurally safe characters), so quoting
-      # it would be a no-op.
+      # Both --config-file arguments are Nix store paths (the materialized
+      # configFile and the generated config), whose characters are
+      # structurally safe for systemd's ExecStart parser, so neither needs
+      # quoting or escaping. The user-supplied file comes first, then the
+      # generated config, so generated values win per-field.
       Service.ExecStart =
         lib.getExe effectivePackage
-        + lib.optionalString (cfg.configFile != null) " --config-file ${escapeExecArg cfg.configFile}"
+        + lib.optionalString (cfg.configFile != null) " --config-file ${materializedConfigFile}"
         + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
       Install.WantedBy = ["default.target"];
     };
