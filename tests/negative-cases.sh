@@ -199,6 +199,14 @@ check "unknown attr appNamee on a topic" \
   "appNamee" \
   '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b"; appNamee = "x"; } ]; }'
 
+check "ignore value is a string, not a list of strings" \
+  "ignore" \
+  '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b"; ignore = { "after.data.person" = "me"; }; } ]; }'
+
+check "ignore is a list, not an attrset" \
+  "ignore" \
+  '{ config.services.mqtt2dbus.topics = [ { match = "a"; title = "t"; body = "b"; ignore = [ "after.data.person" ]; } ]; }'
+
 # lib.types.port accepts 0-65535, so port 0 is legal; an out-of-range port
 # is what the port type actually rejects.
 check "mqtt.port = 70000 (outside 0-65535)" \

@@ -49,6 +49,13 @@ event_key  = "after.id"
 renotify_on = ["after.severity"]
 retain      = "last"
 
+# Deny-list: suppress messages whose string value at a listed path
+# exactly matches one of the literals (case-sensitive). Evaluated
+# before dedup, so ignored messages never commit dedup state or
+# retained-payload observations. Missing or non-string values do not
+# suppress; paths are dotted JSON paths, not templates.
+ignore = { "after.data.person" = ["me", "alice"] }
+
 [[topics.actions]]
 label = "Event"
 exec.command = "mpv"

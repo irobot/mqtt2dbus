@@ -92,6 +92,7 @@
                   body = "Detected {{ data.detections | length }} object(s)";
                   eventKey = "after.id";
                   renotifyOn = ["after.id"];
+                  ignore = { "after.data.person" = ["me"]; };
                   actions = [
                     {
                       label = "Watch";
