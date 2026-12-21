@@ -54,8 +54,25 @@
   # assertion (tests/negative-cases.sh passes packageSet = false for that
   # case).
   packageSet ? true,
+  # "toml", "json", or "txt" sets services.mqtt2dbus.configFile to the
+  # matching fixture under ./fixtures (paths relative to this file); null
+  # (the default) leaves the option at its null default.
+  configFile ? null,
 }: let
   pkgs = import nixpkgsSrc {inherit system;};
+  lib = pkgs.lib;
+
+  configFileValue =
+    if configFile == "toml"
+    then ./fixtures/empty.toml
+    else if configFile == "json"
+    then ./fixtures/empty.json
+    else if configFile == "txt"
+    then ./fixtures/empty.txt
+    else if configFile == null
+    then null
+    else
+      throw "mqtt2dbus: eval-check configFile must be \"toml\", \"json\", \"txt\", or null";
   home-manager = import home-managerSrc {inherit pkgs;};
 
   config =
@@ -79,6 +96,7 @@
               # null so the backendPackages-selection assertion is reachable.
               enable = true;
               package = if packageSet then pkgs.hello else null;
+              configFile = configFileValue;
               mqtt = {
                 host = "localhost";
               };
@@ -134,11 +152,39 @@
         "mqtt2dbus: failed assertions:\n"
         + builtins.concatStringsSep "\n" (map (a: "- " + a.message) failedAssertions)
       )
-    else {
-      topics = config.services.mqtt2dbus.topics;
-      mqtt = config.services.mqtt2dbus.mqtt;
-      execStart = config.systemd.user.services.mqtt2dbus.Service.ExecStart;
-    };
+    else let
+      # ExecStart is a list of command strings in the evaluated config;
+      # normalize to the single command string before string operations.
+      execStart =
+        let
+          raw = config.systemd.user.services.mqtt2dbus.Service.ExecStart;
+        in
+        if builtins.isList raw then builtins.head raw else raw;
+      # Split on the flag: element 0 is the binary, the rest are the
+      # --config-file arguments in order.
+      configFileFlags = lib.splitString "--config-file " execStart;
+      expectedFlags = if configFile != null then 2 else 1;
+      extensionPreserved =
+        if configFile == "toml" then lib.hasInfix ".toml" execStart
+        else if configFile == "json" then lib.hasInfix ".json" execStart
+        else true;
+    in
+      # When configFile is set, the first --config-file argument must be a
+      # Nix store path (the materialized copy, loaded before the generated
+      # config), not the raw fixture path, and its extension must survive.
+      if builtins.length configFileFlags - 1 != expectedFlags
+      then throw "mqtt2dbus: expected ${toString expectedFlags} --config-file flag(s) in ExecStart, got: ${execStart}"
+      else if configFile != null && !(builtins.length configFileFlags > 1 && lib.hasPrefix "/nix/store/" (builtins.elemAt configFileFlags 1))
+      then throw "mqtt2dbus: first --config-file argument is not a Nix store path: ${execStart}"
+      else if configFile != null && lib.hasInfix "fixtures/empty" execStart
+      then throw "mqtt2dbus: ExecStart leaks the raw configFile path instead of a store path: ${execStart}"
+      else if !extensionPreserved
+      then throw "mqtt2dbus: ExecStart configFile path does not preserve the .${configFile} extension: ${execStart}"
+      else {
+        topics = config.services.mqtt2dbus.topics;
+        mqtt = config.services.mqtt2dbus.mqtt;
+        inherit execStart;
+      };
 
 in
   # In expectFailure mode `forced` is evaluated unguarded: the eval error
