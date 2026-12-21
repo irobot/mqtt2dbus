@@ -42,11 +42,12 @@
         cargo = toolchain;
 
         # The default rustls backend is pure-Rust TLS with no system
-        # dependencies; the native-tls backend links against openssl.
-        cargoBuildFlags = pkgs.lib.optionals (tlsBackend == "rustls") [
+        # dependencies, so it needs no feature flags; the native-tls
+        # backend links against openssl and must opt out of the defaults.
+        cargoBuildFlags = pkgs.lib.optionals (tlsBackend == "native-tls") [
           "--no-default-features"
           "--features"
-          "rustls"
+          "native-tls"
         ];
 
         nativeBuildInputs = with pkgs;
@@ -83,18 +84,19 @@
     genericLinuxPackage = makeRustPackage {enablePatchelf = true;};
     nativeTlsPackage = makeRustPackage {tlsBackend = "native-tls";};
 
-    # Dev shell for a given TLS backend. The default shell (rustls) wraps
-    # `cargo` so compile-invoking subcommands force the rustls feature set,
-    # because Cargo has no environment variable for feature selection; other
-    # subcommands (e.g. `cargo fmt`) pass through unchanged. The native-tls
-    # backend is the crate default, so it needs no wrapper, only the OpenSSL
-    # dependencies for linking.
+    # Dev shell for a given TLS backend. The default shell (rustls) needs
+    # no wrapper: the crate's default features are rustls, and the
+    # OpenSSL dependencies are not needed. The native-tls shell wraps
+    # `cargo` so compile-invoking subcommands force the native-tls feature
+    # set, because Cargo has no environment variable for feature selection;
+    # other subcommands (e.g. `cargo fmt`) pass through unchanged, and the
+    # OpenSSL dependencies for linking are provided alongside the wrapper.
     mkDevShell = {tlsBackend ? "rustls"}: let
-      isRustls = tlsBackend == "rustls";
-      cargoRustls = pkgs.writeShellScriptBin "cargo" ''
+      isNativeTls = tlsBackend == "native-tls";
+      cargoNativeTls = pkgs.writeShellScriptBin "cargo" ''
         case "''${1-}" in
           build|run|check|test|clippy|bench|doc)
-            exec ${toolchain}/bin/cargo "$1" --no-default-features --features rustls "''${@:2}"
+            exec ${toolchain}/bin/cargo "$1" --no-default-features --features native-tls "''${@:2}"
             ;;
           *)
             exec ${toolchain}/bin/cargo "$@"
@@ -109,8 +111,8 @@
         ];
         env.RUST_LOG = "debug";
         shellHook =
-          pkgs.lib.optionalString isRustls ''
-            export PATH="${cargoRustls}/bin:$PATH"
+          pkgs.lib.optionalString isNativeTls ''
+            export PATH="${cargoNativeTls}/bin:$PATH"
           ''
           + ''
             echo "> mqtt2dbus dev shell (${tlsBackend} TLS backend) <"

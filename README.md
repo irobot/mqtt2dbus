@@ -389,8 +389,8 @@ nix develop              # enter dev shell (rustls TLS backend)
 ```
 
 All flake packages use the pure-Rust rustls TLS backend by default, with no
-OpenSSL system dependency. The dev shell builds with the rustls feature set
-too. For non-Nix Linux distributions (where the dynamic linker path differs),
+OpenSSL system dependency, and the default dev shell uses the default
+(rustls) feature set too. For non-Nix Linux distributions (where the dynamic linker path differs),
 the default package is patched to use a standard interpreter:
 
 ```sh
@@ -412,16 +412,18 @@ native-tls variant requires converting to a PKCS12 bundle
 
 ### Cargo
 
-Prerequisites: Rust (see `rust-toolchain.toml`), OpenSSL.
+Prerequisites: Rust (see `rust-toolchain.toml`). The default TLS backend is
+rustls, so no OpenSSL (or other system TLS library) is needed.
 
 ```sh
 cargo build --release
 ```
 
-To avoid the OpenSSL dependency, build with the pure-Rust TLS backend:
+To build the OpenSSL-based native-tls variant instead (e.g. for a PKCS12
+identity file), opt out of the default features:
 
 ```sh
-cargo build --release --no-default-features --features rustls
+cargo build --release --no-default-features --features native-tls
 ```
 
 ## Running

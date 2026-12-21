@@ -107,10 +107,11 @@ password = "{{ env('MQTT_PASSWORD') }}"
 # explicit `port` is set above, the port defaults to 8883 (the MQTT-over-TLS
 # convention).
 #
-# Note: the `rustls` build variant uses separate PEM files for client cert/key;
-# the `native-tls` variant (default) uses a PKCS12 bundle. The rustls variant
-# is recommended for mTLS because most Linux PKI tooling produces PEM files
-# natively, avoiding an extra conversion step (`openssl pkcs12 -export ...`).
+# Note: the `rustls` build variant (the default) uses separate PEM files
+# for client cert/key; the `native-tls` variant uses a PKCS12 bundle. The
+# rustls variant is recommended for mTLS because most Linux PKI tooling
+# produces PEM files natively, avoiding an extra conversion step
+# (`openssl pkcs12 -export ...`).
 #
 # [mqtt.tls]
 # ca_cert = "/path/to/ca.pem"
