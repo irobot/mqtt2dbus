@@ -368,7 +368,7 @@ pub enum ExecutableAction {
 }
 
 /// A dispatch-time rendered action: rendered label + the raw, unrendered
-/// action config (rendered and validated at click time).
+/// action (rendered and validated at click time).
 #[derive(Clone, Debug)]
 pub struct RenderedAction {
     pub label: Rendered,
@@ -423,7 +423,7 @@ impl Topic {
                     .with_context(|| format!("failed to render action '{}'", la.label))?;
                 Ok(RenderedAction {
                     label,
-                    action: la.config.clone(),
+                    action: la.action.clone(),
                 })
             })
             .collect::<Result<Vec<RenderedAction>>>()?;
@@ -694,11 +694,11 @@ mod tests {
                 actions: vec![
                     LabeledAction {
                         label: tmpl("Open {{ camera }}"),
-                        config: Action::Url(url_template("https://ex.com/{{ camera }}")),
+                        action: Action::Url(url_template("https://ex.com/{{ camera }}")),
                     },
                     LabeledAction {
                         label: tmpl("Play"),
-                        config: Action::Command(CommandAction {
+                        action: Action::Command(CommandAction {
                             command: "mpv".into(),
                             args: vec![arg("{{ camera }}.m3u8")],
                         }),
@@ -789,13 +789,13 @@ mod tests {
 
             let labeled = LabeledAction {
                 label: tmpl("Open {{ camera_name }}"),
-                config: Action::Url(url_template("https://example.com/{{ camera_name }}")),
+                action: Action::Url(url_template("https://example.com/{{ camera_name }}")),
             };
 
             let label = labeled.render_label(&env, &ctx).unwrap();
             assert_eq!(label.as_str(), "Open front_door");
-            // The action config is untouched by label rendering.
-            match &labeled.config {
+            // The action is untouched by label rendering.
+            match &labeled.action {
                 Action::Url(url) => {
                     assert_eq!(url, &url_template("https://example.com/{{ camera_name }}"))
                 }
@@ -1038,7 +1038,7 @@ mod tests {
                 image: None,
                 actions: vec![LabeledAction {
                     label: tmpl("Bad"),
-                    config: Action::Command(CommandAction {
+                    action: Action::Command(CommandAction {
                         command: String::new(), // empty → invalid
                         args: vec![],
                     }),
@@ -1075,7 +1075,7 @@ mod tests {
                 image: None,
                 actions: vec![LabeledAction {
                     label: tmpl("Open"),
-                    config: Action::Url(url_template("{{ url }}")),
+                    action: Action::Url(url_template("{{ url }}")),
                 }],
                 app_name: None,
                 icon: None,
@@ -1111,7 +1111,7 @@ mod tests {
                 image: None,
                 actions: vec![LabeledAction {
                     label: tmpl("Open"),
-                    config: Action::Url(url_template("{{ url }}")),
+                    action: Action::Url(url_template("{{ url }}")),
                 }],
                 app_name: None,
                 icon: None,

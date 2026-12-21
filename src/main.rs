@@ -1060,7 +1060,7 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(crate::render::UrlTemplate::new(
+                    action: Action::Url(crate::render::UrlTemplate::new(
                         "https://example.com".into(),
                     )),
                 }],
@@ -1150,7 +1150,7 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(crate::render::UrlTemplate::new(
+                    action: Action::Url(crate::render::UrlTemplate::new(
                         "https://example.com".into(),
                     )),
                 }],
@@ -1265,7 +1265,7 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(crate::render::UrlTemplate::new(
+                    action: Action::Url(crate::render::UrlTemplate::new(
                         "https://example.com".into(),
                     )),
                 }],
@@ -1393,7 +1393,7 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(crate::render::UrlTemplate::new(
+                    action: Action::Url(crate::render::UrlTemplate::new(
                         "https://example.com/{{ id }}".into(),
                     )),
                 }],
@@ -1434,7 +1434,7 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(crate::render::UrlTemplate::new(
+                    action: Action::Url(crate::render::UrlTemplate::new(
                         "https://example.com/{{ unclosed".into(),
                     )),
                 }],
@@ -1559,7 +1559,7 @@ mod tests {
                 image: None,
                 actions: vec![config::LabeledAction {
                     label: "Open".into(),
-                    config: Action::Url(crate::render::UrlTemplate::new(
+                    action: Action::Url(crate::render::UrlTemplate::new(
                         "https://example.com".into(),
                     )),
                 }],
