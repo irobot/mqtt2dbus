@@ -477,6 +477,34 @@ pub struct Resolved {
     pub icon: Option<Rendered>,
 }
 
+impl Resolved {
+    /// Render the topic's icon through the load-time environment with no
+    /// payload context. An absent icon, or one rendering to empty, yields
+    /// `None`; a render failure aborts with the topic pattern as context.
+    pub fn new(topic: &Topic, env: &LoadEnvironment) -> Result<Self> {
+        let icon = match &topic.icon {
+            Some(template) => {
+                let rendered = template
+                    .render(env)
+                    .with_context(|| format!("topic '{}': icon", topic.pattern))?;
+                if rendered.as_str().is_empty() {
+                    warn!(
+                        pattern = topic.pattern.as_str(),
+                        "topic icon rendered to empty string — icons render at \
+                         config load time; payload variables no longer apply, use \
+                         env('...') or read('...')"
+                    );
+                    None
+                } else {
+                    Some(rendered)
+                }
+            }
+            None => None,
+        };
+        Ok(Self { icon })
+    }
+}
+
 impl FinalizedConfig {
     /// Merge another (later) finalized config into self (consumed).
     /// - settings: union (later wins on key conflict)
@@ -557,28 +585,10 @@ impl Config {
             .topics
             .into_iter()
             .map(|topic| -> Result<FinalizedTopic> {
-                let icon = match &topic.icon {
-                    Some(template) => {
-                        let rendered = template
-                            .render(env)
-                            .with_context(|| format!("topic '{}': icon", topic.pattern))?;
-                        if rendered.as_str().is_empty() {
-                            warn!(
-                                pattern = topic.pattern.as_str(),
-                                "topic icon rendered to empty string — icons render at \
-                                 config load time; payload variables no longer apply, use \
-                                 env('...') or read('...')"
-                            );
-                            None
-                        } else {
-                            Some(rendered)
-                        }
-                    }
-                    None => None,
-                };
+                let resolved = Resolved::new(&topic, env)?;
                 Ok(FinalizedTopic {
                     rule: topic,
-                    resolved: Resolved { icon },
+                    resolved,
                 })
             })
             .collect::<Result<Vec<FinalizedTopic>>>()?;
