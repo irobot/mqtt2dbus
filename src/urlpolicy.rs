@@ -39,17 +39,17 @@ const FORBIDDEN_BARE_HOST_CHARS: &[char] = &['*', '?', '/', '@', '#', '\\', '%']
 /// Config-side allow-list entry: a minijinja template string.
 /// Deserializing a `HostTemplate` does not render or validate it;
 /// use [`HostTemplate::render`] to obtain a validated
-/// [`RenderedHost`]. [`HostTemplate::new`] likewise creates an
+/// [`RenderedHost`]. `HostTemplate::new` likewise creates an
 /// unvalidated entry.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct HostTemplate(Template);
 
 impl HostTemplate {
+    #[cfg(test)]
     /// Construct an unvalidated `HostTemplate` from a template string.
-    /// Intended for tests; production entries deserialize from config
-    /// and are validated only by `render`.
-    #[allow(dead_code)]
+    /// Production entries deserialize from config and are validated
+    /// only by `render`.
     pub fn new(t: Template) -> Self {
         Self(t)
     }
@@ -106,15 +106,15 @@ impl AllowedHosts {
         Ok(Self { hosts })
     }
 
+    #[cfg(test)]
     /// Whether this is the empty, allow-all set. An empty set imposes
     /// no restriction; it is not a deny-all list.
-    #[allow(dead_code)]
     pub fn is_allow_all(&self) -> bool {
         self.hosts.is_empty()
     }
 
     /// Whether the set is empty. An empty set is allow-all; see
-    /// [`AllowedHosts::is_allow_all`].
+    /// `AllowedHosts::is_allow_all`.
     pub fn is_empty(&self) -> bool {
         self.hosts.is_empty()
     }

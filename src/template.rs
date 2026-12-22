@@ -89,8 +89,8 @@ impl Rendered {
         &self.0
     }
 
+    #[cfg(test)]
     /// Consume this value and return the owned string.
-    #[allow(dead_code)]
     pub fn into_string(self) -> String {
         self.0
     }
