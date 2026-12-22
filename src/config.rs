@@ -464,8 +464,9 @@ pub struct FinalizedConfig {
 #[derive(Debug)]
 pub struct FinalizedTopic {
     pub rule: Topic,
-    /// `Rendered::EMPTY` when unset or rendered to empty (daemon default).
-    pub icon: Rendered,
+    /// `None` when no usable icon was provided: the field is unset or
+    /// rendered to empty (daemon default).
+    pub icon: Option<Rendered>,
 }
 
 impl FinalizedConfig {
@@ -553,17 +554,19 @@ impl Config {
                         let rendered = template
                             .render(env)
                             .with_context(|| format!("topic '{}': icon", topic.pattern))?;
-                        if template.as_str().contains("{{") && rendered.as_str().is_empty() {
+                        if rendered.as_str().is_empty() {
                             warn!(
                                 pattern = topic.pattern.as_str(),
-                                "topic icon contained template syntax but rendered to \
-                                 empty string — icons render at config load time; payload \
-                                 variables no longer apply, use env('...') or read('...')"
+                                "topic icon rendered to empty string — icons render at \
+                                 config load time; payload variables no longer apply, use \
+                                 env('...') or read('...')"
                             );
+                            None
+                        } else {
+                            Some(rendered)
                         }
-                        rendered
                     }
-                    None => Rendered::EMPTY,
+                    None => None,
                 };
                 Ok(FinalizedTopic { rule: topic, icon })
             })
@@ -837,7 +840,8 @@ pub struct Topic {
     pub app_name: Option<Template>,
     /// Icon, resolved once at config load time through the load-time
     /// environment (see [`IconTemplate`]); payload variables do not apply.
-    /// Defaults to "" (daemon default icon) when omitted.
+    /// When omitted or rendered to empty, the notification daemon's
+    /// default icon is used.
     #[serde(default)]
     pub icon: Option<IconTemplate>,
     /// Dotted path (e.g. `after.id`) identifying the event within the topic.
@@ -884,11 +888,6 @@ impl IconTemplate {
     // Deserialization goes through the serde-transparent newtype.
     pub fn new(t: Template) -> Self {
         Self(t)
-    }
-
-    /// The raw template string, before rendering.
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
     }
 
     /// Render through the load-time environment with no template context.
@@ -2428,7 +2427,7 @@ navigate = "https://example.com""#,
             assert_eq!(topic.rule.pattern.as_str(), "frigate/events");
             assert_eq!(topic.rule.title, tpl("Front door event"));
             assert_eq!(topic.rule.body, tpl("Someone is at the front door"));
-            assert_eq!(topic.icon, Rendered::EMPTY);
+            assert!(topic.icon.is_none());
             assert!(topic.rule.image.is_none());
             assert!(topic.rule.actions.is_empty());
             Ok(())
@@ -3822,7 +3821,10 @@ navigate = "https://example.com""#,
             let env = test_env(&[("ICON_NAME", "mail-send")]);
             let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-            assert_eq!(config.topics[0].icon.as_str(), "mail-send");
+            assert_eq!(
+                config.topics[0].icon.as_ref().map(Rendered::as_str),
+                Some("mail-send")
+            );
             Ok(())
         }
 
@@ -3848,7 +3850,7 @@ navigate = "https://example.com""#,
             let env = test_env(&[]);
             let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-            assert_eq!(config.topics[0].icon, Rendered::EMPTY);
+            assert!(config.topics[0].icon.is_none());
 
             // Property access on an undefined payload variable is a hard
             // render error at load time, unlike the bare variable above.
@@ -3875,7 +3877,7 @@ navigate = "https://example.com""#,
         }
 
         #[test]
-        fn test_load_icon_absent_defaults_empty() -> Result<()> {
+        fn test_load_icon_absent_is_none() -> Result<()> {
             let path = write_temp_config(
                 r#"
                 [[topics]]
@@ -3889,7 +3891,7 @@ navigate = "https://example.com""#,
             );
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
-            assert_eq!(config.topics[0].icon, Rendered::EMPTY);
+            assert!(config.topics[0].icon.is_none());
             Ok(())
         }
     }
