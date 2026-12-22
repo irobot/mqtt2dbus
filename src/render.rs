@@ -178,9 +178,9 @@ impl MessageEnvironment {
 pub struct ArgTemplate(Template);
 
 impl ArgTemplate {
-    /// Wrap a `Template` for test and non-serde construction;
+    #[cfg(test)]
+    /// Wrap a `Template` for non-serde construction;
     /// deserialization uses the transparent newtype.
-    #[allow(dead_code)]
     pub fn new(t: Template) -> Self {
         Self(t)
     }
@@ -231,9 +231,9 @@ impl ArgTemplate {
 pub struct UrlTemplate(Template);
 
 impl UrlTemplate {
-    /// Wrap a `Template` for test and non-serde construction;
+    #[cfg(test)]
+    /// Wrap a `Template` for non-serde construction;
     /// deserialization uses the transparent newtype.
-    #[allow(dead_code)]
     pub fn new(t: Template) -> Self {
         Self(t)
     }

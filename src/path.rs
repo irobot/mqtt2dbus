@@ -61,8 +61,8 @@ impl From<String> for DottedPath {
 pub struct EventKey(String);
 
 impl EventKey {
+    #[cfg(test)]
     /// Return the underlying stringified key.
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &str {
         &self.0
     }

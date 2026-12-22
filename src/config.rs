@@ -880,9 +880,8 @@ pub struct Topic {
 pub struct IconTemplate(Template);
 
 impl IconTemplate {
-    // Construction for tests only; deserialization goes through the
-    // serde-transparent newtype.
-    #[allow(dead_code)]
+    #[cfg(test)]
+    // Deserialization goes through the serde-transparent newtype.
     pub fn new(t: Template) -> Self {
         Self(t)
     }
