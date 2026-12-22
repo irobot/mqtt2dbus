@@ -1,7 +1,11 @@
-// Needed for the zbus-generated proxy trait (macro expansion triggers it)
+// The zbus-generated `notify()` method (below) exceeds clippy's
+// argument limit.
 #![allow(clippy::too_many_arguments)]
 
-//! D-Bus notification dispatch and signal listeners.
+//! D-Bus boundary for `org.freedesktop.Notifications`: dispatching
+//! rendered notifications and consuming `ActionInvoked` /
+//! `NotificationClosed` signals against the shared `ActiveEvents`
+//! registry.
 use std::process::Command;
 use std::sync::Arc;
 
@@ -18,53 +22,68 @@ use crate::render::{ExecutableAction, ExecutableMqttAction, MessageEnvironment, 
 use crate::template::Rendered;
 use crate::urlpolicy::AllowedHosts;
 
+/// Fully rendered notification ready for D-Bus dispatch. All text fields
+/// are final rendered values, not templates; no rendering or validation
+/// happens at dispatch time.
 #[derive(Debug)]
 pub struct RenderedNotification {
     pub app_name: Rendered,
     pub title: Rendered,
     pub body: Rendered,
+    /// Empty selects the notification daemon's default icon.
     pub icon: Rendered,
+    /// `None` sends no image hint. The caller fills this after fetching
+    /// the image; dispatch does not fetch.
     pub image_data: Option<ImageData>,
-    /// Flat D-Bus wire array `[key, label, ...]`; mixes action keys and
-    /// rendered labels, so it stays raw `String`.
+    /// Flat D-Bus wire array `[key, label, ...]`, in config order. Must be
+    /// supplied as key/label pairs; dispatch passes it through unchecked.
     pub actions: Vec<String>,
 }
 
+/// Send one notification over D-Bus and return its new notification id.
+///
+/// Always creates a new notification (`replaces_id` 0) and leaves expiry
+/// to the daemon (`expire_timeout` -1). Inputs are assumed fully rendered
+/// and validated upstream: this function performs no template rendering,
+/// URL/host checking, or action validation. Propagates D-Bus errors.
 pub async fn dispatch_notification(
     dbus: &NotificationsProxy<'_>,
-    spec: RenderedNotification,
+    notification: RenderedNotification,
 ) -> Result<u32> {
     info!("Dispatching over D-Bus...");
 
-    if spec.image_data.is_some() {
+    if notification.image_data.is_some() {
         info!("Image attached to notification");
     } else {
         debug!("No image for notification");
     }
 
+    // Always a new notification (0); expiry is chosen by the daemon (-1).
     let replaces_id: u32 = 0;
-    let timeout: i32 = -1;
+    let expire_timeout: i32 = -1;
 
-    info!(actions = ?spec.actions, "dbus message actions");
+    info!(actions = ?notification.actions, "Dbus message actions");
 
     let result = dbus
         .notify(
-            spec.app_name.as_str(),
+            notification.app_name.as_str(),
             replaces_id,
-            spec.icon.as_str(),
-            spec.title.as_str(),
-            spec.body.as_str(),
-            spec.actions,
+            notification.icon.as_str(),
+            notification.title.as_str(),
+            notification.body.as_str(),
+            notification.actions,
             NotifyHints {
-                image_data: spec.image_data,
+                image_data: notification.image_data,
             },
-            timeout,
+            expire_timeout,
         )
         .await?;
 
     Ok(result)
 }
 
+/// Hints sent with `Notify`. Only `image-data` is populated by this
+/// crate; other hint keys are not sent.
 #[derive(SerializeDict, DeserializeDict, Type, Default)]
 #[zvariant(signature = "dict")]
 pub struct NotifyHints {
@@ -72,30 +91,29 @@ pub struct NotifyHints {
     image_data: Option<ImageData>,
 }
 
-// Exits permanently if the signal stream ends or errors; no reconnection is
-// attempted. This is acceptable because the session bus is highly stable and
-// the daemon runs as a user service that dies with the session.
-//
-/// Publishes a message to the broker. The production implementation wraps
-/// `rumqttc::AsyncClient`; tests substitute a recording fake.
+/// Publishes a message to the broker through an implementation-supplied
+/// transport. The production implementation is `rumqttc::AsyncClient`
+/// itself (QoS 0, unretained, enqueue-only; see the `impl` below); tests
+/// substitute a recording fake. Errors from the underlying publish call
+/// propagate to the caller.
 pub trait MqttPublisher {
     async fn publish(&self, topic: &str, payload: &[u8]) -> Result<()>;
 }
 
 impl MqttPublisher for AsyncClient {
     async fn publish(&self, topic: &str, payload: &[u8]) -> Result<()> {
-        // QoS 0, not retained: a click is a one-shot, best-effort intent.
-        // `AsyncClient::publish` only enqueues the request into the
-        // bounded channel consumed by the event-loop task; it does not
-        // wait for a broker acknowledgement, so awaiting it inline is
-        // safe under QoS 0.
+        // Enqueue-only: `AsyncClient::publish` returns once the request is
+        // queued for the event-loop task, not on broker acknowledgement.
+        // Published QoS 0, unretained.
         AsyncClient::publish(self, topic, QoS::AtMostOnce, false, payload.to_vec())
             .await
             .context("failed to publish mqtt action")
     }
 }
 
-/// Send a validated MQTT action through the given publisher.
+/// Publish an already-validated action through `publisher`, forwarding
+/// its topic and payload bytes unchanged. Publisher errors propagate;
+/// no re-validation or retry happens here.
 async fn publish_mqtt_action<P: MqttPublisher>(
     publisher: &P,
     action: &ExecutableMqttAction,
@@ -105,18 +123,23 @@ async fn publish_mqtt_action<P: MqttPublisher>(
         .await
 }
 
-// Action rendering and validation happen here, at click time: the entry is
-// taken from the registry (payload resolved per its retention policy), the
-// raw action template is rendered against that payload, and any failure
-// (template, URL scheme, URL host allow-list, command validation) is logged
-// and the action dropped. The allow-list and the MQTT publisher are taken
-// by value: this listener is spawned once and moved into its task.
+/// Consume `ActionInvoked` signals and execute the matching action at
+/// click time: take the registry entry (once, before rendering), render
+/// and validate the raw action against the payload substituted by
+/// `take()` under the entry's retention policy, then open a URL, spawn a
+/// command, or publish an MQTT message. Any render, validation, or effect
+/// failure is logged and the click dropped; a consumed entry is not
+/// restored, so a second click finds no entry. Returns `Ok(())` when the
+/// signal stream ends and `Err` if proxy/subscription setup fails; the
+/// caller does not restart it. `env`, `allowlist`, and `publisher` are
+/// taken by value because the listener is spawned once and moved into its
+/// task.
 pub async fn action_invoked_listener<P: MqttPublisher>(
     bus: Arc<Connection>,
     active: Arc<ActiveEvents>,
     env: MessageEnvironment,
     allowlist: AllowedHosts,
-    mqtt: P,
+    publisher: P,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)
         .await
@@ -132,8 +155,8 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
         };
         info!(id = id, action_key = %action_key, "Action invoked");
 
-        // Take removes the entry whether or not the action key resolves,
-        // keeping the same remove-after-processing lifecycle as before.
+        // `take()` removes the entry now, before key lookup, rendering, and
+        // effect execution, so an unknown key or failed render still consumes it.
         let Some(entry) = active.take(id) else {
             warn!(id = id, "no active event found for notification, ignoring");
             continue;
@@ -144,8 +167,9 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
             continue;
         };
 
-        // Render and validate the action against the retained payload; the
-        // command binary itself is never rendered (see Action::to_executable).
+        // Render and validate against `entry.payload`, already substituted by
+        // `take()` under the entry's retention policy. The command binary is a
+        // literal config value; only its arguments are rendered.
         let ctx = minijinja::Value::from(minijinja::value::Serde(&entry.payload));
         let executable = match action.to_executable(&env, &ctx, &allowlist) {
             Ok(executable) => executable,
@@ -168,15 +192,15 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
                     })
                     .ok();
             }
-            ExecutableAction::Mqtt(action) => {
-                publish_mqtt_action(&mqtt, &action)
+            ExecutableAction::Mqtt(mqtt_action) => {
+                publish_mqtt_action(&publisher, &mqtt_action)
                     .await
                     .inspect_err(|err| {
                         warn!(
                             id = id,
                             action_key = %action_key,
-                            topic = %action.topic,
-                            payload_len = action.payload.as_str().len(),
+                            topic = %mqtt_action.topic,
+                            payload_len = mqtt_action.payload.as_str().len(),
                             error = ?err,
                             "failed to publish mqtt action"
                         );
@@ -204,9 +228,10 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
     Ok(())
 }
 
-// Exits permanently if the signal stream ends or errors; no reconnection is
-// attempted. This is acceptable because the session bus is highly stable and
-// the daemon runs as a user service that dies with the session.
+/// Consume `NotificationClosed` signals, removing each registry entry
+/// 2 seconds after its signal arrives (see the delay rationale inline).
+/// Returns `Ok(())` when the signal stream ends and `Err` if
+/// proxy/subscription setup fails; the caller does not restart it.
 pub async fn notification_closed_listener(
     bus: Arc<Connection>,
     active: Arc<ActiveEvents>,
@@ -225,13 +250,13 @@ pub async fn notification_closed_listener(
         };
         debug!(id = id, reason = %reason, "Notification closed");
         // Defer removal to avoid racing with a concurrent ActionInvoked signal
-        // for the same notification id. The action_invoked_listener removes
-        // its entry immediately after processing; this delayed cleanup is a
-        // fallback for cases where no action was invoked.
+        // for the same notification id. `action_invoked_listener` consumes the
+        // entry via `take()` before rendering or executing, so this delayed
+        // `remove()` only does anything when no action was invoked.
         let active = Arc::clone(&active);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if active.take(id).is_some() {
+            if active.remove(id) {
                 debug!(id = id, "Removed action data for notification (delayed)");
             }
         });
@@ -252,6 +277,8 @@ pub trait Notifications {
     #[zbus(signal)]
     fn action_invoked(&self, id: u32, action_key: String);
 
+    /// Send a notification. `summary` is the D-Bus name for the rendered
+    /// notification's title; returns the new notification id.
     async fn notify(
         &self,
         app_name: &str,
