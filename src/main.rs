@@ -25,7 +25,7 @@ use zbus::Connection;
 use crate::{
     active::{ActiveEvent, ActiveEvents, RuleIndex},
     config::{
-        Action, FinalizedConfig, ResolvedMqtt, ResolvedTls, RetainStrategy, Topic,
+        Action, FinalizedConfig, FinalizedTopic, ResolvedMqtt, ResolvedTls, RetainStrategy, Topic,
         load_config_files, resolve_config_paths, validate_tls,
     },
     dbus::{
@@ -68,16 +68,11 @@ struct RollbackRequest {
     event_key: EventKey,
 }
 
-/// A configured topic rule paired with its own runtime event store, built
-/// once at startup from the loaded config (in `topics` order). The pairing
-/// makes each rule's event store explicit instead of relying on index
-/// alignment between parallel arrays.
+/// A load-time-finalized topic definition paired with its own runtime
+/// event store, built once at startup from the loaded config (in `topics`
+/// order).
 struct TopicRuntime {
-    rule: Topic,
-    /// Load-time-resolved icon for the rule; `None` when no usable icon
-    /// was provided. Resolved once at config load; the payload cannot
-    /// influence it.
-    icon: Option<Rendered>,
+    finalized: FinalizedTopic,
     store: EventStore,
 }
 
@@ -89,7 +84,7 @@ struct TopicRuntime {
 struct NotificationContext<'a> {
     bus: &'a Arc<Connection>,
     /// The actual topic on which the message was published.
-    /// In contrast, `runtime.rule.pattern` could be a broad match pattern
+    /// In contrast, `runtime.finalized.rule.pattern` could be a broad match pattern
     /// such as `frigate/#`.
     topic: &'a str,
     payload: &'a [u8],
@@ -183,7 +178,7 @@ fn drain_rollbacks(
                 rt.store.forget(&event_key);
                 debug!(
                     event_key = %event_key,
-                    pattern = rt.rule.pattern.as_str(),
+                    pattern = rt.finalized.rule.pattern.as_str(),
                     "rolled back dedup state"
                 );
             }
@@ -204,7 +199,7 @@ fn select_rule<'a>(
     runtimes
         .iter_mut()
         .enumerate()
-        .find(|(_, rt)| rt.rule.pattern.matches(topic))
+        .find(|(_, rt)| rt.finalized.rule.pattern.matches(topic))
         .map(|(idx, rt)| (RuleIndex::from(idx), rt))
 }
 
@@ -267,7 +262,8 @@ fn handle_payload_input(
     topic: &str,
     payload: &[u8],
 ) -> Result<Option<(serde_json::Value, Option<EventKey>)>> {
-    let TopicRuntime { rule, store, .. } = runtime;
+    let TopicRuntime { finalized, store } = runtime;
+    let rule = &finalized.rule;
 
     // Parse and validate JSON payload
     let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
@@ -430,8 +426,8 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     };
 
     let mut prepared = render_or_rollback(
-        &ctx.runtime.rule,
-        ctx.runtime.icon.as_ref(),
+        &ctx.runtime.finalized.rule,
+        ctx.runtime.finalized.icon.as_ref(),
         ctx.env,
         &json_value,
         ctx.rule_idx,
@@ -761,13 +757,11 @@ async fn main() -> Result<()> {
             .context("Failed to connect to D-Bus session bus")?,
     );
 
-    // Pair each topic rule with its load-time-resolved icon and its own
-    // event store, in config order.
+    // Build one runtime per finalized topic, in config order.
     let mut topic_runtimes: Vec<TopicRuntime> = topics
         .into_iter()
         .map(|finalized| TopicRuntime {
-            rule: finalized.rule,
-            icon: finalized.icon,
+            finalized,
             store: EventStore::default(),
         })
         .collect();
@@ -775,7 +769,9 @@ async fn main() -> Result<()> {
     // Set up MQTT
     let (client, mut event_loop) = setup_mqtt(
         &mqtt,
-        topic_runtimes.iter().map(|rt| rt.rule.pattern.as_str()),
+        topic_runtimes
+            .iter()
+            .map(|rt| rt.finalized.rule.pattern.as_str()),
     )
     .await?;
 
@@ -827,19 +823,25 @@ async fn main() -> Result<()> {
                             // QoS 0 (AtMostOnce): deliberate — stale notifications
                             // are worse than no notification after a reconnect.
                             match mqtt_client
-                                .subscribe(rt.rule.pattern.as_str().to_string(), QoS::AtMostOnce)
+                                .subscribe(
+                                    rt.finalized.rule.pattern.as_str().to_string(),
+                                    QoS::AtMostOnce,
+                                )
                                 .await
                             {
                                 Err(e) => {
                                     error!(
-                                        pattern = rt.rule.pattern.as_str(),
+                                        pattern = rt.finalized.rule.pattern.as_str(),
                                         error = %e,
                                         "Failed to re-subscribe"
                                     );
                                     all_ok = false;
                                 }
                                 Ok(_) => {
-                                    info!(pattern = rt.rule.pattern.as_str(), "Re-subscribed")
+                                    info!(
+                                        pattern = rt.finalized.rule.pattern.as_str(),
+                                        "Re-subscribed"
+                                    )
                                 }
                             }
                         }
@@ -999,8 +1001,7 @@ mod tests {
 
     fn runtime(rule: Topic) -> TopicRuntime {
         TopicRuntime {
-            rule,
-            icon: None,
+            finalized: FinalizedTopic { rule, icon: None },
             store: EventStore::default(),
         }
     }
@@ -1038,7 +1039,7 @@ mod tests {
             // wins, and the returned index identifies the rule.
             let (idx, selected) = select_rule(&mut runtimes, "cam/1").expect("should match");
             assert_eq!(idx, RuleIndex::from(0));
-            assert_eq!(selected.rule.pattern.as_str(), "cam/#");
+            assert_eq!(selected.finalized.rule.pattern.as_str(), "cam/#");
         }
     }
 
@@ -1605,8 +1606,13 @@ mod tests {
                 ignore: Default::default(),
             });
             let payload = json!({"name": "front", "count": 3});
-            let prepared =
-                render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload).unwrap();
+            let prepared = render_notification(
+                &rt.finalized.rule,
+                rt.finalized.icon.as_ref(),
+                &test_env(),
+                &payload,
+            )
+            .unwrap();
             assert_eq!(prepared.spec.title.as_str(), "front");
             assert_eq!(prepared.spec.body.as_str(), "detected 3");
             assert!(prepared.image_url.is_none());
@@ -1629,10 +1635,15 @@ mod tests {
                 retain: None,
                 ignore: Default::default(),
             });
-            rt.icon = Some(Rendered::literal("video-camera"));
+            rt.finalized.icon = Some(Rendered::literal("video-camera"));
             let payload = json!({"name": "front"});
-            let prepared =
-                render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload).unwrap();
+            let prepared = render_notification(
+                &rt.finalized.rule,
+                rt.finalized.icon.as_ref(),
+                &test_env(),
+                &payload,
+            )
+            .unwrap();
             assert_eq!(
                 prepared.spec.icon.as_ref().map(Rendered::as_str),
                 Some("video-camera")
@@ -1663,7 +1674,12 @@ mod tests {
                 ignore: Default::default(),
             });
             let payload = json!({});
-            let result = render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload);
+            let result = render_notification(
+                &rt.finalized.rule,
+                rt.finalized.icon.as_ref(),
+                &test_env(),
+                &payload,
+            );
             assert!(
                 result.is_err(),
                 "read() must not be callable in the message environment"
@@ -1691,8 +1707,13 @@ mod tests {
                 ignore: Default::default(),
             });
             let payload = json!({"id": "42"});
-            let prepared =
-                render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload).unwrap();
+            let prepared = render_notification(
+                &rt.finalized.rule,
+                rt.finalized.icon.as_ref(),
+                &test_env(),
+                &payload,
+            )
+            .unwrap();
             assert_eq!(
                 prepared.spec.actions,
                 vec!["action_0".to_string(), "Open".to_string()]
@@ -1734,8 +1755,13 @@ mod tests {
                 ignore: Default::default(),
             });
             let payload = json!({});
-            let prepared = render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload)
-                .expect("dispatch-time rendering should not fail on action templates");
+            let prepared = render_notification(
+                &rt.finalized.rule,
+                rt.finalized.icon.as_ref(),
+                &test_env(),
+                &payload,
+            )
+            .expect("dispatch-time rendering should not fail on action templates");
             assert!(prepared.actions.contains_key("action_0"));
         }
     }
@@ -1875,8 +1901,8 @@ mod tests {
             // Render failure requests rollback for the committed key.
             let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
             let result = render_or_rollback(
-                &rt.rule,
-                rt.icon.as_ref(),
+                &rt.finalized.rule,
+                rt.finalized.icon.as_ref(),
                 &test_env(),
                 &json_value,
                 RuleIndex::from(0),
