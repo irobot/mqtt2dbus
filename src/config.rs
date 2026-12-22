@@ -457,13 +457,21 @@ pub struct FinalizedConfig {
     pub allowed_hosts: Option<AllowedHosts>,
 }
 
-/// A topic rule after load-time finalization: the rule itself plus its
-/// icon, resolved through the load-time environment. The icon is the only
-/// topic field rendered at load time; all other fields are rendered per
-/// message, at click time, or never rendered.
+/// A topic rule after load-time finalization: the rule itself plus the
+/// values resolved through the load-time environment. Fields on `rule`
+/// remain templates for per-message or click-time rendering (or are never
+/// rendered); the load-time-resolved values live in [`Resolved`].
 #[derive(Debug)]
 pub struct FinalizedTopic {
     pub rule: Topic,
+    pub resolved: Resolved,
+}
+
+/// Values rendered once at config load time through the load-time
+/// environment, with no payload context. As opposed to the templates on
+/// [`FinalizedTopic::rule`], which render per message or at click time.
+#[derive(Debug)]
+pub struct Resolved {
     /// `None` when no usable icon was provided: the field is unset or
     /// rendered to empty (daemon default).
     pub icon: Option<Rendered>,
@@ -568,7 +576,10 @@ impl Config {
                     }
                     None => None,
                 };
-                Ok(FinalizedTopic { rule: topic, icon })
+                Ok(FinalizedTopic {
+                    rule: topic,
+                    resolved: Resolved { icon },
+                })
             })
             .collect::<Result<Vec<FinalizedTopic>>>()?;
 
@@ -2427,7 +2438,7 @@ navigate = "https://example.com""#,
             assert_eq!(topic.rule.pattern.as_str(), "frigate/events");
             assert_eq!(topic.rule.title, tpl("Front door event"));
             assert_eq!(topic.rule.body, tpl("Someone is at the front door"));
-            assert!(topic.icon.is_none());
+            assert!(topic.resolved.icon.is_none());
             assert!(topic.rule.image.is_none());
             assert!(topic.rule.actions.is_empty());
             Ok(())
@@ -3822,7 +3833,11 @@ navigate = "https://example.com""#,
             let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
             assert_eq!(
-                config.topics[0].icon.as_ref().map(Rendered::as_str),
+                config.topics[0]
+                    .resolved
+                    .icon
+                    .as_ref()
+                    .map(Rendered::as_str),
                 Some("mail-send")
             );
             Ok(())
@@ -3850,7 +3865,7 @@ navigate = "https://example.com""#,
             let env = test_env(&[]);
             let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-            assert!(config.topics[0].icon.is_none());
+            assert!(config.topics[0].resolved.icon.is_none());
 
             // Property access on an undefined payload variable is a hard
             // render error at load time, unlike the bare variable above.
@@ -3891,7 +3906,7 @@ navigate = "https://example.com""#,
             );
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
-            assert!(config.topics[0].icon.is_none());
+            assert!(config.topics[0].resolved.icon.is_none());
             Ok(())
         }
     }
