@@ -427,7 +427,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
 
     let mut prepared = render_or_rollback(
         &ctx.runtime.finalized.rule,
-        ctx.runtime.finalized.icon.as_ref(),
+        ctx.runtime.finalized.resolved.icon.as_ref(),
         ctx.env,
         &json_value,
         ctx.rule_idx,
@@ -951,6 +951,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Resolved;
     use serde_json::json;
 
     #[test]
@@ -1001,7 +1002,10 @@ mod tests {
 
     fn runtime(rule: Topic) -> TopicRuntime {
         TopicRuntime {
-            finalized: FinalizedTopic { rule, icon: None },
+            finalized: FinalizedTopic {
+                rule,
+                resolved: Resolved { icon: None },
+            },
             store: EventStore::default(),
         }
     }
@@ -1608,7 +1612,7 @@ mod tests {
             let payload = json!({"name": "front", "count": 3});
             let prepared = render_notification(
                 &rt.finalized.rule,
-                rt.finalized.icon.as_ref(),
+                rt.finalized.resolved.icon.as_ref(),
                 &test_env(),
                 &payload,
             )
@@ -1635,11 +1639,11 @@ mod tests {
                 retain: None,
                 ignore: Default::default(),
             });
-            rt.finalized.icon = Some(Rendered::literal("video-camera"));
+            rt.finalized.resolved.icon = Some(Rendered::literal("video-camera"));
             let payload = json!({"name": "front"});
             let prepared = render_notification(
                 &rt.finalized.rule,
-                rt.finalized.icon.as_ref(),
+                rt.finalized.resolved.icon.as_ref(),
                 &test_env(),
                 &payload,
             )
@@ -1676,7 +1680,7 @@ mod tests {
             let payload = json!({});
             let result = render_notification(
                 &rt.finalized.rule,
-                rt.finalized.icon.as_ref(),
+                rt.finalized.resolved.icon.as_ref(),
                 &test_env(),
                 &payload,
             );
@@ -1709,7 +1713,7 @@ mod tests {
             let payload = json!({"id": "42"});
             let prepared = render_notification(
                 &rt.finalized.rule,
-                rt.finalized.icon.as_ref(),
+                rt.finalized.resolved.icon.as_ref(),
                 &test_env(),
                 &payload,
             )
@@ -1757,7 +1761,7 @@ mod tests {
             let payload = json!({});
             let prepared = render_notification(
                 &rt.finalized.rule,
-                rt.finalized.icon.as_ref(),
+                rt.finalized.resolved.icon.as_ref(),
                 &test_env(),
                 &payload,
             )
@@ -1902,7 +1906,7 @@ mod tests {
             let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
             let result = render_or_rollback(
                 &rt.finalized.rule,
-                rt.finalized.icon.as_ref(),
+                rt.finalized.resolved.icon.as_ref(),
                 &test_env(),
                 &json_value,
                 RuleIndex::from(0),
