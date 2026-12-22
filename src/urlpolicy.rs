@@ -1,18 +1,22 @@
 //! Config-level URL host allow-list.
 //!
-//! Restricts which hosts the daemon may fetch images from and which hosts
-//! action URLs may target. Matching is exact-host and case-insensitive:
-//! entries are compared against [`Url::host_str()`], never the raw URL
-//! string, so userinfo trickery like `http://example.com@evil.com/` matches
-//! against the real host (`evil.com`), not the spoofed prefix.
+//! This module checks hosts only: it does not validate URL schemes,
+//! ports, paths, userinfo, or fragments. It is used before fetching
+//! images and before opening action URLs.
 //!
-//! Entries are [`HostTemplate`]s — minijinja templates expanded at config
-//! load time through the load-time environment (the same factory that
-//! renders settings values and MQTT connection fields; payload values
-//! never influence them). Each rendered value must be a bare hostname:
-//! no schemes, ports, paths, or wildcards (validated post-render, since
-//! templates can only be checked once expanded). An empty list imposes
-//! no restriction.
+//! Matching is exact-host and case-insensitive against
+//! [`Url::host_str()`], never the raw URL string, so
+//! `http://example.com@evil.com/` is checked against `evil.com`,
+//! not the userinfo prefix `example.com`.
+//!
+//! Entries are [`HostTemplate`]s — minijinja templates expanded at
+//! config load time through the load-time environment, with no
+//! message context. Each rendered value must be a bare hostname:
+//! non-empty, with no scheme, port, wildcard, path, query, userinfo,
+//! fragment, percent-encoding, backslash, or whitespace. The only
+//! `:`-containing values are bare IPv6 addresses such as `::1`.
+//! Validation happens after rendering. An empty [`AllowedHosts`]
+//! imposes no restriction, subject to `check_url` requiring a host.
 
 use std::collections::BTreeSet;
 
@@ -24,35 +28,37 @@ use url::Url;
 use crate::render::LoadEnvironment;
 use crate::template::{Rendered, Template};
 
-/// Characters that never appear in a valid bare-host entry: wildcard,
-/// query/path separators, userinfo separator, fragment separator, backslash,
-/// and percent-encoding introducer. `:` is handled separately: it is only
-/// allowed inside a bare IPv6 address (e.g. `::1`), never as a port
-/// separator.
-const FORBIDDEN_CHARS: &[char] = &['*', '?', '/', '@', '#', '\\', '%'];
+/// Characters that never appear in a valid bare hostname: `*`
+/// (wildcard), `?` (query separator), `/` (path separator), `@`
+/// (userinfo separator), `#` (fragment separator), `\` (backslash),
+/// and `%` (percent-encoding introducer). `:` is handled separately:
+/// it is only allowed inside a bare IPv6 address (e.g. `::1`),
+/// never as a port separator.
+const FORBIDDEN_BARE_HOST_CHARS: &[char] = &['*', '?', '/', '@', '#', '\\', '%'];
 
 /// Config-side allow-list entry: a minijinja template string.
-/// Serde-transparent; the inner Template is private and
-/// [`HostTemplate::render`] is the only way out, and it applies the
-/// bare-hostname validation.
+/// Deserializing a `HostTemplate` does not render or validate it;
+/// use [`HostTemplate::render`] to obtain a validated
+/// [`RenderedHost`]. [`HostTemplate::new`] likewise creates an
+/// unvalidated entry.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct HostTemplate(Template);
 
 impl HostTemplate {
-    // Construction API for tests and non-serde callers; production entries
-    // arrive through deserialization.
+    /// Construct an unvalidated `HostTemplate` from a template string.
+    /// Intended for tests; production entries deserialize from config
+    /// and are validated only by `render`.
     #[allow(dead_code)]
     pub fn new(t: Template) -> Self {
         Self(t)
     }
 
-    /// Render this entry through `env` (config-load-time environment:
-    /// `env()` and `read()` available) and validate the result as a bare
-    /// hostname. This is the single validation point for allow-list
-    /// entries: templates cannot be validated before rendering, so the
-    /// bare-hostname rule is enforced here, post-render. Failures abort
-    /// config load.
+    /// Render through `env` (config-load-time environment, so `env()`
+    /// and `read()` are available) with no message context, and
+    /// validate the result as a bare hostname. Returns the lowercased
+    /// [`RenderedHost`] on success and `Err` on render or validation
+    /// failure; `from_templates` propagates that `Err`.
     pub fn render(&self, env: &LoadEnvironment) -> Result<RenderedHost> {
         let template = self.0.as_str();
         let rendered = env
@@ -64,28 +70,34 @@ impl HostTemplate {
     }
 }
 
-/// A validated, normalized (lowercased) allow-list host. Cannot be
-/// constructed outside the [`HostTemplate`] path: the field is private and
-/// there is no other constructor, so every value of this type has passed
-/// the bare-hostname rules in [`HostTemplate::render`].
+/// A lowercased, validated bare hostname obtained only via
+/// [`HostTemplate::render`]; every value has passed the
+/// bare-hostname validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedHost(Rendered);
 
 impl RenderedHost {
+    /// Return the validated, lowercased bare hostname.
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
 
-/// A validated set of allowed URL hosts. Empty means "no restriction".
+/// A validated set of allowed URL hosts, lowercased and
+/// deduplicated. Immutable after construction, via
+/// [`AllowedHosts::from_templates`] or `Default`. `Default` is the
+/// empty set, which imposes no restriction — it is not a deny-all
+/// list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowedHosts {
     hosts: BTreeSet<String>,
 }
 
 impl AllowedHosts {
-    /// Render and validate every entry template, in order. Any render or
-    /// validation failure aborts config load.
+    /// Render and validate each entry, returning `Err` on the first
+    /// failure (later entries are not attempted). Entries are
+    /// lowercased and deduplicated; empty input yields the empty,
+    /// allow-all set.
     pub fn from_templates(templates: Vec<HostTemplate>, env: &LoadEnvironment) -> Result<Self> {
         let mut hosts = BTreeSet::new();
         for template in &templates {
@@ -94,14 +106,25 @@ impl AllowedHosts {
         Ok(Self { hosts })
     }
 
-    /// Whether the list imposes no restriction.
+    /// Whether this is the empty, allow-all set. An empty set imposes
+    /// no restriction; it is not a deny-all list.
+    #[allow(dead_code)]
+    pub fn is_allow_all(&self) -> bool {
+        self.hosts.is_empty()
+    }
+
+    /// Whether the set is empty. An empty set is allow-all; see
+    /// [`AllowedHosts::is_allow_all`].
     pub fn is_empty(&self) -> bool {
         self.hosts.is_empty()
     }
 
-    /// Check a parsed URL's host against the allow-list. Always compares
-    /// `host_str()` (the real target host), never the raw URL string. An
-    /// empty list allows every URL.
+    /// Return `Ok(())` iff `url.host_str()` names an allowed host
+    /// (exact, case-insensitive; IPv6 brackets stripped before
+    /// comparison). Returns `Err` if the URL has no host or the host
+    /// is not allowed. An empty list allows every URL that has a host.
+    /// Only the host is checked; scheme, port, path, and userinfo are
+    /// not validated here.
     pub fn check_url(&self, url: &Url) -> Result<()> {
         let Some(host) = url.host_str() else {
             bail!("URL '{}' has no host", url.as_str());
@@ -117,8 +140,11 @@ impl AllowedHosts {
         self.check_host(host)
     }
 
-    /// Check a bare host against the allow-list (case-insensitive exact
-    /// match; no subdomain matching). An empty list allows every host.
+    /// Return `Ok(())` iff `host` names an allowed host (exact,
+    /// case-insensitive; no subdomain matching). Does not parse,
+    /// validate, or trim the input — pass an unbracketed bare host,
+    /// as produced by `check_url` after bracket stripping. An empty
+    /// list returns `Ok(())` for any string.
     pub fn check_host(&self, host: &str) -> Result<()> {
         if self.hosts.is_empty() || self.hosts.contains(host.to_lowercase().as_str()) {
             return Ok(());
@@ -129,12 +155,14 @@ impl AllowedHosts {
 
 /// Validate a rendered allow-list entry and return its lowercased form.
 ///
-/// Rendered values must be bare hostnames: non-empty, without scheme, port,
-/// wildcard, path, userinfo, fragment, percent-encoding, or whitespace.
-/// The only values containing `:` are bare IPv6 addresses; bracketed
-/// forms (`[::1]`) are rejected — the accepted form is the unbracketed
-/// address (`::1`), which [`AllowedHosts::check_url`] compares against the
-/// bracketed serialization the url crate produces for IPv6 hosts.
+/// Rendered values must be bare hostnames: non-empty, without scheme,
+/// port, wildcard, path, query, userinfo, fragment, percent-encoding,
+/// backslash, or whitespace. The only values containing `:` are bare
+/// IPv6 addresses; bracketed forms (`[::1]`) are rejected — the
+/// accepted form is the unbracketed address (`::1`), which
+/// [`AllowedHosts::check_url`] compares against after stripping the
+/// brackets from the bracketed serialization the url crate produces
+/// for IPv6 hosts.
 fn validate_host(entry: &str) -> Result<String> {
     if entry.is_empty() {
         bail!("allowed_hosts entry must not be empty");
@@ -154,16 +182,19 @@ fn validate_host(entry: &str) -> Result<String> {
              only bare IPv6 addresses may contain ':'"
         );
     }
-    if entry.chars().any(|c| FORBIDDEN_CHARS.contains(&c)) {
+    if entry
+        .chars()
+        .any(|c| FORBIDDEN_BARE_HOST_CHARS.contains(&c))
+    {
         bail!(
             "allowed_hosts entry '{entry}' is not a bare hostname: \
              schemes, ports, wildcards, paths, userinfo, and fragments are not allowed"
         );
     }
     let lowered = entry.to_lowercase();
-    // Sanity-parse as a URL host: catches garbage the character rules miss
-    // (e.g. an empty or malformed host after normalization) and naturally
-    // compares IPv6 addresses without brackets.
+    // Round-trip through Url::parse and require the parsed host to
+    // equal the lowercased entry, rejecting hosts that pass the
+    // character checks but are not valid URL hosts.
     let parsed = Url::parse(&format!("http://{entry}"))
         .map_err(|_| anyhow::anyhow!("allowed_hosts entry '{entry}' is not a valid host"))?;
     if parsed.host_str() != Some(lowered.as_str()) {
@@ -187,7 +218,7 @@ mod tests {
         LoadEnvironment::from_environment(Environment::new())
     }
 
-    fn allowlist(entries: &[&str]) -> AllowedHosts {
+    fn allow_list(entries: &[&str]) -> AllowedHosts {
         let templates = entries.iter().map(|e| host_template(e)).collect();
         AllowedHosts::from_templates(templates, &test_load_env())
             .expect("test allow-list should render and validate")
@@ -202,32 +233,32 @@ mod tests {
 
         #[test]
         fn exact_match_allowed() {
-            let list = allowlist(&["example.com"]);
+            let list = allow_list(&["example.com"]);
             assert!(list.check_url(&url("http://example.com/path")).is_ok());
         }
 
         #[test]
         fn entry_case_insensitive() {
-            let list = allowlist(&["Example.COM"]);
+            let list = allow_list(&["Example.COM"]);
             assert!(list.check_url(&url("http://example.com")).is_ok());
         }
 
         #[test]
         fn url_case_insensitive() {
-            let list = allowlist(&["example.com"]);
+            let list = allow_list(&["example.com"]);
             assert!(list.check_url(&url("http://EXAMPLE.com")).is_ok());
         }
 
         #[test]
         fn mismatch_rejected() {
-            let list = allowlist(&["example.com"]);
+            let list = allow_list(&["example.com"]);
             let err = list.check_url(&url("http://evil.com")).unwrap_err();
             assert!(err.to_string().contains("evil.com"), "got: {err}");
         }
 
         #[test]
         fn subdomain_does_not_match_parent() {
-            let list = allowlist(&["example.com"]);
+            let list = allow_list(&["example.com"]);
             assert!(list.check_url(&url("http://a.example.com")).is_err());
         }
 
@@ -235,6 +266,7 @@ mod tests {
         fn empty_list_allows_all() {
             let list = AllowedHosts::default();
             assert!(list.is_empty());
+            assert!(list.is_allow_all());
             assert!(list.check_url(&url("http://anything.example/")).is_ok());
             assert!(list.check_url(&url("http://169.254.169.254/")).is_ok());
         }
@@ -243,7 +275,7 @@ mod tests {
         fn userinfo_matches_real_host_not_spoofed_prefix() {
             // http://example.com@evil.com/ has host_str() == "evil.com";
             // allowing example.com must not permit this URL.
-            let list = allowlist(&["example.com"]);
+            let list = allow_list(&["example.com"]);
             assert!(
                 list.check_url(&url("http://example.com@evil.com/"))
                     .is_err()
@@ -253,7 +285,7 @@ mod tests {
         #[test]
         fn ipv6_unbracketed_accepted_bracketed_rejected() {
             assert!(
-                allowlist(&["::1"])
+                allow_list(&["::1"])
                     .check_url(&url("http://[::1]/x"))
                     .is_ok()
             );
@@ -347,7 +379,7 @@ mod tests {
 
         #[test]
         fn rejects_bracketed_ipv6() {
-            // Bracketed form contains ':' and is rejected; ::1 is the form.
+            // Bracketed `[::1]` is rejected; unbracketed `::1` is the accepted form.
             assert!(validate_host("[::1]").is_err());
             assert_eq!(validate_host("::1").unwrap(), "::1");
         }

@@ -1,3 +1,10 @@
+//! Configuration loading for mqtt2dbus.
+//!
+//! Pipeline: raw `Config` -> per-file `finalize` -> `FinalizedConfig`
+//! (merged across files) -> CLI overrides + `validate_tls` -> `resolve`
+//! -> `ResolvedMqtt`. Values rendered at load time are finalized through
+//! minijinja; per-message and click-time rendering stay as `Template`s.
+
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use minijinja::Value;
@@ -46,7 +53,7 @@ pub struct Cli {
     #[arg(long = "mqtt-password-file", conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
 
-    /// Path to CA certificate file for TLS (PEM). Enables TLS when set.
+    /// Path to CA certificate file for TLS (PEM). Any TLS flag enables TLS when set.
     #[arg(long = "tls-ca-cert")]
     pub tls_ca_cert: Option<PathBuf>,
 
@@ -71,6 +78,7 @@ pub struct Cli {
     pub tls_pkcs12_password: Option<String>,
 }
 
+/// Raw MQTT settings from a config file, before load-time finalization.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MqttSettings {
@@ -82,6 +90,7 @@ pub struct MqttSettings {
     pub tls: Option<TlsSettings>,
 }
 
+/// Raw TLS settings from a config file, before load-time finalization.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct TlsSettings {
@@ -102,8 +111,10 @@ pub struct TlsSettings {
 }
 
 impl TlsSettings {
-    /// Consume into the post-render shape; `pkcs12_password` is rendered
-    /// through minijinja. File paths pass through unchanged.
+    /// Consume into the finalized shape; `pkcs12_password` is rendered
+    /// through minijinja. File paths pass through unchanged. Rendered
+    /// with an undefined context (no payload or settings); any render
+    /// failure aborts.
     fn finalize(self, env: &LoadEnvironment) -> Result<RenderedTls> {
         #[cfg(feature = "native-tls")]
         let pkcs12_password = match self.pkcs12_password {
@@ -130,8 +141,10 @@ impl TlsSettings {
 }
 
 impl MqttSettings {
-    /// Consume into the post-render shape; connection string fields
+    /// Consume into the finalized shape; connection string fields
     /// (`host`, `username`, `password`) are rendered through minijinja.
+    /// Rendered with an undefined context (no payload or settings); any
+    /// render failure aborts with a `failed to render mqtt ...` context.
     fn finalize(self, env: &LoadEnvironment) -> Result<RenderedMqtt> {
         let host = self
             .host
@@ -168,8 +181,9 @@ impl MqttSettings {
     }
 }
 
-/// MQTT settings after template rendering, before CLI overrides, merge,
-/// validation, and defaulting.
+/// MQTT settings after per-file template rendering, before merging
+/// across files, CLI overrides, [`validate_tls`], and [`Self::resolve`]
+/// defaulting.
 #[derive(Default)]
 pub struct RenderedMqtt {
     pub host: Option<Rendered>,
@@ -198,7 +212,9 @@ impl fmt::Debug for RenderedMqtt {
 }
 
 impl RenderedMqtt {
-    /// Merge `other` into self. Fields present in `other` override self.
+    /// Merge `other` (consumed) into self. Fields present in `other`
+    /// override self. When both sides carry a TLS section, it is merged
+    /// per field via [`RenderedTls::merge_from`] rather than replaced.
     pub fn merge_from(&mut self, other: Self) {
         self.host = other.host.or_else(|| self.host.take());
         self.port = other.port.or(self.port);
@@ -211,7 +227,13 @@ impl RenderedMqtt {
         }
     }
 
-    /// Resolve to concrete values, applying defaults for unset fields.
+    /// Resolve to concrete connection parameters, consuming `self`.
+    /// Defaults: unset `host` becomes `Rendered::EMPTY` (callers must
+    /// reject empty hosts), unset `port` becomes 8883 when TLS is
+    /// present, else 1883. Returns `Err` only when TLS is present but
+    /// `ca_cert` is unset. An unpaired `cert`/`key` or
+    /// `pkcs12`/`pkcs12_password` half is silently dropped here --
+    /// pairing is enforced separately by [`validate_tls`].
     pub fn resolve(self) -> Result<ResolvedMqtt> {
         let tls = match self.tls {
             Some(t) => {
@@ -237,7 +259,6 @@ impl RenderedMqtt {
             None => None,
         };
 
-        // Default port to 8883 when TLS is active and no explicit port was given.
         let default_port = if tls.is_some() {
             DEFAULT_TLS_PORT
         } else {
@@ -254,22 +275,22 @@ impl RenderedMqtt {
     }
 }
 
-/// TLS settings after template rendering (`pkcs12_password` resolved);
+/// Finalized TLS settings (`pkcs12_password` rendered at load time);
 /// structural validation runs on this shape.
 #[derive(Default)]
 pub struct RenderedTls {
-    /// CA certificate file (PEM). Required when TLS is enabled.
+    /// As in `TlsSettings::ca_cert`; the path passes through unchanged.
     pub ca_cert: Option<PathBuf>,
-    /// Client certificate chain (PEM). rustls backend only.
+    /// As in `TlsSettings::cert`; the path passes through unchanged.
     #[cfg(feature = "rustls")]
     pub cert: Option<PathBuf>,
-    /// Client private key (PEM). rustls backend only; must pair with `cert`.
+    /// As in `TlsSettings::key`; the path passes through unchanged.
     #[cfg(feature = "rustls")]
     pub key: Option<PathBuf>,
-    /// PKCS12 identity file (DER). native-tls backend only.
+    /// As in `TlsSettings::pkcs12`; the path passes through unchanged.
     #[cfg(feature = "native-tls")]
     pub pkcs12: Option<PathBuf>,
-    /// Password for the PKCS12 file, rendered at load time.
+    /// As in `TlsSettings::pkcs12_password`, after load-time rendering.
     #[cfg(feature = "native-tls")]
     pub pkcs12_password: Option<Rendered>,
 }
@@ -297,7 +318,7 @@ impl fmt::Debug for RenderedTls {
 }
 
 impl RenderedTls {
-    /// Merge `other` into self. Fields present in `other` override self.
+    /// Merge `other` (consumed) into self. Fields present in `other` override self.
     pub fn merge_from(&mut self, other: Self) {
         self.ca_cert = other.ca_cert.or_else(|| self.ca_cert.take());
         #[cfg(feature = "rustls")]
@@ -315,7 +336,7 @@ impl RenderedTls {
     }
 }
 
-/// Concrete MQTT connection parameters after merging and defaulting.
+/// Resolved MQTT connection parameters after merging, CLI overrides, and defaulting.
 pub struct ResolvedMqtt {
     pub host: Rendered,
     pub port: Port,
@@ -346,8 +367,10 @@ impl fmt::Debug for ResolvedMqtt {
 /// file contents are read at connect time in `setup_mqtt()`.
 pub struct ResolvedTls {
     pub ca_cert: PathBuf,
+    /// `(certificate path, private-key path)` -- order is significant.
     #[cfg(feature = "rustls")]
     pub client_auth: Option<(PathBuf, PathBuf)>,
+    /// `(PKCS12 file path, rendered password)` -- order is significant.
     #[cfg(feature = "native-tls")]
     pub pkcs12_identity: Option<(PathBuf, Rendered)>,
 }
@@ -375,7 +398,7 @@ impl fmt::Debug for ResolvedTls {
 }
 
 /// Validate structural constraints on TLS settings.
-/// Called post-merge (after all config files and CLI overrides are applied).
+/// Called after merging all config files and applying CLI overrides.
 pub fn validate_tls(tls: &RenderedTls) -> Result<()> {
     if tls.ca_cert.is_none() {
         bail!("[mqtt.tls] requires 'ca_cert' (path to a CA certificate PEM file)");
@@ -419,11 +442,13 @@ pub struct Config {
     pub allowed_hosts: Option<Vec<HostTemplate>>,
 }
 
-/// The post-finalize merge unit: [`Config::finalize`] output, merged across
+/// Finalized merge unit: [`Config::finalize_file`] output, merged across
 /// config files by [`FinalizedConfig::merge_from`]. `settings` values and
-/// MQTT connection fields are rendered; each topic carries its icon,
-/// resolved at load time. All other per-message topic fields still carry
-/// [`Template`]s, rendered per message.
+/// MQTT connection fields are rendered at load time; each topic carries
+/// its icon, resolved at load time. All other topic fields are left
+/// as-is: `Template`s for per-message or click-time rendering, plus
+/// literal/typed fields (`command`, publish `topic`, `DottedPath`s)
+/// that are never rendered.
 #[derive(Debug, Default)]
 pub struct FinalizedConfig {
     pub settings: HashMap<String, serde_json::Value>,
@@ -434,7 +459,8 @@ pub struct FinalizedConfig {
 
 /// A topic rule after load-time finalization: the rule itself plus its
 /// icon, resolved through the load-time environment. The icon is the only
-/// topic field not rendered per message.
+/// topic field rendered at load time; all other fields are rendered per
+/// message, at click time, or never rendered.
 #[derive(Debug)]
 pub struct FinalizedTopic {
     pub rule: Topic,
@@ -443,7 +469,7 @@ pub struct FinalizedTopic {
 }
 
 impl FinalizedConfig {
-    /// Merge another (later) finalized config into self.
+    /// Merge another (later) finalized config into self (consumed).
     /// - settings: union (later wins on key conflict)
     /// - topics: append
     /// - mqtt: per-field override
@@ -459,8 +485,16 @@ impl FinalizedConfig {
 }
 
 impl Config {
-    fn finalize(self, env: &LoadEnvironment) -> Result<FinalizedConfig> {
-        // Validate topic patterns and event key/renotify/retain fields at load time.
+    /// Validate and render one raw config file into its `FinalizedConfig`
+    /// merge unit. Validates topic patterns, event-key / `renotify_on` /
+    /// `retain` / `ignore` fields, and MQTT publish topics; renders only
+    /// string `settings` values, MQTT connection fields (with a
+    /// `Value::UNDEFINED` context), `allowed_hosts` entries, and each
+    /// topic's icon through the load-time environment. All other topic
+    /// fields stay as `Template`s for per-message or click-time rendering.
+    /// Any validation or render failure aborts with field context; nothing
+    /// is partially finalized.
+    fn finalize_file(self, env: &LoadEnvironment) -> Result<FinalizedConfig> {
         for topic in &self.topics {
             validate_topic_pattern(&topic.pattern)?;
             validate_topic_event_fields(topic)?;
@@ -476,8 +510,6 @@ impl Config {
             }
         }
 
-        // Render settings values through minijinja (resolves {{ env('VAR') }}).
-        // Only string variants are rendered; non-string values pass through unchanged.
         let mut settings = self.settings;
         for (key, value) in settings.iter_mut() {
             if let serde_json::Value::String(s) = value {
@@ -498,12 +530,10 @@ impl Config {
             }
         }
 
-        // Render mqtt connection fields through minijinja.
         let mqtt = self.mqtt.finalize(env)?;
 
-        // allowed_hosts entries are minijinja templates expanded through the
-        // same load-time environment; each rendered value must be a bare
-        // hostname (validated post-render, aborting load on failure).
+        // allowed_hosts entries are expanded through the load-time
+        // environment; each rendered value must be a bare hostname.
         let allowed_hosts = self
             .allowed_hosts
             .map(|templates| {
@@ -512,10 +542,8 @@ impl Config {
             })
             .transpose()?;
 
-        // Render each topic's icon through the load-time environment. The
-        // payload is not in scope here, so an MQTT message can never
-        // influence the icon (which daemons interpret as a theme name or a
-        // file URI).
+        // The payload is not in scope here, so an MQTT message can never
+        // influence the icon (interpreted as a theme name or a file URI).
         let topics = self
             .topics
             .into_iter()
@@ -556,6 +584,8 @@ macro_rules! action_variants {
         $(, ($key:literal, $field:ident, $variant:ident, $payload:ty))*
         $(,)?
     ) => {
+        /// Config-side action: `navigate`, `exec`, or `publish`, exactly
+        /// one per `LabeledAction`.
         #[derive(Clone, Debug, Deserialize)]
         pub enum Action {
             #[serde(rename = $first_key)]
@@ -616,6 +646,8 @@ macro_rules! action_variants {
     };
 }
 
+/// Action button: the label is rendered per message; the action payload
+/// is rendered at click time.
 #[derive(Debug)]
 pub struct LabeledAction {
     pub label: Template,
@@ -631,11 +663,9 @@ action_variants! {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandAction {
-    /// if present, spawn this
-    ///
-    /// Never template-rendered, by design: rendering it would allow
-    /// payload-controlled binary substitution. `args` ARE rendered; see
-    /// [`Action::to_executable`].
+    /// Executable to spawn. Required; never template-rendered, by design:
+    /// rendering it would allow payload-controlled binary substitution.
+    /// `args` ARE rendered; see [`Action::to_executable`].
     pub command: String,
     /// Args for the command, rendered through minijinja with the MQTT
     /// payload as context at click time. An arg whose template does not
@@ -654,7 +684,7 @@ pub struct MqttAction {
     /// [`validate_publish_topic`].
     pub topic: String,
     /// Payload template, rendered at click time against the retained
-    /// payload (like `url` and command `args`).
+    /// payload (like the `navigate` URL template and command `args`).
     pub payload: Template,
 }
 
@@ -748,9 +778,8 @@ impl TopicPattern {
         &self.0
     }
 
-    /// MQTT topic matching:
-    /// - Exact match
-    /// - Trailing `/#` matches the parent and all children
+    /// True only for an identical topic, or when the pattern ends in `/#`
+    /// and the topic is the parent or a `/`-separated descendant.
     pub fn matches(&self, topic: &str) -> bool {
         if self.0 == topic {
             return true;
@@ -785,13 +814,15 @@ impl From<String> for TopicPattern {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Topic {
-    /// MQTT topic pattern (exact or trailing # wildcard).
+    /// MQTT topic pattern (exact match or trailing `/#` wildcard).
     ///
-    /// Every field of a topic rule reads from the message payload, so every
-    /// message this pattern receives must share one payload schema. A broad
-    /// pattern spanning heterogeneous sub-topics delivers messages whose
-    /// payload has a different shape: templates render empty or undefined
-    /// output and actions can end up wrong or broken. Use narrowly-targeted topics per payload type.
+    /// Only `title`, `body`, `image`, `app_name`, action labels, command
+    /// `args`, and publish payloads are rendered from the message payload;
+    /// `pattern`, `icon`, `command`, publish `topic`, and the event-field
+    /// paths are not. Every message this pattern receives must therefore
+    /// share one payload schema for the rendered fields: templates over a
+    /// different schema render empty or undefined, and actions may end up
+    /// wrong. Use narrowly-targeted topics per payload type.
     #[serde(rename = "match")]
     pub pattern: TopicPattern,
     pub title: Template,
@@ -892,8 +923,9 @@ impl Topic {
 
 /// Validate a topic's `event_key`, `renotify_on`, `retain`, and `ignore`
 /// fields. `renotify_on` and `retain` require `event_key`; `ignore` does
-/// not. All paths must be supported by [`crate::path::value_at`] so bad
-/// configuration fails at load time instead of failing open at runtime.
+/// not. All paths must be syntactically supported by
+/// [`crate::path::validate_path`], so malformed paths fail at load time
+/// instead of at runtime.
 fn validate_topic_event_fields(topic: &Topic) -> Result<()> {
     // `ignore` is independent of `event_key`, so it is checked before the
     // keyless early return below.
@@ -946,7 +978,9 @@ fn validate_event_field_path(path: &DottedPath, pattern: &TopicPattern, field: &
 /// Rejects empty topics, wildcard characters anywhere, whitespace,
 /// control characters, template delimiters, and topics longer than the
 /// MQTT topic-name bound of 65535 bytes. The same rules are re-applied
-/// at click time by `ExecutableMqttAction::new`.
+/// at click time by `ExecutableMqttAction::new`. Returns a `String`
+/// error rather than `anyhow::Error`, so callers map it into their
+/// error type.
 pub(crate) fn validate_publish_topic(topic: &str) -> Result<(), String> {
     if topic.is_empty() {
         return Err("publish topic must not be empty".into());
@@ -981,6 +1015,7 @@ pub(crate) fn validate_publish_topic(topic: &str) -> Result<(), String> {
 /// Validate that a topic pattern uses only supported wildcards.
 /// Supported: exact match or trailing `/#`.
 /// Rejected: `+` anywhere, bare `#`, mid-pattern `#`, multiple `#`.
+/// An empty pattern is accepted: it matches only the empty topic, exactly.
 fn validate_topic_pattern(pattern: &TopicPattern) -> Result<()> {
     if pattern.as_str().contains('+') {
         bail!(
@@ -1011,6 +1046,10 @@ impl Cli {
     /// Cli-provided values override config file values. CLI values are
     /// deliberate literals (`Rendered::literal`): overrides apply after
     /// per-file finalization and are never rendered through minijinja.
+    /// `--mqtt-password-file` is read through the bounded file reader and
+    /// its trailing `\n` stripped; a read failure aborts. Any TLS flag
+    /// creates a `RenderedTls` section if absent and merges per field;
+    /// other fields are replaced wholesale when present.
     pub fn apply_overrides(&self, mqtt: &mut RenderedMqtt) -> Result<()> {
         if let Some(host) = &self.host {
             mqtt.host = Some(Rendered::literal(host.clone()));
@@ -1031,8 +1070,8 @@ impl Cli {
             mqtt.password = Some(Rendered::literal(content.trim_end_matches('\n')));
         }
 
-        // TLS overrides: if any TLS flag is set, ensure a TlsSettings exists and
-        // merge CLI values in (CLI wins over config file).
+        // TLS overrides: if any TLS flag is set, ensure a RenderedTls exists and
+        // merge CLI values into it per field (CLI wins over the config file).
         let tls_enabled = {
             #[cfg(feature = "rustls")]
             {
@@ -1075,8 +1114,15 @@ impl Cli {
     }
 }
 
-/// Load and merge multiple config files in order. Later files override earlier ones.
-/// Format is determined by file extension (.toml or .json).
+/// Read, parse, finalize, and merge config files in the given order.
+/// Format is chosen by exact, case-sensitive extension: `.toml` or
+/// `.json` only. Per-file finalization renders settings, MQTT fields,
+/// `allowed_hosts`, and icons and validates topic patterns, event
+/// fields, and publish topics. Merge: settings union (later wins),
+/// topics appended, MQTT per-field override, `allowed_hosts` replaced
+/// only when the later file sets it. The first unreadable, unparseable,
+/// or invalid file aborts the whole load -- no partial config is
+/// returned. Empty `paths` is an error.
 pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<FinalizedConfig> {
     if paths.is_empty() {
         bail!("no config files specified");
@@ -1107,7 +1153,7 @@ pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<Fin
             ),
         };
 
-        let finalized = Config::finalize(config, env)
+        let finalized = Config::finalize_file(config, env)
             .with_context(|| format!("failed to finalize config '{}'", path.display()))?;
 
         merged.merge_from(finalized);
@@ -1118,6 +1164,8 @@ pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<Fin
 
 /// Resolve the list of config file paths.
 /// Priority: --config-file flags > MQTT2DBUS_CONFIG env var > default path.
+/// When `dirs::config_dir()` is unavailable, the default is the relative
+/// path `./mqtt2dbus/config.toml`.
 pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Vec<PathBuf> {
     if !cli.config_files.is_empty() {
         return cli.config_files.clone();
@@ -1141,23 +1189,23 @@ mod tests {
     use std::io::Write;
     use std::path::Path;
 
-    fn t(s: &str) -> Template {
+    fn tpl(s: &str) -> Template {
         s.into()
     }
 
-    fn a(s: &str) -> ArgTemplate {
-        ArgTemplate::new(t(s))
+    fn arg(s: &str) -> ArgTemplate {
+        ArgTemplate::new(tpl(s))
     }
 
-    fn url(s: &str) -> UrlTemplate {
-        UrlTemplate::new(t(s))
+    fn url_tpl(s: &str) -> UrlTemplate {
+        UrlTemplate::new(tpl(s))
     }
 
-    fn icon(s: &str) -> IconTemplate {
-        IconTemplate::new(t(s))
+    fn icon_tpl(s: &str) -> IconTemplate {
+        IconTemplate::new(tpl(s))
     }
 
-    fn r(s: &str) -> Rendered {
+    fn rendered(s: &str) -> Rendered {
         Rendered::literal(s)
     }
 
@@ -1166,15 +1214,15 @@ mod tests {
         opt.as_ref().map(Rendered::as_str)
     }
 
-    fn pat(s: &str) -> TopicPattern {
+    fn pattern(s: &str) -> TopicPattern {
         s.into()
     }
 
-    fn p(s: &str) -> DottedPath {
+    fn dotted(s: &str) -> DottedPath {
         s.into()
     }
 
-    fn port(v: u16) -> Port {
+    fn port_n(v: u16) -> Port {
         Port::try_from(v).expect("test port should be valid")
     }
 
@@ -1266,53 +1314,58 @@ mod tests {
 
         #[test]
         fn test_exact_match() {
-            assert!(pat("frigate/events").matches("frigate/events"));
-            assert!(!pat("frigate/events").matches("frigate/other"));
+            assert!(pattern("frigate/events").matches("frigate/events"));
+            assert!(!pattern("frigate/events").matches("frigate/other"));
             // A shared prefix is not a match: exact means the whole topic.
-            assert!(!pat("frigate/events").matches("frigate/events2"));
+            assert!(!pattern("frigate/events").matches("frigate/events2"));
         }
 
         #[test]
         fn test_wildcard_match() {
             assert!(
-                pat("homeassistant/notifications/#").matches("homeassistant/notifications/kitchen")
+                pattern("homeassistant/notifications/#")
+                    .matches("homeassistant/notifications/kitchen")
             );
-            assert!(pat("homeassistant/notifications/#").matches("homeassistant/notifications"));
-            assert!(!pat("homeassistant/notifications/#").matches("homeassistant/something/else"));
+            assert!(
+                pattern("homeassistant/notifications/#").matches("homeassistant/notifications")
+            );
+            assert!(
+                !pattern("homeassistant/notifications/#").matches("homeassistant/something/else")
+            );
         }
 
         #[test]
         fn test_wildcard_nested_match() {
             // `/#` should match all descendants, not just direct children
-            assert!(pat("frigate/events/#").matches("frigate/events/camera1"));
-            assert!(pat("frigate/events/#").matches("frigate/events/camera1/subdir"));
+            assert!(pattern("frigate/events/#").matches("frigate/events/camera1"));
+            assert!(pattern("frigate/events/#").matches("frigate/events/camera1/subdir"));
         }
 
         #[test]
         fn test_wildcard_prefix_boundary() {
             // Must not match similarly-prefixed topics that aren't real children
-            assert!(!pat("frigate/events/#").matches("frigate/events-other"));
-            assert!(!pat("frigate/events/#").matches("frigate"));
+            assert!(!pattern("frigate/events/#").matches("frigate/events-other"));
+            assert!(!pattern("frigate/events/#").matches("frigate"));
         }
 
         #[test]
         fn test_validate_pattern_exact_ok() {
-            assert!(validate_topic_pattern(&pat("frigate/events")).is_ok());
-            assert!(validate_topic_pattern(&pat("a/b/c")).is_ok());
-            assert!(validate_topic_pattern(&pat("single")).is_ok());
+            assert!(validate_topic_pattern(&pattern("frigate/events")).is_ok());
+            assert!(validate_topic_pattern(&pattern("a/b/c")).is_ok());
+            assert!(validate_topic_pattern(&pattern("single")).is_ok());
         }
 
         #[test]
         fn test_validate_pattern_trailing_hash_ok() {
-            assert!(validate_topic_pattern(&pat("frigate/#")).is_ok());
-            assert!(validate_topic_pattern(&pat("a/b/c/#")).is_ok());
+            assert!(validate_topic_pattern(&pattern("frigate/#")).is_ok());
+            assert!(validate_topic_pattern(&pattern("a/b/c/#")).is_ok());
         }
 
         #[test]
         fn test_validate_pattern_plus_rejected() {
-            for pattern in ["frigate/+", "+/events", "a/+/c"] {
-                let err =
-                    validate_topic_pattern(&pat(pattern)).expect_err("'+' should be rejected");
+            for candidate in ["frigate/+", "+/events", "a/+/c"] {
+                let err = validate_topic_pattern(&pattern(candidate))
+                    .expect_err("'+' should be rejected");
                 assert!(
                     err.to_string().contains("unsupported wildcard '+'"),
                     "error should mention the unsupported '+' reason, got: {err}"
@@ -1322,7 +1375,8 @@ mod tests {
 
         #[test]
         fn test_validate_pattern_bare_hash_rejected() {
-            let err = validate_topic_pattern(&pat("#")).expect_err("bare '#' should be rejected");
+            let err =
+                validate_topic_pattern(&pattern("#")).expect_err("bare '#' should be rejected");
             assert!(
                 err.to_string().contains("'#' in an unsupported position"),
                 "error should mention the unsupported-position reason, got: {err}"
@@ -1331,8 +1385,8 @@ mod tests {
 
         #[test]
         fn test_validate_pattern_mid_hash_rejected() {
-            for pattern in ["frigate/#/events", "#/frigate/events"] {
-                let err = validate_topic_pattern(&pat(pattern))
+            for candidate in ["frigate/#/events", "#/frigate/events"] {
+                let err = validate_topic_pattern(&pattern(candidate))
                     .expect_err("mid-pattern '#' should be rejected");
                 assert!(
                     err.to_string().contains("'#' in an unsupported position"),
@@ -1343,8 +1397,8 @@ mod tests {
 
         #[test]
         fn test_validate_pattern_multiple_hash_rejected() {
-            for pattern in ["a/#/b/#", "#/#"] {
-                let err = validate_topic_pattern(&pat(pattern))
+            for candidate in ["a/#/b/#", "#/#"] {
+                let err = validate_topic_pattern(&pattern(candidate))
                     .expect_err("multiple '#' wildcards should be rejected");
                 assert!(
                     err.to_string().contains("multiple '#' wildcards"),
@@ -1402,8 +1456,8 @@ mod tests {
             let topic: Topic = toml::from_str(raw).unwrap();
 
             assert_eq!(topic.pattern.as_str(), "frigate/events");
-            assert_eq!(topic.title, t("Front door"));
-            assert_eq!(topic.body, t("Someone is home"));
+            assert_eq!(topic.title, tpl("Front door"));
+            assert_eq!(topic.body, tpl("Someone is home"));
         }
 
         #[test]
@@ -1489,8 +1543,8 @@ mod tests {
         "#;
             let topic: Topic = toml::from_str(raw).unwrap();
 
-            assert_eq!(topic.event_key, Some(p("after.id")));
-            assert_eq!(topic.renotify_on, vec![p("after.severity")]);
+            assert_eq!(topic.event_key, Some(dotted("after.id")));
+            assert_eq!(topic.renotify_on, vec![dotted("after.severity")]);
             assert_eq!(topic.retain, Some(RetainStrategy::First));
             assert_eq!(topic.retain_strategy(), RetainStrategy::First);
 
@@ -1508,8 +1562,7 @@ mod tests {
 
         #[test]
         fn test_retain_strategy_unknown_variant_rejected() {
-            // `merge` is a planned future strategy; it must be rejected today
-            // rather than silently ignored.
+            // An unknown strategy name must be rejected rather than silently ignored.
             let raw = r#"
         match = "a"
         title = "t"
@@ -1623,10 +1676,10 @@ mod tests {
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             let topic = &config.topics[0].rule;
-            assert_eq!(topic.event_key, Some(p("after.data.detections[0]")));
+            assert_eq!(topic.event_key, Some(dotted("after.data.detections[0]")));
             assert_eq!(
                 topic.renotify_on,
-                vec![p("after.severity"), p("after.end_time")]
+                vec![dotted("after.severity"), dotted("after.end_time")]
             );
             assert_eq!(topic.retain_strategy(), RetainStrategy::Last);
             Ok(())
@@ -1644,7 +1697,7 @@ mod tests {
             assert_eq!(
                 topic.ignore,
                 BTreeMap::from([(
-                    p("after.data.person"),
+                    dotted("after.data.person"),
                     vec!["me".to_string(), "alice".to_string()],
                 )])
             );
@@ -1662,7 +1715,7 @@ mod tests {
             let topic: Topic = toml::from_str(raw).unwrap();
             assert_eq!(
                 topic.ignore,
-                BTreeMap::from([(p("after.data.person"), vec!["me".to_string()])])
+                BTreeMap::from([(dotted("after.data.person"), vec!["me".to_string()])])
             );
         }
 
@@ -1675,7 +1728,7 @@ mod tests {
             assert_eq!(
                 config.topics[0].rule.ignore,
                 BTreeMap::from([(
-                    p("after.data.person"),
+                    dotted("after.data.person"),
                     vec!["me".to_string(), "alice".to_string()],
                 )])
             );
@@ -1691,7 +1744,7 @@ mod tests {
             assert_eq!(config.topics[0].rule.event_key, None);
             assert_eq!(
                 config.topics[0].rule.ignore,
-                BTreeMap::from([(p("after.data.person"), vec!["me".to_string()])])
+                BTreeMap::from([(dotted("after.data.person"), vec!["me".to_string()])])
             );
             Ok(())
         }
@@ -1736,8 +1789,8 @@ mod tests {
         "#;
             let topic: Topic = toml::from_str(raw).unwrap();
 
-            assert_eq!(topic.app_name, Some(t("Frigate")));
-            assert_eq!(topic.icon, Some(icon("video-camera")));
+            assert_eq!(topic.app_name, Some(tpl("Frigate")));
+            assert_eq!(topic.icon, Some(icon_tpl("video-camera")));
         }
     }
 
@@ -1751,12 +1804,12 @@ mod tests {
             let Action::Url(u) = action else {
                 panic!("expected Action::Url");
             };
-            assert_eq!(u, url("https://example.com"));
+            assert_eq!(u, url_tpl("https://example.com"));
             let action: Action = toml::from_str(r#"navigate = "https://example.com""#).unwrap();
             let Action::Url(u) = action else {
                 panic!("expected Action::Url");
             };
-            assert_eq!(u, url("https://example.com"));
+            assert_eq!(u, url_tpl("https://example.com"));
         }
 
         #[test]
@@ -1769,7 +1822,7 @@ mod tests {
                 panic!("expected Action::Command");
             };
             assert_eq!(command, "somecommand");
-            assert_eq!(args, vec![a("-e"), a("display notification")]);
+            assert_eq!(args, vec![arg("-e"), arg("display notification")]);
         }
 
         #[test]
@@ -1793,7 +1846,7 @@ mod tests {
                 panic!("expected Action::Mqtt");
             };
             assert_eq!(topic, "home/door/lock/set");
-            assert_eq!(payload, t("{{ after.camera }}:unlock"));
+            assert_eq!(payload, tpl("{{ after.camera }}:unlock"));
         }
 
         #[test]
@@ -1805,7 +1858,7 @@ mod tests {
                 panic!("expected Action::Mqtt");
             };
             assert_eq!(topic, "home/door/lock/set");
-            assert_eq!(payload, t("unlock"));
+            assert_eq!(payload, tpl("unlock"));
         }
 
         #[test]
@@ -1941,7 +1994,7 @@ mod tests {
             match &config.topics[0].rule.actions[0].action {
                 Action::Mqtt(MqttAction { topic, payload }) => {
                     assert_eq!(topic, "home/door/lock/set");
-                    assert_eq!(payload, &t("{{ after.camera }}:unlock"));
+                    assert_eq!(payload, &tpl("{{ after.camera }}:unlock"));
                 }
                 other => panic!("expected Action::Mqtt, got: {other:?}"),
             }
@@ -2001,7 +2054,7 @@ mod tests {
             assert!(result.is_err());
             let result: Result<LabeledAction, _> = serde_json::from_str(r#"{"label": "Open"}"#);
             assert!(result.is_err());
-            // The old flat key is now an unknown variant.
+            // The bare `url` key is not a variant.
             let result: Result<LabeledAction, _> =
                 serde_json::from_str(r#"{"label": "Open", "url": "https://example.com"}"#);
             assert!(result.is_err());
@@ -2035,20 +2088,20 @@ mod tests {
             assert_eq!(actions.len(), 2, "expected both actions to parse");
 
             // First action: Url variant.
-            assert_eq!(actions[0].label, t("Open"));
+            assert_eq!(actions[0].label, tpl("Open"));
             match &actions[0].action {
                 Action::Url(u) => {
-                    assert_eq!(u, &url("https://example.com/{{ camera }}"));
+                    assert_eq!(u, &url_tpl("https://example.com/{{ camera }}"));
                 }
                 other => panic!("expected Action::Url for first action, got: {other:?}"),
             }
 
             // Second action: Command variant with args.
-            assert_eq!(actions[1].label, t("Play"));
+            assert_eq!(actions[1].label, tpl("Play"));
             match &actions[1].action {
                 Action::Command(CommandAction { command, args }) => {
                     assert_eq!(command, "mpv");
-                    assert_eq!(args.as_slice(), [a("{{ camera }}")]);
+                    assert_eq!(args.as_slice(), [arg("{{ camera }}")]);
                 }
                 other => panic!("expected Action::Command for second action, got: {other:?}"),
             }
@@ -2069,7 +2122,7 @@ mod tests {
             );
             assert!(
                 !chain.contains("did not match any variant of untagged enum"),
-                "error should not use the old untagged wording, got: {chain}"
+                "the exactly-one error message is the public contract, got: {chain}"
             );
             assert!(
                 chain.contains("exactly one of 'navigate', 'exec', or 'publish'"),
@@ -2084,9 +2137,9 @@ mod tests {
         let labeled: LabeledAction =
             serde_json::from_str(r#"{"label": "Open", "navigate": "https://example.com"}"#)
                 .unwrap();
-        assert_eq!(labeled.label, t("Open"));
+        assert_eq!(labeled.label, tpl("Open"));
         match &labeled.action {
-            Action::Url(u) => assert_eq!(u, &url("https://example.com")),
+            Action::Url(u) => assert_eq!(u, &url_tpl("https://example.com")),
             other => panic!("expected Action::Url, got: {other:?}"),
         }
     }
@@ -2098,9 +2151,9 @@ mod tests {
 navigate = "https://example.com""#,
         )
         .unwrap();
-        assert_eq!(labeled.label, t("Open"));
+        assert_eq!(labeled.label, tpl("Open"));
         match &labeled.action {
-            Action::Url(u) => assert_eq!(u, &url("https://example.com")),
+            Action::Url(u) => assert_eq!(u, &url_tpl("https://example.com")),
             other => panic!("expected Action::Url, got: {other:?}"),
         }
     }
@@ -2113,7 +2166,7 @@ navigate = "https://example.com""#,
         match &labeled.action {
             Action::Command(CommandAction { command, args }) => {
                 assert_eq!(command, "mpv");
-                assert_eq!(args.as_slice(), [a("x")]);
+                assert_eq!(args.as_slice(), [arg("x")]);
             }
             other => panic!("expected Action::Command, got: {other:?}"),
         }
@@ -2124,7 +2177,7 @@ navigate = "https://example.com""#,
         match &labeled.action {
             Action::Mqtt(MqttAction { topic, payload }) => {
                 assert_eq!(topic, "home/door/set");
-                assert_eq!(payload, &t("unlock"));
+                assert_eq!(payload, &tpl("unlock"));
             }
             other => panic!("expected Action::Mqtt, got: {other:?}"),
         }
@@ -2188,7 +2241,7 @@ navigate = "https://example.com""#,
         let result: Result<Action, _> = serde_json::from_str(r#"{"bogus": "x"}"#);
         assert!(result.is_err(), "unknown variant should be rejected");
         let result: Result<Action, _> = serde_json::from_str(r#"{"url": "https://example.com"}"#);
-        assert!(result.is_err(), "old flat url key should be rejected");
+        assert!(result.is_err(), "the bare `url` key is not a variant");
     }
 
     #[test]
@@ -2282,7 +2335,7 @@ navigate = "https://example.com""#,
             // Unset fields stay None here; the concrete defaults
             // (empty host, 1883) materialize only in resolve().
             assert_eq!(config.mqtt.host, None);
-            assert_eq!(config.mqtt.port, Some(port(1883)));
+            assert_eq!(config.mqtt.port, Some(port_n(1883)));
             assert_eq!(config.mqtt.username, None);
             assert_eq!(config.mqtt.password, None);
             assert!(config.mqtt.tls.is_none());
@@ -2374,8 +2427,8 @@ navigate = "https://example.com""#,
             assert_eq!(config.topics.len(), 1);
             let topic = &config.topics[0];
             assert_eq!(topic.rule.pattern.as_str(), "frigate/events");
-            assert_eq!(topic.rule.title, t("Front door event"));
-            assert_eq!(topic.rule.body, t("Someone is at the front door"));
+            assert_eq!(topic.rule.title, tpl("Front door event"));
+            assert_eq!(topic.rule.body, tpl("Someone is at the front door"));
             assert_eq!(topic.icon, Rendered::EMPTY);
             assert!(topic.rule.image.is_none());
             assert!(topic.rule.actions.is_empty());
@@ -2409,9 +2462,9 @@ navigate = "https://example.com""#,
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.topics[0].rule.actions.len(), 1);
-            assert_eq!(config.topics[0].rule.actions[0].label, t("Open"));
+            assert_eq!(config.topics[0].rule.actions[0].label, tpl("Open"));
             match &config.topics[0].rule.actions[0].action {
-                Action::Url(u) => assert_eq!(u, &url("https://example.com")),
+                Action::Url(u) => assert_eq!(u, &url_tpl("https://example.com")),
                 other => panic!("expected Action::Url, got: {other:?}"),
             }
             Ok(())
@@ -2425,11 +2478,11 @@ navigate = "https://example.com""#,
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
             assert_eq!(config.topics[0].rule.actions.len(), 1);
-            assert_eq!(config.topics[0].rule.actions[0].label, t("Run"));
+            assert_eq!(config.topics[0].rule.actions[0].label, tpl("Run"));
             match &config.topics[0].rule.actions[0].action {
                 Action::Command(CommandAction { command, args }) => {
                     assert_eq!(command, "/bin/echo");
-                    assert_eq!(args.as_slice(), [a("hi")]);
+                    assert_eq!(args.as_slice(), [arg("hi")]);
                 }
                 other => panic!("expected Action::Command, got: {other:?}"),
             }
@@ -2523,10 +2576,10 @@ navigate = "https://example.com""#,
             assert_eq!(config.topics.len(), 2);
             assert_eq!(config.topics[0].rule.pattern.as_str(), "a");
             assert_eq!(config.topics[1].rule.pattern.as_str(), "b");
-            assert_eq!(config.topics[0].rule.title, t("t1"));
-            assert_eq!(config.topics[0].rule.body, t("b1"));
-            assert_eq!(config.topics[1].rule.title, t("t2"));
-            assert_eq!(config.topics[1].rule.body, t("b2"));
+            assert_eq!(config.topics[0].rule.title, tpl("t1"));
+            assert_eq!(config.topics[0].rule.body, tpl("b1"));
+            assert_eq!(config.topics[1].rule.title, tpl("t2"));
+            assert_eq!(config.topics[1].rule.body, tpl("b2"));
             Ok(())
         }
 
@@ -2541,7 +2594,7 @@ navigate = "https://example.com""#,
             )?;
 
             assert_eq!(rstr(&config.mqtt.host), Some("second"));
-            assert_eq!(config.mqtt.port, Some(port(1234))); // retained from first file
+            assert_eq!(config.mqtt.port, Some(port_n(1234))); // retained from first file
             Ok(())
         }
 
@@ -2570,7 +2623,7 @@ navigate = "https://example.com""#,
                 Some(&serde_json::json!("yes"))
             );
             assert_eq!(rstr(&config.mqtt.host), Some("json-broker"));
-            assert_eq!(config.mqtt.port, Some(port(9999)));
+            assert_eq!(config.mqtt.port, Some(port_n(9999)));
             Ok(())
         }
     }
@@ -2737,7 +2790,7 @@ navigate = "https://example.com""#,
             let mqtt = RenderedMqtt::default();
             let resolved = mqtt.resolve().unwrap();
             assert_eq!(resolved.host.as_str(), "");
-            assert_eq!(resolved.port, port(1883));
+            assert_eq!(resolved.port, port_n(1883));
             assert!(resolved.username.is_none());
             assert!(resolved.password.is_none());
         }
@@ -2745,15 +2798,15 @@ navigate = "https://example.com""#,
         #[test]
         fn test_mqtt_resolve_preserves_values() {
             let mqtt = RenderedMqtt {
-                host: Some(r("myhost")),
-                port: Some(port(9999)),
-                username: Some(r("user")),
-                password: Some(r("pass")),
+                host: Some(rendered("myhost")),
+                port: Some(port_n(9999)),
+                username: Some(rendered("user")),
+                password: Some(rendered("pass")),
                 tls: None,
             };
             let resolved = mqtt.resolve().unwrap();
-            assert_eq!(resolved.host, r("myhost"));
-            assert_eq!(resolved.port, port(9999));
+            assert_eq!(resolved.host, rendered("myhost"));
+            assert_eq!(resolved.port, port_n(9999));
             assert_eq!(rstr(&resolved.username), Some("user"));
             assert_eq!(rstr(&resolved.password), Some("pass"));
         }
@@ -2761,10 +2814,10 @@ navigate = "https://example.com""#,
         #[test]
         fn test_mqtt_merge_from_overrides_present_fields() {
             let mut base = RenderedMqtt {
-                host: Some(r("base")),
-                port: Some(port(1111)),
+                host: Some(rendered("base")),
+                port: Some(port_n(1111)),
                 username: None,
-                password: Some(r("base-pass")),
+                password: Some(rendered("base-pass")),
                 tls: Some(RenderedTls {
                     ca_cert: Some(PathBuf::from("/base/ca.pem")),
                     #[cfg(feature = "rustls")]
@@ -2778,9 +2831,9 @@ navigate = "https://example.com""#,
                 }),
             };
             let other = RenderedMqtt {
-                host: Some(r("other")),
+                host: Some(rendered("other")),
                 port: None,
-                username: Some(r("u")),
+                username: Some(rendered("u")),
                 password: None,
                 tls: Some(RenderedTls {
                     ca_cert: Some(PathBuf::from("/other/ca.pem")),
@@ -2796,7 +2849,7 @@ navigate = "https://example.com""#,
             };
             base.merge_from(other);
             assert_eq!(rstr(&base.host), Some("other"));
-            assert_eq!(base.port, Some(port(1111))); // retained
+            assert_eq!(base.port, Some(port_n(1111))); // retained
             assert_eq!(rstr(&base.username), Some("u"));
             assert_eq!(rstr(&base.password), Some("base-pass")); // retained
             // TLS present on both sides delegates to RenderedTls::merge_from.
@@ -2912,7 +2965,6 @@ navigate = "https://example.com""#,
                 #[cfg(feature = "native-tls")]
                 pkcs12_password: None,
             };
-            // Structural validation is separate from deserialization.
             let err = validate_tls(&tls).expect_err("should fail");
             let chain = err_chain(&err);
             assert!(
@@ -2972,8 +3024,6 @@ navigate = "https://example.com""#,
 
         #[test]
         fn test_validate_tls_accepts_ca_only() {
-            // A CA certificate alone satisfies the structural checks on
-            // either backend; an always-rejecting check would fail here.
             let tls = RenderedTls {
                 ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                 #[cfg(feature = "rustls")]
@@ -2991,8 +3041,6 @@ navigate = "https://example.com""#,
         #[cfg(feature = "rustls")]
         #[test]
         fn test_validate_tls_accepts_cert_and_key() {
-            // A matched cert/key pair satisfies the pairing check; the
-            // negatives above cover the mismatched cases.
             let tls = RenderedTls {
                 ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                 cert: Some(PathBuf::from("/etc/ssl/client.pem")),
@@ -3004,13 +3052,10 @@ navigate = "https://example.com""#,
         #[cfg(feature = "native-tls")]
         #[test]
         fn test_validate_tls_accepts_pkcs12_with_password() {
-            // A pkcs12 identity with its password satisfies the
-            // password-required check; the negative above covers the
-            // missing-password case.
             let tls = RenderedTls {
                 ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                 pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
-                pkcs12_password: Some(r("secret")),
+                pkcs12_password: Some(rendered("secret")),
             };
             validate_tls(&tls).expect("ca_cert with pkcs12 and password should validate");
         }
@@ -3072,7 +3117,7 @@ navigate = "https://example.com""#,
                 tls: Some(RenderedTls {
                     ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                     pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
-                    pkcs12_password: Some(r("secret")),
+                    pkcs12_password: Some(rendered("secret")),
                 }),
                 ..Default::default()
             };
@@ -3080,7 +3125,7 @@ navigate = "https://example.com""#,
             let tls = resolved.tls.expect("TLS should be resolved");
             assert_eq!(
                 tls.pkcs12_identity,
-                Some((PathBuf::from("/etc/ssl/identity.p12"), r("secret")))
+                Some((PathBuf::from("/etc/ssl/identity.p12"), rendered("secret")))
             );
         }
 
@@ -3117,7 +3162,7 @@ navigate = "https://example.com""#,
         #[test]
         fn test_tls_port_defaults_to_8883() {
             let mqtt = RenderedMqtt {
-                host: Some(r("broker.example.com")),
+                host: Some(rendered("broker.example.com")),
                 port: None,
                 username: None,
                 password: None,
@@ -3134,7 +3179,7 @@ navigate = "https://example.com""#,
                 }),
             };
             let resolved = mqtt.resolve().unwrap();
-            assert_eq!(resolved.port, port(8883));
+            assert_eq!(resolved.port, port_n(8883));
             let tls = resolved.tls.expect("TLS should be resolved");
             assert_eq!(tls.ca_cert.as_path(), Path::new("/etc/ssl/ca.pem"));
             #[cfg(feature = "rustls")]
@@ -3146,8 +3191,8 @@ navigate = "https://example.com""#,
         #[test]
         fn test_tls_explicit_port_overrides_default() {
             let mqtt = RenderedMqtt {
-                host: Some(r("broker.example.com")),
-                port: Some(port(9443)),
+                host: Some(rendered("broker.example.com")),
+                port: Some(port_n(9443)),
                 username: None,
                 password: None,
                 tls: Some(RenderedTls {
@@ -3163,7 +3208,7 @@ navigate = "https://example.com""#,
                 }),
             };
             let resolved = mqtt.resolve().unwrap();
-            assert_eq!(resolved.port, port(9443));
+            assert_eq!(resolved.port, port_n(9443));
             let tls = resolved.tls.expect("TLS should be resolved");
             assert_eq!(tls.ca_cert.as_path(), Path::new("/etc/ssl/ca.pem"));
             #[cfg(feature = "rustls")]
@@ -3183,7 +3228,7 @@ navigate = "https://example.com""#,
                 #[cfg(feature = "native-tls")]
                 pkcs12: Some(PathBuf::from("/base/id.p12")),
                 #[cfg(feature = "native-tls")]
-                pkcs12_password: Some(r("base-pass")),
+                pkcs12_password: Some(rendered("base-pass")),
             };
             let other = RenderedTls {
                 ca_cert: Some(PathBuf::from("/other/ca.pem")),
@@ -3194,7 +3239,7 @@ navigate = "https://example.com""#,
                 #[cfg(feature = "native-tls")]
                 pkcs12: None,
                 #[cfg(feature = "native-tls")]
-                pkcs12_password: Some(r("other-pass")),
+                pkcs12_password: Some(rendered("other-pass")),
             };
             base.merge_from(other);
             assert_eq!(base.ca_cert.as_deref(), Some(Path::new("/other/ca.pem")));
@@ -3250,9 +3295,9 @@ navigate = "https://example.com""#,
 
         #[test]
         fn test_port_try_from_accepts_valid_range() {
-            assert_eq!(Port::try_from(1u16).unwrap(), port(1));
-            assert_eq!(Port::try_from(1883u16).unwrap(), port(1883));
-            assert_eq!(Port::try_from(65535u16).unwrap(), port(65535));
+            assert_eq!(Port::try_from(1u16).unwrap(), port_n(1));
+            assert_eq!(Port::try_from(1883u16).unwrap(), port_n(1883));
+            assert_eq!(Port::try_from(65535u16).unwrap(), port_n(65535));
         }
 
         #[test]
@@ -3273,9 +3318,9 @@ navigate = "https://example.com""#,
 
         #[test]
         fn test_port_from_str_accepts_valid_values() {
-            assert_eq!("1".parse::<Port>().unwrap(), port(1));
-            assert_eq!("1883".parse::<Port>().unwrap(), port(1883));
-            assert_eq!("65535".parse::<Port>().unwrap(), port(65535));
+            assert_eq!("1".parse::<Port>().unwrap(), port_n(1));
+            assert_eq!("1883".parse::<Port>().unwrap(), port_n(1883));
+            assert_eq!("65535".parse::<Port>().unwrap(), port_n(65535));
         }
 
         #[test]
@@ -3317,7 +3362,7 @@ navigate = "https://example.com""#,
         fn test_port_serde_accepts_valid_port() -> Result<()> {
             let path = write_temp_config("[mqtt]\nport = 8883\n");
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
-            assert_eq!(config.mqtt.port, Some(port(8883)));
+            assert_eq!(config.mqtt.port, Some(port_n(8883)));
             Ok(())
         }
     }
@@ -3396,15 +3441,15 @@ navigate = "https://example.com""#,
         #[test]
         fn apply_overrides_scalar_overrides_are_verbatim_literals() -> Result<()> {
             let mut mqtt = RenderedMqtt {
-                host: Some(r("base-host")),
-                port: Some(port(1883)),
-                username: Some(r("base-user")),
-                password: Some(r("base-pass")),
+                host: Some(rendered("base-host")),
+                port: Some(port_n(1883)),
+                username: Some(rendered("base-user")),
+                password: Some(rendered("base-pass")),
                 tls: None,
             };
             let cli = Cli {
                 host: Some("{{ env('MQTT_HOST') }}".to_string()),
-                port: Some(port(9443)),
+                port: Some(port_n(9443)),
                 username: Some("cli-user".to_string()),
                 password: Some("cli-pass".to_string()),
                 ..Default::default()
@@ -3413,7 +3458,7 @@ navigate = "https://example.com""#,
             // CLI values are deliberate literals: the template-looking
             // host is stored verbatim, never rendered through minijinja.
             assert_eq!(rstr(&mqtt.host), Some("{{ env('MQTT_HOST') }}"));
-            assert_eq!(mqtt.port, Some(port(9443)));
+            assert_eq!(mqtt.port, Some(port_n(9443)));
             assert_eq!(rstr(&mqtt.username), Some("cli-user"));
             assert_eq!(rstr(&mqtt.password), Some("cli-pass"));
             assert!(mqtt.tls.is_none());
@@ -3423,10 +3468,10 @@ navigate = "https://example.com""#,
         #[test]
         fn apply_overrides_no_flags_leaves_config_unchanged() -> Result<()> {
             let mut mqtt = RenderedMqtt {
-                host: Some(r("base-host")),
-                port: Some(port(1883)),
-                username: Some(r("base-user")),
-                password: Some(r("base-pass")),
+                host: Some(rendered("base-host")),
+                port: Some(port_n(1883)),
+                username: Some(rendered("base-user")),
+                password: Some(rendered("base-pass")),
                 tls: Some(RenderedTls {
                     ca_cert: Some(PathBuf::from("/base/ca.pem")),
                     #[cfg(feature = "rustls")]
@@ -3441,7 +3486,7 @@ navigate = "https://example.com""#,
             };
             Cli::default().apply_overrides(&mut mqtt)?;
             assert_eq!(rstr(&mqtt.host), Some("base-host"));
-            assert_eq!(mqtt.port, Some(port(1883)));
+            assert_eq!(mqtt.port, Some(port_n(1883)));
             assert_eq!(rstr(&mqtt.username), Some("base-user"));
             assert_eq!(rstr(&mqtt.password), Some("base-pass"));
             let tls = mqtt.tls.expect("tls section should be unchanged");
@@ -3526,7 +3571,7 @@ navigate = "https://example.com""#,
                 tls: Some(RenderedTls {
                     ca_cert: Some(PathBuf::from("/base/ca.pem")),
                     pkcs12: Some(PathBuf::from("/base/id.p12")),
-                    pkcs12_password: Some(r("base-pass")),
+                    pkcs12_password: Some(rendered("base-pass")),
                 }),
                 ..Default::default()
             };
@@ -3856,9 +3901,9 @@ navigate = "https://example.com""#,
         #[test]
         fn rendered_mqtt_debug_masks_password() {
             let mqtt = RenderedMqtt {
-                host: Some(r("broker.local")),
-                username: Some(r("alice")),
-                password: Some(r("hunter2")),
+                host: Some(rendered("broker.local")),
+                username: Some(rendered("alice")),
+                password: Some(rendered("hunter2")),
                 ..Default::default()
             };
             let debug = format!("{mqtt:?}");
@@ -3876,10 +3921,10 @@ navigate = "https://example.com""#,
         #[test]
         fn resolved_mqtt_debug_masks_password() {
             let mqtt = ResolvedMqtt {
-                host: r("broker.local"),
-                port: port(1883),
+                host: rendered("broker.local"),
+                port: port_n(1883),
                 username: None,
-                password: Some(r("hunter2")),
+                password: Some(rendered("hunter2")),
                 tls: None,
             };
             let debug = format!("{mqtt:?}");
@@ -3888,7 +3933,6 @@ navigate = "https://example.com""#,
                 debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
                 "placeholder missing: {debug}"
             );
-            // host must stay visible: over-masking breaks the useful log line.
             assert!(debug.contains("broker.local"), "host missing: {debug}");
         }
 
@@ -3898,7 +3942,7 @@ navigate = "https://example.com""#,
             let tls = RenderedTls {
                 ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                 pkcs12: Some(PathBuf::from("/etc/ssl/id.p12")),
-                pkcs12_password: Some(r("p12pass")),
+                pkcs12_password: Some(rendered("p12pass")),
             };
             let debug = format!("{tls:?}");
             assert!(!debug.contains("p12pass"), "password leaked: {debug}");
@@ -3914,7 +3958,7 @@ navigate = "https://example.com""#,
         fn resolved_tls_debug_masks_pkcs12_password() {
             let tls = ResolvedTls {
                 ca_cert: PathBuf::from("/etc/ssl/ca.pem"),
-                pkcs12_identity: Some((PathBuf::from("/etc/ssl/id.p12"), r("p12pass"))),
+                pkcs12_identity: Some((PathBuf::from("/etc/ssl/id.p12"), rendered("p12pass"))),
             };
             let debug = format!("{tls:?}");
             assert!(!debug.contains("p12pass"), "password leaked: {debug}");
@@ -3933,9 +3977,9 @@ navigate = "https://example.com""#,
             let config = FinalizedConfig {
                 settings: HashMap::from([("camera".to_string(), serde_json::json!("front_door"))]),
                 mqtt: RenderedMqtt {
-                    host: Some(r("broker.local")),
-                    username: Some(r("alice")),
-                    password: Some(r("hunter2")),
+                    host: Some(rendered("broker.local")),
+                    username: Some(rendered("alice")),
+                    password: Some(rendered("hunter2")),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -3946,8 +3990,6 @@ navigate = "https://example.com""#,
                 debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
                 "placeholder missing: {debug}"
             );
-            // Non-secret fields stay visible: over-masking breaks the
-            // useful log line.
             assert!(debug.contains("broker.local"), "host missing: {debug}");
             assert!(debug.contains("alice"), "username missing: {debug}");
             assert!(debug.contains("front_door"), "settings missing: {debug}");

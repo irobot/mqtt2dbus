@@ -1,4 +1,10 @@
-//! Image fetching and D-Bus image-data hint construction.
+//! Fetching remote images and converting them into the RGBA
+//! `image-data` D-Bus hint payload for notifications.
+//!
+//! Fetching is bounded: http/https and `allowed_hosts` checks run
+//! before any network I/O, plus body-size, decode, pixel-count, and
+//! downscale limits. Any failure returns `Err` and the caller
+//! dispatches without an image.
 
 use std::time::Duration;
 
@@ -12,23 +18,28 @@ use url::Url;
 use zbus::Type;
 use zvariant::OwnedValue;
 
-/// Maximum response body size in bytes (20 MB).
+/// Maximum response body size in bytes (20 MiB), enforced by the Content-Length early rejection and the hard streaming cap in `fetch_image_as_dbus_hint`.
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
-/// Maximum total pixel count (width × height) to prevent decompression bombs.
-const MAX_PIXELS: u64 = 50_000_000; // ~50 MP
+/// Maximum total pixel count (width × height), enforced after decoding by `downscale_target()`.
+const MAX_PIXELS: u64 = 50_000_000;
 /// Maximum longest-side dimension (in pixels) for notification images.
 /// Images larger than this are downscaled to fit, preserving aspect ratio.
-const MAX_IMAGE_DIMENSION: u32 = 256;
+const MAX_OUTPUT_DIMENSION: u32 = 256;
 /// Maximum per-side dimension (in pixels) accepted by the decoder.
 /// 4K camera snapshots (3840x2160) fit, while header-declared bombs such as
 /// 20000x20000 are rejected before their pixel data is allocated.
 const MAX_DECODE_DIMENSION: u32 = 10_000;
-/// Maximum decoder allocation in bytes (64 MiB, roughly 16.7 MP of RGBA).
-/// Notification images are downscaled to 256 px anyway, so this is far above
-/// legitimate sources; combined with the dispatch concurrency cap in
-/// `main.rs` it bounds worst-case concurrent decode memory.
+/// Maximum decoder allocation in bytes (64 MiB).
+/// Applied via `image::Limits::max_alloc` in `decode_image`; bounds
+/// allocation while decoding, independent of the encoded format.
 const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 
+/// Payload for the `image-data` D-Bus hint, in hint field order:
+/// `(width, height, rowstride, has_alpha, bits_per_sample, channels, data)`.
+///
+/// Invariants (established by `fetch_image_as_dbus_hint`): RGBA8, so
+/// `has_alpha` is `true`, `bits_per_sample` is 8, `channels` is 4,
+/// `rowstride == width * 4`, and `data.len() == width * height * 4`.
 #[derive(Debug, Clone, OwnedValue, Type, Serialize, Deserialize)]
 pub struct ImageData {
     pub width: i32,
@@ -40,64 +51,72 @@ pub struct ImageData {
     pub data: Vec<u8>,
 }
 
-/// Compute the target dimensions for downscaling, or `None` if no resize is needed.
+/// Return the dimensions to downscale `(width, height)` to, or `None`
+/// if both dimensions are already at most `MAX_OUTPUT_DIMENSION`.
 ///
-/// Returns `Ok(None)` if neither dimension exceeds `MAX_IMAGE_DIMENSION` (no resize needed).
-/// Returns `Err` if the image area exceeds `MAX_PIXELS` (decompression bomb guard).
-fn resize_target(width: u32, height: u32) -> Result<Option<(u32, u32)>> {
+/// On `Some`, the longest side is exactly `MAX_OUTPUT_DIMENSION`, aspect
+/// ratio is preserved by rounding, and each side is at least 1.
+/// Returns `Err` if `width * height` exceeds `MAX_PIXELS`; this is a
+/// post-decode guard — see `decode_image` for the pre-allocation limits.
+fn downscale_target(width: u32, height: u32) -> Result<Option<(u32, u32)>> {
     // Allocation during decode is bounded by the decoder limits in
     // decode_image(); this is a post-decode pixel-count guard.
     if (width as u64) * (height as u64) > MAX_PIXELS {
         anyhow::bail!("image dimensions too large ({width}x{height}, max {MAX_PIXELS} pixels)");
     }
 
-    if width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION {
+    if width <= MAX_OUTPUT_DIMENSION && height <= MAX_OUTPUT_DIMENSION {
         return Ok(None);
     }
-    let scale = MAX_IMAGE_DIMENSION as f64 / width.max(height) as f64;
+    let scale = MAX_OUTPUT_DIMENSION as f64 / width.max(height) as f64;
     let [new_w, new_h] = [width, height].map(|d| (d as f64 * scale).round().max(1.0) as u32);
     Ok(Some((new_w, new_h)))
 }
 
-/// Fetches an image from a URL, converts to RGBA, and returns the data
-/// in the format expected by the `image-data` D-Bus hint:
-/// (width, height, rowstride, has_alpha, bits_per_sample, channels, raw_bytes)
+/// Fetch the image at `url`, decode it, and return it as the RGBA
+/// `image-data` D-Bus hint payload.
 ///
-/// The URL must use the http/https scheme and its host must pass the
-/// config-level `allowed_hosts` check (an empty list imposes no restriction);
-/// both checks run before any network I/O.
+/// On success the image is RGBA8 with its longest side at most 256 px:
+/// larger images are downscaled preserving aspect ratio, smaller ones
+/// pass through unchanged. `Err` means no usable image; the caller
+/// should dispatch the notification without `image_data`.
+///
+/// Before any network I/O, the initial URL must use http/https and its
+/// host must pass `allowed_hosts` (an empty list imposes no restriction).
+/// The caller must supply a `Client` with redirects disabled, since
+/// redirects are not re-checked. The request times out after 5 s;
+/// non-2xx responses, bodies over 20 MiB, decoder limits, and areas
+/// over 50,000,000 px all return `Err`.
 pub async fn fetch_image_as_dbus_hint(
     http: &Client,
-    url_str: &str,
-    allowlist: &AllowedHosts,
+    url: &str,
+    allowed_hosts: &AllowedHosts,
 ) -> Result<ImageData> {
-    // Validate URL scheme - only allow http/https
-    let parsed_url =
-        Url::parse(url_str).with_context(|| format!("invalid image URL '{url_str}'"))?;
+    let parsed_url = Url::parse(url).with_context(|| format!("invalid image URL '{url}'"))?;
 
     if !matches!(parsed_url.scheme(), "http" | "https") {
-        anyhow::bail!("refusing non-http(s) image URL: {url_str}");
+        anyhow::bail!("refusing non-http(s) image URL: {url}");
     }
 
-    allowlist.check_url(&parsed_url)?;
+    allowed_hosts.check_url(&parsed_url)?;
 
     let mut response = http
         .get(parsed_url.as_str())
         .timeout(Duration::from_secs(5))
         .send()
         .await
-        .with_context(|| format!("failed to fetch image from {url_str}"))?;
+        .with_context(|| format!("failed to fetch image from {url}"))?;
 
     let status = response.status();
     if !status.is_success() {
-        anyhow::bail!("HTTP {status} fetching image from {url_str}");
+        anyhow::bail!("HTTP {status} fetching image from {url}");
     }
 
-    // Check Content-Length header as an early rejection (best-effort)
+    // Early rejection only: a missing or lying header is caught by the streaming cap below.
     if let Some(len) = response.content_length()
         && len > MAX_IMAGE_BYTES
     {
-        anyhow::bail!("image response too large ({len} bytes, max {MAX_IMAGE_BYTES}): {url_str}");
+        anyhow::bail!("image response too large ({len} bytes, max {MAX_IMAGE_BYTES}): {url}");
     }
 
     // Stream body with a hard cap (handles missing/lying Content-Length)
@@ -107,24 +126,22 @@ pub async fn fetch_image_as_dbus_hint(
             Ok(Some(chunk)) => {
                 if body.len() as u64 + chunk.len() as u64 > MAX_IMAGE_BYTES {
                     anyhow::bail!(
-                        "image response exceeded size cap ({MAX_IMAGE_BYTES} bytes): {url_str}"
+                        "image response exceeded size cap ({MAX_IMAGE_BYTES} bytes): {url}"
                     );
                 }
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
             Err(e) => {
-                anyhow::bail!("failed to read image body from {url_str}: {e}");
+                anyhow::bail!("failed to read image body from {url}: {e}");
             }
         }
     }
 
-    // Decode and convert to RGBA
-    let img =
-        decode_image(&body).with_context(|| format!("failed to decode image from {url_str}"))?;
+    let img = decode_image(&body).with_context(|| format!("failed to decode image from {url}"))?;
 
     let rgba = if let Some((new_w, new_h)) =
-        resize_target(img.width(), img.height()).with_context(|| format!("image url: {url_str}"))?
+        downscale_target(img.width(), img.height()).with_context(|| format!("image url: {url}"))?
     {
         info!(
             from_w = img.width(),
@@ -133,7 +150,6 @@ pub async fn fetch_image_as_dbus_hint(
             to_h = new_h,
             "Downscaling image"
         );
-        // resize() returns ImageBuffer<Rgba<u8>, _> for a DynamicImage input
         image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3)
     } else {
         img.to_rgba8()
@@ -155,8 +171,13 @@ pub async fn fetch_image_as_dbus_hint(
     })
 }
 
-/// Decode image bytes with strict decoder resource limits, rejecting
-/// decompression bombs before their pixel data is allocated.
+/// Decode `bytes` (format guessed from the content) into a
+/// `DynamicImage`, without resizing or converting to RGBA.
+///
+/// Declared widths/heights over `MAX_DECODE_DIMENSION` (10,000 px) are
+/// rejected from the header before pixel data is allocated; decoder
+/// allocation is capped at `MAX_DECODE_ALLOC` (64 MiB). `Err` on
+/// malformed input or any limit breach.
 fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIMENSION);
@@ -184,13 +205,14 @@ mod tests {
         out
     }
 
-    /// Build a PNG signature + IHDR chunk (8-bit grayscale) with the given
-    /// declared dimensions. The chunk CRCs are correct, so decoder rejection
-    /// is attributable to the declared dimensions rather than corruption.
-    /// Hand-rolled because bomb fixtures need an IHDR that declares
-    /// dimensions with no matching pixel data; a real encoder would have to
-    /// allocate that data first.
-    fn crafted_png_header(width: u32, height: u32) -> Vec<u8> {
+    /// Build a PNG signature + IHDR chunk (8-bit grayscale) declaring the
+    /// given dimensions. No IDAT or pixel data follows.
+    ///
+    /// Hand-rolled because fixtures need declared dimensions with no matching
+    /// pixel data; a real encoder would allocate that data first. CRCs are
+    /// correct, so decoder rejection is attributable to the declared
+    /// dimensions, not corruption.
+    fn png_header_only(width: u32, height: u32) -> Vec<u8> {
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         let mut ihdr = Vec::new();
         ihdr.extend_from_slice(&width.to_be_bytes());
@@ -202,6 +224,7 @@ mod tests {
         png
     }
 
+    /// Extract the `LimitErrorKind` from an `image::ImageError::Limits` error. Panics on any other error.
     fn limits_kind(err: &anyhow::Error) -> image::error::LimitErrorKind {
         let img_err = err
             .downcast_ref::<image::ImageError>()
@@ -217,7 +240,7 @@ mod tests {
         // 20001x20001 grayscale would decode to ~400 MB; exceeds both
         // max_image_width and max_image_height, and the PNG decoder checks
         // header dimensions before allocating pixel data.
-        let png = crafted_png_header(20_001, 20_001);
+        let png = png_header_only(20_001, 20_001);
         let err = decode_image(&png).unwrap_err();
         assert_eq!(
             limits_kind(&err),
@@ -231,7 +254,7 @@ mod tests {
         // declares ~81 MB of decoded pixels, over the 64 MiB allocation cap.
         // The IDAT payload is never decompressed: the decoder consults the
         // declared header size before allocating.
-        let mut png = crafted_png_header(9_000, 9_000);
+        let mut png = png_header_only(9_000, 9_000);
         png.extend_from_slice(&png_chunk(b"IDAT", &[0u8; 8]));
         let err = decode_image(&png).unwrap_err();
         assert_eq!(
@@ -243,7 +266,7 @@ mod tests {
     #[test]
     fn decode_accepts_normal_image() {
         // Positive control: a small image encoded by the crate's own PNG
-        // encoder must pass the decode limits untouched.
+        // encoder must decode normally, with dimensions unchanged.
         let mut buf = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(64, 32)
             .write_to(&mut buf, image::ImageFormat::Png)
@@ -253,67 +276,67 @@ mod tests {
     }
 
     #[test]
-    fn exactly_at_threshold_no_resize() {
-        assert_eq!(resize_target(256, 256).unwrap(), None);
+    fn exactly_at_threshold_no_downscale() {
+        assert_eq!(downscale_target(256, 256).unwrap(), None);
     }
 
     #[test]
-    fn just_below_threshold_no_resize() {
-        assert_eq!(resize_target(255, 255).unwrap(), None);
+    fn just_below_threshold_no_downscale() {
+        assert_eq!(downscale_target(255, 255).unwrap(), None);
     }
 
     #[test]
     fn small_image_passes_through_unchanged() {
-        assert_eq!(resize_target(100, 50).unwrap(), None);
-        assert_eq!(resize_target(1, 1).unwrap(), None);
+        assert_eq!(downscale_target(100, 50).unwrap(), None);
+        assert_eq!(downscale_target(1, 1).unwrap(), None);
     }
 
     #[test]
-    fn width_just_above_threshold_resizes() {
+    fn width_just_above_threshold_downscales() {
         // scale = 256/257 ≈ 0.9961; new_h = round(100 * 0.9961) = 100
-        assert_eq!(resize_target(257, 100).unwrap(), Some((256, 100)));
+        assert_eq!(downscale_target(257, 100).unwrap(), Some((256, 100)));
     }
 
     #[test]
-    fn height_just_above_threshold_resizes() {
+    fn height_just_above_threshold_downscales() {
         // scale = 256/257 ≈ 0.9961; new_w = round(100 * 0.9961) = 100
-        assert_eq!(resize_target(100, 257).unwrap(), Some((100, 256)));
+        assert_eq!(downscale_target(100, 257).unwrap(), Some((100, 256)));
     }
 
     #[test]
-    fn width_well_above_resizes_preserving_aspect_ratio() {
+    fn width_well_above_downscales_preserving_aspect_ratio() {
         // scale = 256/300 ≈ 0.8533; new_h = round(100 * 0.8533) = 85
-        assert_eq!(resize_target(300, 100).unwrap(), Some((256, 85)));
+        assert_eq!(downscale_target(300, 100).unwrap(), Some((256, 85)));
     }
 
     #[test]
-    fn height_well_above_resizes_preserving_aspect_ratio() {
+    fn height_well_above_downscales_preserving_aspect_ratio() {
         // scale = 256/400 = 0.64; new_w = round(100 * 0.64) = 64
-        assert_eq!(resize_target(100, 400).unwrap(), Some((64, 256)));
+        assert_eq!(downscale_target(100, 400).unwrap(), Some((64, 256)));
     }
 
     #[test]
     fn elongated_image_clamps_small_dimension_to_one() {
         // scale = 256/1000 = 0.256; new_h = round(1 * 0.256) = 0 → clamped to 1
-        assert_eq!(resize_target(1000, 1).unwrap(), Some((256, 1)));
+        assert_eq!(downscale_target(1000, 1).unwrap(), Some((256, 1)));
     }
 
     #[test]
     fn bomb_guard_triggers() {
         // 8000 * 7000 = 56_000_000 > MAX_PIXELS (50_000_000)
-        assert!(resize_target(8000, 7000).is_err());
+        assert!(downscale_target(8000, 7000).is_err());
     }
 
     #[test]
     fn just_under_pixel_limit_does_not_trigger_bomb() {
-        // 7071 * 7071 = 49_999_041 ≤ MAX_PIXELS; will resize since > 256
-        let result = resize_target(7071, 7071).unwrap();
+        // 7071 * 7071 = 49_999_041 ≤ MAX_PIXELS; will downscale since > 256
+        let result = downscale_target(7071, 7071).unwrap();
         assert_eq!(result, Some((256, 256)));
     }
 
     #[test]
     fn just_over_pixel_limit_triggers_bomb() {
         // 7072 * 7072 = 50_013_184 > MAX_PIXELS
-        assert!(resize_target(7072, 7072).is_err());
+        assert!(downscale_target(7072, 7072).is_err());
     }
 }
