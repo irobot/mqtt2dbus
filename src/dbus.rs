@@ -30,8 +30,8 @@ pub struct RenderedNotification {
     pub app_name: Rendered,
     pub title: Rendered,
     pub body: Rendered,
-    /// Empty selects the notification daemon's default icon.
-    pub icon: Rendered,
+    /// `None` selects the notification daemon's default icon.
+    pub icon: Option<Rendered>,
     /// `None` sends no image hint. The caller fills this after fetching
     /// the image; dispatch does not fetch.
     pub image_data: Option<ImageData>,
@@ -68,7 +68,7 @@ pub async fn dispatch_notification(
         .notify(
             notification.app_name.as_str(),
             replaces_id,
-            notification.icon.as_str(),
+            notification.icon.as_ref().map_or("", |icon| icon.as_str()),
             notification.title.as_str(),
             notification.body.as_str(),
             notification.actions,

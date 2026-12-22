@@ -74,10 +74,10 @@ struct RollbackRequest {
 /// alignment between parallel arrays.
 struct TopicRuntime {
     rule: Topic,
-    /// Load-time-resolved icon for the rule (`Rendered::EMPTY` = daemon
-    /// default). Resolved once at config load; the payload cannot influence
-    /// it.
-    icon: Rendered,
+    /// Load-time-resolved icon for the rule; `None` when no usable icon
+    /// was provided. Resolved once at config load; the payload cannot
+    /// influence it.
+    icon: Option<Rendered>,
     store: EventStore,
 }
 
@@ -341,7 +341,7 @@ fn handle_payload_input(
 /// check, dedup, key resolution) happens in [`handle_payload_input`].
 fn render_notification(
     rule: &Topic,
-    icon: &Rendered,
+    icon: Option<&Rendered>,
     env: &MessageEnvironment,
     payload: &serde_json::Value,
 ) -> Result<PreparedNotification> {
@@ -367,7 +367,7 @@ fn render_notification(
         app_name: rendered.app_name,
         title: rendered.title,
         body: rendered.body,
-        icon: icon.clone(),
+        icon: icon.cloned(),
         image_data: None,
         actions: dbus_actions,
     };
@@ -389,7 +389,7 @@ fn render_notification(
 /// produced a notification (same mechanism as dispatch failure).
 fn render_or_rollback(
     rule: &Topic,
-    icon: &Rendered,
+    icon: Option<&Rendered>,
     env: &MessageEnvironment,
     payload: &serde_json::Value,
     rule_idx: RuleIndex,
@@ -431,7 +431,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
 
     let mut prepared = render_or_rollback(
         &ctx.runtime.rule,
-        &ctx.runtime.icon,
+        ctx.runtime.icon.as_ref(),
         ctx.env,
         &json_value,
         ctx.rule_idx,
@@ -1000,7 +1000,7 @@ mod tests {
     fn runtime(rule: Topic) -> TopicRuntime {
         TopicRuntime {
             rule,
-            icon: Rendered::EMPTY,
+            icon: None,
             store: EventStore::default(),
         }
     }
@@ -1605,7 +1605,8 @@ mod tests {
                 ignore: Default::default(),
             });
             let payload = json!({"name": "front", "count": 3});
-            let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload).unwrap();
+            let prepared =
+                render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload).unwrap();
             assert_eq!(prepared.spec.title.as_str(), "front");
             assert_eq!(prepared.spec.body.as_str(), "detected 3");
             assert!(prepared.image_url.is_none());
@@ -1628,10 +1629,14 @@ mod tests {
                 retain: None,
                 ignore: Default::default(),
             });
-            rt.icon = Rendered::literal("video-camera");
+            rt.icon = Some(Rendered::literal("video-camera"));
             let payload = json!({"name": "front"});
-            let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload).unwrap();
-            assert_eq!(prepared.spec.icon.as_str(), "video-camera");
+            let prepared =
+                render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload).unwrap();
+            assert_eq!(
+                prepared.spec.icon.as_ref().map(Rendered::as_str),
+                Some("video-camera")
+            );
         }
 
         #[test]
@@ -1658,7 +1663,7 @@ mod tests {
                 ignore: Default::default(),
             });
             let payload = json!({});
-            let result = render_notification(&rt.rule, &rt.icon, &test_env(), &payload);
+            let result = render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload);
             assert!(
                 result.is_err(),
                 "read() must not be callable in the message environment"
@@ -1686,7 +1691,8 @@ mod tests {
                 ignore: Default::default(),
             });
             let payload = json!({"id": "42"});
-            let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload).unwrap();
+            let prepared =
+                render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload).unwrap();
             assert_eq!(
                 prepared.spec.actions,
                 vec!["action_0".to_string(), "Open".to_string()]
@@ -1728,7 +1734,7 @@ mod tests {
                 ignore: Default::default(),
             });
             let payload = json!({});
-            let prepared = render_notification(&rt.rule, &rt.icon, &test_env(), &payload)
+            let prepared = render_notification(&rt.rule, rt.icon.as_ref(), &test_env(), &payload)
                 .expect("dispatch-time rendering should not fail on action templates");
             assert!(prepared.actions.contains_key("action_0"));
         }
@@ -1870,7 +1876,7 @@ mod tests {
             let (tx, mut rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
             let result = render_or_rollback(
                 &rt.rule,
-                &rt.icon,
+                rt.icon.as_ref(),
                 &test_env(),
                 &json_value,
                 RuleIndex::from(0),
