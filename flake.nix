@@ -14,6 +14,7 @@
   }: let
     pname = "mqtt2dbus";
     version = "0.1.0";
+    # This flake targets x86_64-linux only.
     system = "x86_64-linux";
     pkgs = import nixpkgs {
       inherit system;
@@ -27,9 +28,9 @@
     }:
       pkgs.rustPlatform.buildRustPackage {
         inherit pname version doCheck;
-        # The nixpkgs cargo setup hook exports AWS_LC_SYS_USE_SYSTEM=1, which
-        # fails when no system AWS-LC is present; this builds aws-lc-sys from
-        # source instead.
+        # The nixpkgs cargo setup hook sets AWS_LC_SYS_USE_SYSTEM=1,
+        # requiring a system AWS-LC. Disable that hook so aws-lc-sys
+        # builds from source.
         dontCargoUseSystemLibs = true;
         src = pkgs.lib.cleanSource ./.;
         meta.mainProgram = "mqtt2dbus";
@@ -41,9 +42,9 @@
         rustc = toolchain;
         cargo = toolchain;
 
-        # The default rustls backend is pure-Rust TLS with no system
-        # dependencies, so it needs no feature flags; the native-tls
-        # backend links against openssl and must opt out of the defaults.
+        # The rustls backend needs no OpenSSL or system TLS library, so it
+        # uses the crate's default features. The native-tls TLS backend
+        # links OpenSSL and must opt out of those defaults.
         cargoBuildFlags = pkgs.lib.optionals (tlsBackend == "native-tls") [
           "--no-default-features"
           "--features"
@@ -54,14 +55,12 @@
           [
             toolchain
             pkg-config
-            # openssl
           ]
-          # needed to patch the resulting binaries so they can run on other machines.
-          # Otherwise, the produced binaries refer to the "interpreter" (dynamic linker)
-          # by absolute path somewhere in /nix/store and as such will crash on other machines.
-          # ```bash
-          # patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 my_binary
-          # ```
+          # Nix-built binaries embed the dynamic linker (the "interpreter")
+          # by absolute path under /nix/store, which does not exist on
+          # non-Nix systems, so the kernel cannot execute the binary there.
+          # When enablePatchelf is set, patchelf rewrites the interpreter
+          # to the system-standard /lib64/ld-linux-x86-64.so.2.
           ++ pkgs.lib.optionals enablePatchelf [pkgs.patchelf];
 
         buildInputs = with pkgs;
@@ -74,23 +73,19 @@
         meta = {
           description = "MQTT to D-Bus bridge";
           license = pkgs.lib.licenses.mit;
-          # homepage = ...;
         };
       };
   in let
-    # The default backend is rustls (pure-Rust TLS, no OpenSSL dependency);
-    # the native-tls variant remains available for PKCS12-based setups.
     defaultPackage = makeRustPackage {};
     genericLinuxPackage = makeRustPackage {enablePatchelf = true;};
     nativeTlsPackage = makeRustPackage {tlsBackend = "native-tls";};
 
-    # Dev shell for a given TLS backend. The default shell (rustls) needs
-    # no wrapper: the crate's default features are rustls, and the
-    # OpenSSL dependencies are not needed. The native-tls shell wraps
-    # `cargo` so compile-invoking subcommands force the native-tls feature
-    # set, because Cargo has no environment variable for feature selection;
-    # other subcommands (e.g. `cargo fmt`) pass through unchanged, and the
-    # OpenSSL dependencies for linking are provided alongside the wrapper.
+    # mkDevShell builds a `cargo` wrapper that forces
+    # `--no-default-features --features native-tls` for compile-invoking
+    # subcommands (Cargo has no feature-selection environment variable);
+    # other subcommands pass through. The wrapper is defined unconditionally
+    # but only added to PATH for the native-tls shell, which also adds
+    # OpenSSL/pkg-config.
     mkDevShell = {tlsBackend ? "rustls"}: let
       isNativeTls = tlsBackend == "native-tls";
       cargoNativeTls = pkgs.writeShellScriptBin "cargo" ''
@@ -121,16 +116,20 @@
   in {
     packages.${system} = {
       default = defaultPackage;
-      # For non-Nix Linux we need to patch the binary to use a standard interpreter
+      # Non-Nix Linux build: the same package with the interpreter patched (see above).
       genericLinux = genericLinuxPackage;
-      # OpenSSL-based variant for setups that require a PKCS12 identity file
+      # native-tls package: OpenSSL TLS; mTLS identities are PKCS12
+      # files (rustls uses PEM cert/key).
       nativeTls = nativeTlsPackage;
-      # The default builds are rustls; kept as aliases for the historical names
+      # `rustls` and `genericLinuxRustls` are aliases of `default`
+      # and `genericLinux` (both rustls).
       rustls = defaultPackage;
       genericLinuxRustls = genericLinuxPackage;
     };
     homeManagerModules.mqtt2dbus = {lib, ...}: {
       imports = [./modules/home.nix];
+      # Default backendPackages: the two non-patchelf TLS packages;
+      # mkDefault lets a user override this.
       config.services.mqtt2dbus.backendPackages = lib.mkDefault {
         native-tls = nativeTlsPackage;
         rustls = defaultPackage;
@@ -140,6 +139,7 @@
       default = mkDevShell {};
       nativeTls = mkDevShell {tlsBackend = "native-tls";};
     };
+    # Same packages as above, but with tests enabled.
     checks.x86_64-linux.default = defaultPackage // {doCheck = true;};
     checks.x86_64-linux.nativeTls = nativeTlsPackage // {doCheck = true;};
   };
