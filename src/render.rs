@@ -1136,7 +1136,7 @@ mod tests {
         fn test_payload_controlled_url_to_allowed_host_passes_at_click() {
             let env = test_msg_env();
             let ctx = render_ctx(r#"{"url": "http://example.com/open"}"#);
-            let allowlist = AllowedHosts::from_templates(
+            let allowed_hosts = AllowedHosts::from_templates(
                 vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
                 &test_load_env(),
             )
@@ -1162,7 +1162,7 @@ mod tests {
             let rendered = topic.render(&env, &ctx).expect("render should succeed");
             let action = &rendered.actions[0].action;
             let executable = action
-                .to_executable(&env, &ctx, &allowlist)
+                .to_executable(&env, &ctx, &allowed_hosts)
                 .expect("allowed host should pass click-time validation");
             match executable {
                 ExecutableAction::Url(url) => {
@@ -1344,7 +1344,7 @@ mod tests {
 
         #[test]
         fn test_payload_controlled_url_to_disallowed_host_rejected() {
-            let allowlist = AllowedHosts::from_templates(
+            let allowed_hosts = AllowedHosts::from_templates(
                 vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
                 &test_load_env(),
             )
@@ -1352,7 +1352,7 @@ mod tests {
             let err = render_url(
                 "{{ url }}",
                 r#"{"url": "http://169.254.169.254/latest/meta-data"}"#,
-                &allowlist,
+                &allowed_hosts,
             )
             .expect_err("validation should reject the disallowed host");
             assert!(err.to_string().contains("allowed_hosts"), "got: {err}");
@@ -1360,7 +1360,7 @@ mod tests {
 
         #[test]
         fn test_url_template_on_allowed_host_returns_rendered_url() {
-            let allowlist = AllowedHosts::from_templates(
+            let allowed_hosts = AllowedHosts::from_templates(
                 vec![crate::urlpolicy::HostTemplate::new(tmpl("example.com"))],
                 &test_load_env(),
             )
@@ -1368,7 +1368,7 @@ mod tests {
             let rendered = render_url(
                 "https://example.com/{{ id }}",
                 r#"{"id": "42"}"#,
-                &allowlist,
+                &allowed_hosts,
             )
             .unwrap();
             assert_eq!(rendered.as_str(), "https://example.com/42");

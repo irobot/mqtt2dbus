@@ -2651,30 +2651,30 @@ navigate = "https://example.com""#,
         use super::*;
 
         #[test]
-        fn test_load_valid_toml_allowlist() -> Result<()> {
+        fn test_load_valid_toml_allowed_hosts() -> Result<()> {
             let path = write_temp_config("allowed_hosts = [\"Frigate.Example.com\"]\n");
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
-            let allowlist = config
+            let allowed_hosts = config
                 .allowed_hosts
                 .expect("field should be present as Some");
-            assert!(!allowlist.is_empty());
+            assert!(!allowed_hosts.is_empty());
             // Entries are lowercased at load; matching is case-insensitive.
-            assert!(allowlist.check_host("frigate.example.com").is_ok());
-            assert!(allowlist.check_host("evil.com").is_err());
+            assert!(allowed_hosts.check_host("frigate.example.com").is_ok());
+            assert!(allowed_hosts.check_host("evil.com").is_err());
             Ok(())
         }
 
         #[test]
-        fn test_load_valid_json_allowlist() -> Result<()> {
+        fn test_load_valid_json_allowed_hosts() -> Result<()> {
             let path = write_temp_json_config(r#"{"allowed_hosts": ["example.com"]}"#);
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
-            let allowlist = config
+            let allowed_hosts = config
                 .allowed_hosts
                 .expect("field should be present as Some");
-            assert!(!allowlist.is_empty());
-            assert!(allowlist.check_host("example.com").is_ok());
+            assert!(!allowed_hosts.is_empty());
+            assert!(allowed_hosts.check_host("example.com").is_ok());
             Ok(())
         }
 
@@ -2734,11 +2734,11 @@ navigate = "https://example.com""#,
             let env = test_env(&[("ALLOWED_HOST", "frigate.example.com")]);
             let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-            let allowlist = config
+            let allowed_hosts = config
                 .allowed_hosts
                 .expect("field should be present as Some");
-            assert!(allowlist.check_host("frigate.example.com").is_ok());
-            assert!(allowlist.check_host("evil.com").is_err());
+            assert!(allowed_hosts.check_host("frigate.example.com").is_ok());
+            assert!(allowed_hosts.check_host("evil.com").is_err());
             Ok(())
         }
 
@@ -2756,10 +2756,10 @@ navigate = "https://example.com""#,
             let path = write_temp_config("allowed_hosts = []\n");
             let config = load_config_files(&[path.path().to_path_buf()], &test_load_env())?;
 
-            let allowlist = config
+            let allowed_hosts = config
                 .allowed_hosts
                 .expect("empty list should finalize as Some(empty)");
-            assert!(allowlist.is_empty());
+            assert!(allowed_hosts.is_empty());
             Ok(())
         }
 
@@ -2773,9 +2773,9 @@ navigate = "https://example.com""#,
                 &test_load_env(),
             )?;
 
-            let allowlist = config.allowed_hosts.expect("field should be present");
-            assert!(allowlist.check_host("second.com").is_ok());
-            assert!(allowlist.check_host("first.com").is_err());
+            let allowed_hosts = config.allowed_hosts.expect("field should be present");
+            assert!(allowed_hosts.check_host("second.com").is_ok());
+            assert!(allowed_hosts.check_host("first.com").is_err());
             Ok(())
         }
 
@@ -2789,8 +2789,8 @@ navigate = "https://example.com""#,
                 &test_load_env(),
             )?;
 
-            let allowlist = config.allowed_hosts.expect("base value should be kept");
-            assert!(allowlist.check_host("base.com").is_ok());
+            let allowed_hosts = config.allowed_hosts.expect("base value should be kept");
+            assert!(allowed_hosts.check_host("base.com").is_ok());
             // The second file's settings still merge in even though it
             // omits allowed_hosts.
             assert_eq!(

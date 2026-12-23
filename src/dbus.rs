@@ -131,14 +131,14 @@ async fn publish_mqtt_action<P: MqttPublisher>(
 /// failure is logged and the click dropped; a consumed entry is not
 /// restored, so a second click finds no entry. Returns `Ok(())` when the
 /// signal stream ends and `Err` if proxy/subscription setup fails; the
-/// caller does not restart it. `env`, `allowlist`, and `publisher` are
+/// caller does not restart it. `env`, `allowed_hosts`, and `publisher` are
 /// taken by value because the listener is spawned once and moved into its
 /// task.
 pub async fn action_invoked_listener<P: MqttPublisher>(
     bus: Arc<Connection>,
     active: Arc<ActiveEvents>,
     env: MessageEnvironment,
-    allowlist: AllowedHosts,
+    allowed_hosts: AllowedHosts,
     publisher: P,
 ) -> Result<()> {
     let proxy = NotificationsProxy::new(&bus)
@@ -171,7 +171,7 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
         // `take()` under the entry's retention policy. The command binary is a
         // literal config value; only its arguments are rendered.
         let ctx = minijinja::Value::from(minijinja::value::Serde(&entry.payload));
-        let executable = match action.to_executable(&env, &ctx, &allowlist) {
+        let executable = match action.to_executable(&env, &ctx, &allowed_hosts) {
             Ok(executable) => executable,
             Err(e) => {
                 warn!(
