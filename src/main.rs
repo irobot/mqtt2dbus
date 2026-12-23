@@ -1,3 +1,12 @@
+//! MQTT-to-desktop-notification bridge.
+//!
+//! Each MQTT publish is matched against the configured topic rules; a
+//! matching message is screened (JSON validation, deny-list, dedup),
+//! rendered into a desktop notification, and dispatched over D-Bus with
+//! an optional fetched image. Action clicks are rendered against the
+//! retained payload at click time and open a URL, run a command, or
+//! publish an MQTT message.
+
 mod active;
 mod config;
 mod dbus;
@@ -47,9 +56,8 @@ use crate::{
 const MAX_MQTT_PACKET_SIZE: usize = 1024 * 1024;
 
 /// Capacity of the dedup-rollback channel (spawned dispatch task → event
-/// loop). Bounded and best-effort: dispatch failures arrive sparsely, so
-/// a full channel means something is already wrong; the send then warns
-/// and drops.
+/// loop). Bounded and best-effort: a full channel means a send warns and
+/// drops the request.
 const ROLLBACK_CHANNEL_CAPACITY: usize = 256;
 
 /// Maximum number of concurrently in-flight dispatch tasks (D-Bus proxy
@@ -76,30 +84,38 @@ struct TopicRuntime {
     store: EventStore,
 }
 
-/// Helper struct for [`handle_mqtt_payload`].
+/// Helper struct for [`dispatch_mqtt_payload`].
 ///
 /// Bundles the shared dependencies (D-Bus connection, HTTP client, template
 /// environment, the selected topic rule with its event store) with the
 /// per-message data (topic, payload) needed to handle a single MQTT publish.
 struct NotificationContext<'a> {
+    /// D-Bus session connection, shared with the dispatch task.
     bus: &'a Arc<Connection>,
     /// The actual topic on which the message was published.
     /// In contrast, `runtime.finalized.rule.pattern` could be a broad match pattern
     /// such as `frigate/#`.
     topic: &'a str,
+    /// Raw publish bytes.
     payload: &'a [u8],
+    /// Client for image fetches.
     http: &'a Client,
+    /// The selected rule, mutably borrowed (sole access while handling
+    /// this message).
     runtime: &'a mut TopicRuntime,
     /// Position of the selected rule in the config-order `TopicRuntime`s
     /// slice; the namespace for [`ActiveEvents`] payload records and the
     /// `First` retention scan.
     rule_idx: RuleIndex,
+    /// Template environment for this message (`env()` only, no `read()`).
     env: &'a MessageEnvironment,
+    /// Click-time registry for dispatched notifications.
     active_events: &'a Arc<ActiveEvents>,
     /// Bounded rollback channel back to the event-loop task, which owns
-    /// the task-local lock-free per-rule event stores. The spawned dispatch
-    /// task cannot touch those directly, so dispatch failures hand the
-    /// resolved event key back through this channel.
+    /// the per-rule event stores (confined to that task, accessed
+    /// sequentially). The spawned dispatch task cannot touch those
+    /// directly, so dispatch failures hand the resolved event key back
+    /// through this channel.
     rollback_tx: &'a tokio::sync::mpsc::Sender<RollbackRequest>,
     /// Caps concurrent dispatch tasks (see MAX_CONCURRENT_DISPATCHES).
     dispatch_sem: &'a Arc<tokio::sync::Semaphore>,
@@ -109,12 +125,15 @@ struct NotificationContext<'a> {
     allowlist: &'a Arc<AllowedHosts>,
 }
 
-/// Output of the pure decision phase: everything needed to dispatch a
-/// notification, minus the I/O (image fetch + D-Bus call).
+/// Output of rendering one message: the rendered D-Bus notification, the
+/// image URL to fetch, and the raw actions for click-time rendering.
+/// `event_key` and `rollback` start as `None` and are filled in by the
+/// caller from the resolved key; `retain` carries the rule's click-time
+/// retention policy.
 struct PreparedNotification {
-    /// Fully rendered spec. `image_data` is always `None` here — the I/O task
-    /// fills it in after fetching.
-    pub spec: RenderedNotification,
+    /// Fully rendered notification. `image_data` is always `None` here —
+    /// the I/O task fills it in after fetching.
+    pub notification: RenderedNotification,
     /// Rendered image URL to fetch (if the topic rule has one).
     pub image_url: Option<Rendered>,
     /// Raw (unrendered) actions keyed by D-Bus action key (`action_{i}`).
@@ -126,14 +145,16 @@ struct PreparedNotification {
     /// the spawned task sends this over the rollback channel so the
     /// event-loop task can apply [`EventStore::forget`].
     pub rollback: Option<EventKey>,
+    /// The rule's click-time retention policy, copied into the registry
+    /// entry when the notification is dispatched.
     pub retain: RetainStrategy,
 }
 
 /// Best-effort dedup-state rollback request: the event-loop task drains
 /// these and applies [`EventStore::forget`]. `latest_payloads` is not
 /// rolled back — an observed-but-not-dispatched payload still counts as an
-/// observation, and the next observation refreshes it. Acceptable under
-/// QoS 0.
+/// observation and is refreshed by the next observation recorded for that
+/// key.
 fn request_rollback(
     tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
     rule_idx: RuleIndex,
@@ -158,12 +179,10 @@ fn request_rollback(
 /// Drain pending rollback requests (non-blocking) and apply
 /// [`EventStore::forget`] on the store of the rule identified by each
 /// request's `rule_idx` (a [`RuleIndex`] into the runtimes slice).
-/// Out-of-range indices (only reachable via direct
-/// construction, e.g. in tests) warn and drop rather than panic, preserving
-/// the best-effort property of the rollback channel. Called on every
-/// event-loop iteration; a rollback therefore applies on the next MQTT
-/// event — prompt application would require restructuring the poll loop
-/// with `tokio::select!`, not worth it under QoS 0.
+/// Out-of-range indices warn and drop rather than panic, preserving the
+/// best-effort property of the rollback channel. Called on every
+/// event-loop iteration (after each `poll()` result), so a rollback may
+/// wait until the next poll completes.
 fn drain_rollbacks(
     rx: &mut tokio::sync::mpsc::Receiver<RollbackRequest>,
     runtimes: &mut [TopicRuntime],
@@ -190,8 +209,8 @@ fn drain_rollbacks(
 /// Select the rule that handles a message on the given topic, returning its
 /// [`RuleIndex`] in `runtimes` alongside a mutable reference. The first
 /// matching rule in config order wins. The index is a stable namespace key
-/// for [`ActiveEvents`] as long as `topic_runtimes` is never reordered or
-/// resized after startup (it is not: it is built once from config order).
+/// for [`ActiveEvents`]: it is built once from config order and never
+/// reordered or resized.
 fn select_rule<'a>(
     runtimes: &'a mut [TopicRuntime],
     topic: &str,
@@ -209,7 +228,8 @@ fn escape_for_log(s: &str) -> String {
     s.escape_default().to_string()
 }
 
-/// Bounded, escaped preview of raw MQTT payload bytes for log messages.
+/// First 256 characters of `payload` if it is valid UTF-8, escaped via
+/// `escape_for_log`; `"<invalid utf-8>"` otherwise.
 fn payload_preview(payload: &[u8]) -> String {
     match std::str::from_utf8(payload) {
         Ok(s) => escape_for_log(&s.chars().take(256).collect::<String>()),
@@ -246,16 +266,15 @@ fn is_ignored(rule: &Topic, payload: &serde_json::Value) -> bool {
     false
 }
 
-/// Caller-side input handling for a single, already-selected rule: parse,
-/// object check, deny-list check, event-key resolution, dedup, and the
-/// observation record for click-time rendering.
-///
-/// Returns:
-/// - `Ok(None)` when the message should be silently skipped (non-object JSON,
-///   matched by the deny-list, or suppressed by the event store).
-/// - `Ok(Some((payload, resolved_key)))` to proceed to rendering.
-/// - `Err` for malformed JSON.
-fn handle_payload_input(
+/// Parse, validate, and screen one message for an already-selected rule.
+/// Side effects: records a click-time observation (before dedup, only when
+/// the rule has actions and the key resolves) and, when `event_key` is
+/// configured, commits dedup state immediately — even if later rendering or
+/// dispatch fails, so callers must request rollback on those failures.
+/// Returns `Ok(None)` to silently skip (non-object JSON, deny-list match,
+/// or dedup suppression); `Ok(Some((payload, resolved_key)))` to proceed to
+/// rendering; `Err` only for malformed JSON.
+fn screen_payload(
     runtime: &mut TopicRuntime,
     rule_idx: RuleIndex,
     active_events: &ActiveEvents,
@@ -265,7 +284,6 @@ fn handle_payload_input(
     let TopicRuntime { finalized, store } = runtime;
     let rule = &finalized.rule;
 
-    // Parse and validate JSON payload
     let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
         format!(
             "failed to parse JSON on topic {}. json (truncated): {}",
@@ -303,8 +321,8 @@ fn handle_payload_input(
     // Record the observation for click-time rendering (`Last` retention
     // resolves clicks against the newest observed payload). Runs for every
     // observed payload — emits and suppressions alike; suppression affects
-    // popup policy only, not retention. Skipped for rules without actions:
-    // nothing can ever read the recorded payload.
+    // notification policy only, not retention. Skipped for rules without
+    // actions: nothing can ever read the recorded payload.
     if !rule.actions.is_empty()
         && let Some(key) = &resolved_key
     {
@@ -332,23 +350,23 @@ fn handle_payload_input(
     Ok(Some((json_value, resolved_key)))
 }
 
-/// Render templates for an already-validated JSON object and build the
-/// D-Bus spec plus the raw action map. Input handling (parsing, object
-/// check, dedup, key resolution) happens in [`handle_payload_input`].
+/// Render title/body/image and action *labels* for an already-validated
+/// JSON object, and build the D-Bus notification plus the raw action map.
+/// Action payload templates are not evaluated (click-time only); the
+/// load-time-resolved `icon` is passed through unrendered. The returned
+/// `PreparedNotification` has `event_key`/`rollback` set to `None` for the
+/// caller to fill.
 fn render_notification(
     rule: &Topic,
     icon: Option<&Rendered>,
     env: &MessageEnvironment,
     payload: &serde_json::Value,
 ) -> Result<PreparedNotification> {
-    // Build minijinja context (single parse, no double-decode)
     let template_ctx = minijinja::Value::from(minijinja::value::Serde(payload));
 
-    // Render templates; action payloads stay raw for click time
     let rendered = rule.render(env, &template_ctx)?;
     tracing::debug!(rendered = ?rendered, "rendered topic");
 
-    // Build D-Bus flat action array + raw action map simultaneously
     let mut dbus_actions: Vec<String> = Vec::with_capacity(rendered.actions.len() * 2);
     let mut actions: HashMap<String, Action> = HashMap::with_capacity(rendered.actions.len());
 
@@ -358,8 +376,7 @@ fn render_notification(
         actions.insert(key, ra.action.clone());
     }
 
-    // Build the spec (image_data filled later by I/O task)
-    let spec = RenderedNotification {
+    let notification = RenderedNotification {
         app_name: rendered.app_name,
         title: rendered.title,
         body: rendered.body,
@@ -369,10 +386,11 @@ fn render_notification(
     };
 
     Ok(PreparedNotification {
-        spec,
+        notification,
         image_url: rendered.image,
         actions,
-        // event_key/rollback are resolved by the caller (handle_payload_input).
+        // event_key/rollback are set by dispatch_mqtt_payload from the
+        // resolved key returned by screen_payload.
         event_key: None,
         rollback: None,
         retain: rule.retain_strategy(),
@@ -380,7 +398,7 @@ fn render_notification(
 }
 
 /// Render templates for an already-committed payload. If rendering fails
-/// after [`handle_payload_input`] committed the dedup state, request
+/// after [`screen_payload`] committed the dedup state, request
 /// rollback so the commit does not permanently suppress a key that never
 /// produced a notification (same mechanism as dispatch failure).
 fn render_or_rollback(
@@ -395,13 +413,18 @@ fn render_or_rollback(
     render_notification(rule, icon, env, payload).inspect_err(|_| {
         // No notification will be dispatched for this key; roll the
         // committed dedup state back. No-op when the key did not resolve
-        // (rules without a resolved key never committed).
+        // (an unresolved key commits no dedup state).
         request_rollback(rollback_tx, rule_idx, resolved_key);
     })
 }
 
-/// MQTT Message Handling
-async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
+/// Handle one MQTT publish for its selected rule. Acquires a dispatch
+/// permit *before* input handling, so a saturated semaphore drops the
+/// message with `Ok(())` and no dedup commit. Returns `Err` only for
+/// malformed JSON or render failure; suppressed/ignored messages return
+/// `Ok(())`. On success it spawns the image-fetch + D-Bus dispatch task
+/// (holding the permit for the task's lifetime) and returns immediately.
+async fn dispatch_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     // Acquiring the dispatch permit before input handling means a rejected
     // message neither commits dedup state nor records an observation, so no
     // rollback request is needed (unlike render/dispatch failures, which
@@ -414,7 +437,7 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
         return Ok(());
     };
 
-    let Some((json_value, resolved_key)) = handle_payload_input(
+    let Some((json_value, resolved_key)) = screen_payload(
         ctx.runtime,
         ctx.rule_idx,
         ctx.active_events,
@@ -437,7 +460,6 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     prepared.event_key = resolved_key.clone();
     prepared.rollback = resolved_key;
 
-    // fetch image + dispatch D-Bus notification
     let bus = Arc::clone(ctx.bus);
     let http = (*ctx.http).clone();
     let active = Arc::clone(ctx.active_events);
@@ -445,7 +467,6 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     let rule_idx = ctx.rule_idx;
     let allowlist = Arc::clone(ctx.allowlist);
     tokio::spawn(async move {
-        // Held for the lifetime of the task; released when it completes.
         let _dispatch_permit = dispatch_permit;
         let Ok(proxy) = NotificationsProxy::new(&bus).await.inspect_err(|e| {
             error!(error = %e, "failed to create D-Bus proxy");
@@ -465,14 +486,16 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
             None
         };
 
-        // fixme(rename): Is `RenderedNotification` <=> dbus notification payload?
-        let mut spec = prepared.spec;
-        spec.image_data = image_data;
+        let mut notification = prepared.notification;
+        notification.image_data = image_data;
 
-        let Ok(id) = dispatch_notification(&proxy, spec).await.inspect_err(|e| {
-            error!(error = %e, "notification dispatch failed");
-            request_rollback(&rollback_tx, rule_idx, prepared.rollback.as_ref());
-        }) else {
+        let Ok(id) = dispatch_notification(&proxy, notification)
+            .await
+            .inspect_err(|e| {
+                error!(error = %e, "notification dispatch failed");
+                request_rollback(&rollback_tx, rule_idx, prepared.rollback.as_ref());
+            })
+        else {
             return;
         };
         info!(id = id, "dbus notification sent");
@@ -496,7 +519,8 @@ async fn handle_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Whether the resolved TLS config includes client credentials (mTLS).
+/// True when the backend's client-identity field is present
+/// (`client_auth` under rustls, `pkcs12_identity` under native-tls).
 fn tls_has_client_auth(tls: &ResolvedTls) -> bool {
     #[cfg(feature = "rustls")]
     {
@@ -508,8 +532,11 @@ fn tls_has_client_auth(tls: &ResolvedTls) -> bool {
     }
 }
 
-/// Read TLS files from disk and construct a rumqttc `Transport`.
-/// Returns `Ok(Transport::Tcp)` if no TLS config is present.
+/// Build the rumqttc `Transport` for `tls`: `Transport::Tcp` when `None`;
+/// otherwise read the CA file (and, per backend, the client certificate/key
+/// or PKCS12 identity) via the bounded reader and construct a `Tls`
+/// configuration. Any read failure is an `Err` naming the file; no partial
+/// transport is returned.
 fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> {
     let Some(tls) = tls else {
         return Ok(rumqttc::Transport::Tcp);
@@ -571,11 +598,14 @@ fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> 
     }
 }
 
-/// Connect to the MQTT broker and subscribe to all configured topics.
-///
-/// Subscribes with QoS 0 (AtMostOnce): messages published during a disconnect
-/// are lost. This is deliberate — for a notification bridge, stale
-/// notifications are worse than no notification at all.
+/// Subscribe to all `patterns` at QoS 0 (`AtMostOnce`), then perform an
+/// initial `poll()` to establish the connection. QoS 0 is deliberate:
+/// messages published during a disconnect are lost, but stale
+/// notifications are worse than missed ones. A 60 s keep-alive and the
+/// [`MAX_MQTT_PACKET_SIZE`] packet-size cap are configured on the MQTT
+/// options. Credentials are set only when *both* username and password
+/// are present; a lone username or password is silently ignored. Any
+/// subscribe or initial-poll failure is an `Err`.
 async fn setup_mqtt(
     mqtt: &ResolvedMqtt,
     patterns: impl IntoIterator<Item = &'_ str>,
@@ -584,9 +614,6 @@ async fn setup_mqtt(
     let client_id = format!("mqtt2dbus-{}", std::process::id());
     let mut mqtt_opts = MqttOptions::new(client_id, mqtt.host.as_str(), mqtt.port.as_u16());
     mqtt_opts.set_keep_alive(Duration::from_secs(60));
-    // Cap packet size explicitly instead of relying on rumqttc's
-    // implementation-defined default: oversized incoming packets are rejected
-    // before they can be buffered (see MAX_MQTT_PACKET_SIZE).
     mqtt_opts.set_max_packet_size(MAX_MQTT_PACKET_SIZE, MAX_MQTT_PACKET_SIZE);
 
     if let (Some(user), Some(pass)) = (&mqtt.username, &mqtt.password) {
@@ -615,7 +642,7 @@ async fn setup_mqtt(
         "Connecting to MQTT"
     );
 
-    // Connect and subscribe
+    // Initial poll establishes the connection.
     event_loop
         .poll()
         .await
@@ -628,17 +655,13 @@ async fn setup_mqtt(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Subscriber-layer log rate limiter. The throttle is a tracing filter
-    // (not a layer), attached to the fmt layer so suppressed events never
-    // reach the formatter. High-cardinality fields (raw MQTT topic,
-    // payload-resolved event keys, payload-derived error chains, and the
-    // payload-rendered topic snapshot) are excluded from signatures so a
-    // hostile publisher cannot mint unbounded signature churn; the
-    // signature space is otherwise a small fixed set (level x message
-    // template x target x stable fields), capped by LRU eviction.
+    // Log rate limiting (token bucket). High-cardinality fields a publisher
+    // can vary (topic, event_key, key, error, rendered snapshot) are
+    // excluded from signatures so they cannot mint unbounded signature
+    // churn.
     //
-    // The explicit LevelFilter::INFO preserves the default max level of
-    // tracing_subscriber::fmt::init(), which a bare Registry does not impose.
+    // The explicit INFO filter preserves tracing_subscriber::fmt::init()'s
+    // default max level, which a bare Registry does not impose.
     let rate_limit = tracing_throttle::TracingRateLimitLayer::builder()
         .with_policy(
             tracing_throttle::Policy::token_bucket(10.0, 1.0)
@@ -743,13 +766,12 @@ async fn main() -> Result<()> {
         anyhow::bail!("config contains no topic rules; add at least one [[topics]] entry");
     }
 
-    // Per-message environment: `env()` only (no `read()` — the MQTT payload
+    // Message environment: `env()` only (no `read()` — the MQTT payload
     // is part of the template context here).
     let mut env = build_message_environment();
     let settings_value = Value::from(minijinja::value::Serde(settings.clone()));
     env.add_global("settings", settings_value.clone());
 
-    // Connect to the D-Bus session bus
     info!("Connecting to D-Bus session bus...");
     let bus = Arc::new(
         Connection::session()
@@ -757,7 +779,6 @@ async fn main() -> Result<()> {
             .context("Failed to connect to D-Bus session bus")?,
     );
 
-    // Build one runtime per finalized topic, in config order.
     let mut topic_runtimes: Vec<TopicRuntime> = topics
         .into_iter()
         .map(|finalized| TopicRuntime {
@@ -766,7 +787,6 @@ async fn main() -> Result<()> {
         })
         .collect();
 
-    // Set up MQTT
     let (client, mut event_loop) = setup_mqtt(
         &mqtt,
         topic_runtimes
@@ -775,7 +795,6 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    // Create an HTTP client for fetching images
     let http = Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(Policy::none())
@@ -785,8 +804,8 @@ async fn main() -> Result<()> {
     let active_for_event_loop = Arc::clone(&active);
     let dispatch_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISPATCHES));
 
-    // Clone client to be able to resubscribe on reconnect.
-    let mqtt_client = client.clone();
+    // Clone the client for resubscribing on reconnect.
+    let resubscribe_client = client.clone();
 
     // Clone bus for the event loop (original is used by D-Bus signal listeners)
     let bus_for_event_loop = bus.clone();
@@ -800,13 +819,8 @@ async fn main() -> Result<()> {
 
         // Dedup state is confined to this task: payloads are processed
         // sequentially here, so no Arc/Mutex is needed. State is lost on
-        // restart; persistence is future work. Each topic rule carries its
-        // own event store, keeping event keys scoped per rule.
-        //
-        // Rollback channel: spawned dispatch tasks report failed dispatches
-        // here (they cannot touch the task-local stores directly); drained
-        // non-blocking on every iteration, so a rollback applies on the
-        // next MQTT event.
+        // restart. Each topic rule carries its own event store, keeping
+        // event keys scoped per rule.
         let (rollback_tx, mut rollback_rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
         let mut needs_resubscribe = false;
         loop {
@@ -820,9 +834,8 @@ async fn main() -> Result<()> {
                     if needs_resubscribe {
                         let mut all_ok = true;
                         for rt in &topic_runtimes {
-                            // QoS 0 (AtMostOnce): deliberate — stale notifications
-                            // are worse than no notification after a reconnect.
-                            match mqtt_client
+                            // QoS 0, as in setup_mqtt.
+                            match resubscribe_client
                                 .subscribe(
                                     rt.finalized.rule.pattern.as_str().to_string(),
                                     QoS::AtMostOnce,
@@ -852,15 +865,12 @@ async fn main() -> Result<()> {
                         continue;
                     };
 
-                    // First matching rule in config order handles the
-                    // message; when none matches there is nothing to render,
-                    // so skip it entirely.
                     let Some((rule_idx, runtime)) =
                         select_rule(&mut topic_runtimes, &publish.topic)
                     else {
-                        // To receive a message, it must have been published on a topic that we
-                        // have subscribed to - one of the topic_runtimes' topics.
-                        // Why are we receiving a message for a topic we're not subscribed to?!
+                        // No configured pattern matched; warn and skip
+                        // (subscriptions are built from the same patterns,
+                        // so this is defensive).
                         warn!(topic = %escape_for_log(&publish.topic), "No rule matched topic");
                         continue;
                     };
@@ -879,21 +889,15 @@ async fn main() -> Result<()> {
                         allowlist: &allowlist,
                     };
 
-                    if let Err(e) = handle_mqtt_payload(ctx).await {
+                    if let Err(e) = dispatch_mqtt_payload(ctx).await {
                         error!(error = ?e, "mqtt payload error");
                     }
                 }
                 Err(e) => {
                     error!(error = %e, "MQTT error");
                     drain_rollbacks(&mut rollback_rx, &mut topic_runtimes);
-                    // Auto-reconnect relies on poll() retrying on the next
-                    // iteration; it re-establishes the connection itself.
-                    // Re-subscription is manual (clean_session = true drops
-                    // subscriptions), and messages published during the
-                    // disconnect window are lost — QoS 0 is deliberate, see
-                    // the subscribe() comments above.
                     needs_resubscribe = true;
-                    // Wait a few seconds before retrying to avoid flooding the logs with errors
+                    // Back off 5 s before retrying.
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
@@ -910,8 +914,8 @@ async fn main() -> Result<()> {
     };
 
     // Spawn D-Bus signal listener tasks. The MQTT client is cloneable:
-    // a third clone serves the click-time publish path (the other two
-    // drive the event loop and reconnect resubscribes).
+    // a third clone serves the click-time publish path (the others are
+    // the resubscribe handle and the handle disconnected at shutdown).
     {
         let bus = bus.clone();
         let active = Arc::clone(&active);
@@ -938,7 +942,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Keep the process alive
     info!("Bridge is running. Press Ctrl+C to stop.");
     tokio::signal::ctrl_c().await?;
     info!("Shutting down...");
@@ -1066,8 +1069,7 @@ mod tests {
                 ignore: Default::default(),
             });
             let active = ActiveEvents::default();
-            let result =
-                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/1", b"[1,2,3]");
+            let result = screen_payload(&mut rt, RuleIndex::from(0), &active, "cam/1", b"[1,2,3]");
             assert!(result.unwrap().is_none());
         }
 
@@ -1087,8 +1089,7 @@ mod tests {
                 ignore: Default::default(),
             });
             let active = ActiveEvents::default();
-            let result =
-                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", b"not json");
+            let result = screen_payload(&mut rt, RuleIndex::from(0), &active, "t", b"not json");
             assert!(result.is_err());
         }
 
@@ -1131,7 +1132,7 @@ mod tests {
 
             let ignored = json!({"after": {"id": "abc", "data": {"person": "me"}}});
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1147,7 +1148,7 @@ mod tests {
             // message did not commit dedup state.
             let other = json!({"after": {"id": "abc", "data": {"person": "bob"}}});
             assert!(
-                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", &to_bytes(&other))
+                screen_payload(&mut rt, RuleIndex::from(0), &active, "t", &to_bytes(&other))
                     .unwrap()
                     .is_some(),
                 "non-matching message with the same key should proceed"
@@ -1155,7 +1156,7 @@ mod tests {
 
             // Repeating the non-matching payload is now dedup-suppressed.
             assert!(
-                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "t", &to_bytes(&other))
+                screen_payload(&mut rt, RuleIndex::from(0), &active, "t", &to_bytes(&other))
                     .unwrap()
                     .is_none(),
                 "repeat should be suppressed by dedup"
@@ -1168,7 +1169,7 @@ mod tests {
             let active = ActiveEvents::default();
             let ignored = json!({"after": {"id": "abc", "data": {"person": "me"}}});
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1203,7 +1204,7 @@ mod tests {
             let active = ActiveEvents::default();
             let payload = json!({"after": {"data": {"person": "Me"}}});
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1221,7 +1222,7 @@ mod tests {
             let active = ActiveEvents::default();
             let payload = json!({"after": {"data": {"person": "alice"}}});
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1239,7 +1240,7 @@ mod tests {
             let active = ActiveEvents::default();
             let payload = json!({"after": {"data": {"person": "bob", "camera": "porch"}}});
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1257,7 +1258,7 @@ mod tests {
             let active = ActiveEvents::default();
             let payload = json!({"after": {}});
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1276,7 +1277,7 @@ mod tests {
                 let active = ActiveEvents::default();
                 let payload = json!({"after": {"data": {"person": value}}});
                 assert!(
-                    handle_payload_input(
+                    screen_payload(
                         &mut rt,
                         RuleIndex::from(0),
                         &active,
@@ -1299,7 +1300,7 @@ mod tests {
             let active = ActiveEvents::default();
             let payload = json!({"after": {"data": {"count": 42}}});
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1317,7 +1318,7 @@ mod tests {
             let active = ActiveEvents::default();
             let payload = json!({"after": {"data": {"person": "me"}}});
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1352,9 +1353,9 @@ mod tests {
             let active = ActiveEvents::default();
             let payload = json!({"after": {"id": "abc", "severity": "alert"}});
 
-            // decide → commit → record sequence: the key resolves and the
-            // observation lands in the registry.
-            let (_, resolved_key) = handle_payload_input(
+            // The observation is recorded before dedup decides, so the
+            // key resolves and the observation lands in the registry.
+            let (_, resolved_key) = screen_payload(
                 &mut rt,
                 RuleIndex::from(0),
                 &active,
@@ -1401,7 +1402,7 @@ mod tests {
             let active = ActiveEvents::default();
 
             // First sighting emits.
-            let first = handle_payload_input(
+            let first = screen_payload(
                 &mut rt,
                 RuleIndex::from(0),
                 &active,
@@ -1411,7 +1412,7 @@ mod tests {
             assert!(first.unwrap().is_some());
 
             // Identical repeat is suppressed before rendering.
-            let repeat = handle_payload_input(
+            let repeat = screen_payload(
                 &mut rt,
                 RuleIndex::from(0),
                 &active,
@@ -1447,7 +1448,7 @@ mod tests {
             // the suppressed repeat below is distinguishable in the registry.
             let first = to_bytes(&json!({"after":{"id":"abc","severity":"alert"}}));
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1463,7 +1464,7 @@ mod tests {
             let repeat = json!({"after":{"id":"abc","severity":"info"}});
             let repeat_bytes = to_bytes(&repeat);
             assert!(
-                handle_payload_input(
+                screen_payload(
                     &mut rt,
                     RuleIndex::from(0),
                     &active,
@@ -1516,22 +1517,22 @@ mod tests {
 
             // First sighting under rule A emits.
             let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-            let first = handle_payload_input(rt, idx_a, &active, "cam/a", &payload);
+            let first = screen_payload(rt, idx_a, &active, "cam/a", &payload);
             assert!(first.unwrap().is_some());
 
             // Repeat under rule A is suppressed by rule A's store.
             let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
-            let repeat_a = handle_payload_input(rt, idx_a, &active, "cam/a", &payload);
+            let repeat_a = screen_payload(rt, idx_a, &active, "cam/a", &payload);
             assert!(repeat_a.unwrap().is_none());
 
             // Same key value under rule B emits: rule B's store has not seen it.
             let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-            let first_b = handle_payload_input(rt, idx_b, &active, "cam/b", &payload);
+            let first_b = screen_payload(rt, idx_b, &active, "cam/b", &payload);
             assert!(first_b.unwrap().is_some());
 
             // Repeat under rule B is suppressed by rule B's store.
             let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
-            let repeat_b = handle_payload_input(rt, idx_b, &active, "cam/b", &payload);
+            let repeat_b = screen_payload(rt, idx_b, &active, "cam/b", &payload);
             assert!(repeat_b.unwrap().is_none());
         }
 
@@ -1565,7 +1566,7 @@ mod tests {
             // Rule A observes and commits the key.
             let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
             assert!(
-                handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
+                screen_payload(rt, idx_a, &active, "cam/a", &payload)
                     .unwrap()
                     .is_some()
             );
@@ -1617,14 +1618,15 @@ mod tests {
                 &payload,
             )
             .unwrap();
-            assert_eq!(prepared.spec.title.as_str(), "front");
-            assert_eq!(prepared.spec.body.as_str(), "detected 3");
+            assert_eq!(prepared.notification.title.as_str(), "front");
+            assert_eq!(prepared.notification.body.as_str(), "detected 3");
             assert!(prepared.image_url.is_none());
         }
 
         #[test]
         fn icon_is_passed_through_verbatim() {
-            // The spec icon comes from the runtime's load-time-resolved icon,
+            // The notification icon comes from the runtime's
+            // load-time-resolved icon,
             // copied verbatim — it is not rendered against the payload.
             let mut rt = runtime(Topic {
                 pattern: "cam/#".into(),
@@ -1649,7 +1651,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                prepared.spec.icon.as_ref().map(Rendered::as_str),
+                prepared.notification.icon.as_ref().map(Rendered::as_str),
                 Some("video-camera")
             );
         }
@@ -1719,7 +1721,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                prepared.spec.actions,
+                prepared.notification.actions,
                 vec!["action_0".to_string(), "Open".to_string()]
             );
             // The raw template is retained for click-time rendering.
@@ -1795,13 +1797,13 @@ mod tests {
             // Both rules commit the same event key value; each store sees it.
             let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
             assert!(
-                handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
+                screen_payload(rt, idx_a, &active, "cam/a", &payload)
                     .unwrap()
                     .is_some()
             );
             let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
             assert!(
-                handle_payload_input(rt, idx_b, &active, "cam/b", &payload)
+                screen_payload(rt, idx_b, &active, "cam/b", &payload)
                     .unwrap()
                     .is_some()
             );
@@ -1815,14 +1817,14 @@ mod tests {
 
             let (idx_a, rt) = select_rule(&mut runtimes, "cam/a").expect("cam/a matches");
             assert!(
-                handle_payload_input(rt, idx_a, &active, "cam/a", &payload)
+                screen_payload(rt, idx_a, &active, "cam/a", &payload)
                     .unwrap()
                     .is_some(),
                 "cam/a should re-emit after rollback"
             );
             let (idx_b, rt) = select_rule(&mut runtimes, "cam/b").expect("cam/b matches");
             assert!(
-                handle_payload_input(rt, idx_b, &active, "cam/b", &payload)
+                screen_payload(rt, idx_b, &active, "cam/b", &payload)
                     .unwrap()
                     .is_none(),
                 "cam/b should stay suppressed"
@@ -1897,7 +1899,7 @@ mod tests {
 
             // The dedup commit happens before rendering.
             assert!(
-                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
+                screen_payload(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
                     .unwrap()
                     .is_some()
             );
@@ -1922,7 +1924,7 @@ mod tests {
             // The key re-emits after rollback instead of staying suppressed
             // forever.
             assert!(
-                handle_payload_input(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
+                screen_payload(&mut rt, RuleIndex::from(0), &active, "cam/a", &payload)
                     .unwrap()
                     .is_some(),
                 "key should re-emit after render-failure rollback"
