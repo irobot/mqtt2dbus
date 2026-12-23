@@ -34,15 +34,18 @@
         type = lib.types.str;
         description = ''
           MQTT publish topic (literal string, never rendered through templates).
-          The daemon publishes `payload` to this topic on the current broker
-          when the button is clicked, with QoS 0 and no retain.
+          The daemon publishes `payload` to this topic on the configured broker
+          when the button is clicked, with QoS 0 and no retain. Wildcards,
+          whitespace, and template delimiters (`{{` / `}}`) are rejected at
+          daemon config load.
         '';
       };
       payload = lib.mkOption {
         type = lib.types.str;
         description = ''
           Payload, rendered as a minijinja template at click time against
-          the retained event payload.
+          the retained event payload. The rendered result is capped at 64 KiB
+          and must not contain null bytes.
         '';
       };
     };
@@ -60,20 +63,22 @@
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = ''
-          URL opened via xdg-open (minijinja template). Must use the http or
-          https scheme (enforced by the daemon at runtime). Mutually
-          exclusive with exec and publish.
+          URL opened via xdg-open when the button is clicked (minijinja
+          template rendered at click time). Must use the http or https scheme
+          and, when `allowedHosts` is non-empty, target an allowed host; both
+          are enforced by the daemon at click time. Mutually exclusive with
+          exec and publish.
         '';
       };
       exec = lib.mkOption {
         type = lib.types.nullOr execModule;
         default = null;
-        description = "Command action. Mutually exclusive with navigate and publish.";
+        description = "Spawn `exec.command` with `exec.args` when the button is clicked (no shell). Mutually exclusive with navigate and publish.";
       };
       publish = lib.mkOption {
         type = lib.types.nullOr publishModule;
         default = null;
-        description = "MQTT publish action. Mutually exclusive with navigate and exec.";
+        description = "Publish `publish.payload` to `publish.topic` when the button is clicked (QoS 0, not retained). Mutually exclusive with navigate and exec.";
       };
     };
   };
@@ -83,25 +88,25 @@
     options = {
       match = lib.mkOption {
         type = lib.types.str;
-        description = "MQTT topic pattern: exact match or trailing '/#' wildcard.";
+        description = "MQTT topic pattern: exact match, or a trailing '/#' matching the parent topic and its descendants.";
       };
       title = lib.mkOption {
         type = lib.types.str;
-        description = "Notification title (minijinja template).";
+        description = "Notification title (minijinja template). Rendered per message against the MQTT JSON payload.";
       };
       body = lib.mkOption {
         type = lib.types.str;
-        description = "Notification body (minijinja template).";
+        description = "Notification body (minijinja template). Rendered per message against the MQTT JSON payload.";
       };
       image = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Image URL fetched as thumbnail (minijinja template). null omits it from the generated config.";
+        description = "Image URL fetched as thumbnail (minijinja template). Rendered per message against the MQTT JSON payload. null omits it from the generated config.";
       };
       appName = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "App name shown in the notification center. null uses the daemon default (\"mqtt2dbus\").";
+        description = "App name shown in the notification center. Rendered per message against the MQTT JSON payload. null uses the daemon default (\"mqtt2dbus\").";
       };
       icon = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -111,27 +116,27 @@
       eventKey = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Dotted JSON path identifying duplicate events (not a template). null disables deduplication.";
+        description = "Dotted JSON path identifying duplicate events (not a template). null disables deduplication. Deduplication is per rule. E.g. `after.id`.";
       };
       renotifyOn = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [];
-        description = "Dotted JSON paths; a suppressed message re-notifies when any of these changes value. Requires eventKey.";
+        description = "Dotted JSON paths; a duplicate re-notifies when any of these differs from its value at the last emitted notification for the key. Requires eventKey.";
       };
       retain = lib.mkOption {
         type = lib.types.nullOr (lib.types.enum ["first" "last"]);
         default = null;
-        description = "Payload retained per event key: \"first\" or \"last\". null means the daemon default (\"last\"). Requires eventKey.";
+        description = "Payload used to render action targets at click time, per event key: \"first\" renders against the first sighting of the key while its notification is live; \"last\" renders against the newest observed payload, including suppressed duplicates. null means the daemon default (\"last\"). Requires eventKey; only relevant when the topic has actions.";
       };
       ignore = lib.mkOption {
         type = lib.types.attrsOf (lib.types.listOf lib.types.str);
         default = {};
-        description = "Dotted JSON paths mapped to string literals; a message whose string value at any listed path exactly matches one of its literals is suppressed before deduplication. Missing or non-string values do not suppress. No eventKey required.";
+        description = "Dotted JSON paths mapped to string literals; a message whose string value at any listed path exactly matches one of its literals is suppressed before deduplication and before click-time observation recording. Missing or non-string values do not suppress. No eventKey required.";
       };
       actions = lib.mkOption {
         type = lib.types.listOf actionModule;
         default = [];
-        description = "Action buttons.";
+        description = "Action buttons, shown in list order. Each action has exactly one of `navigate`, `exec`, or `publish`; labels are rendered per message, and action targets (URL, command args, publish payload) are rendered and validated at click time.";
       };
     };
   };
@@ -145,7 +150,7 @@
       caCert = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Path to a CA certificate (PEM). Required when any other TLS field is set.";
+        description = "Path to a CA certificate (PEM). Required when any other TLS field is set. Setting `caCert` alone enables TLS.";
       };
       cert = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -165,7 +170,7 @@
       pkcs12Password = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Password for the PKCS12 file; native-tls backend only. Required when pkcs12 is set. Like mqtt.password, a plaintext value set here is written into the world-readable Nix store; prefer {{ env('PKCS12_PASS') }}-style templates with the variable supplied out-of-band at runtime.";
+        description = "Password for the PKCS12 file; native-tls backend only. Rendered as a minijinja template at config load. Required when `pkcs12` is set. Like `mqtt.password`, a plaintext value set here is written into the world-readable Nix store; prefer a `{{ env('PKCS12_PASS') }}`-style template with the variable supplied out-of-band at runtime.";
       };
     };
   };
@@ -177,36 +182,37 @@
       host = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "MQTT broker host. Rendered as a minijinja template at config load. null omits it.";
+        description = "MQTT broker host, rendered as a minijinja template at config load. Required unless supplied by `configFile`: the daemon rejects an empty host at startup. null omits it from the generated config.";
       };
       port = lib.mkOption {
         type = lib.types.nullOr lib.types.port;
         default = null;
-        description = "Broker port; defaults to 1883, or 8883 when TLS is active. null omits it.";
+        description = "Broker port. null omits it; the daemon then defaults to 1883, or 8883 when TLS is configured.";
       };
       username = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Auth username. Rendered as a minijinja template at config load. null omits it.";
+        description = "Auth username. Rendered as a minijinja template at config load. null omits it. Credentials are used only when both username and password (or `passwordFile`) are set; a lone value is silently ignored.";
       };
       password = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Auth password. Rendered as a minijinja template at config load. Mutually exclusive with passwordFile. Should be avoided in production: a plaintext password set here is written into the generated config file in the Nix store, which is world-readable, so any local user can read it. Prefer passwordFile, or a template such as {{ env('MQTT_PASS') }} referencing a variable supplied out-of-band at service runtime.";
+        description = "Auth password. Rendered as a minijinja template at config load. Mutually exclusive with passwordFile. Credentials are used only when both username and password (or `passwordFile`) are set; a lone value is silently ignored. Should be avoided in production: a plaintext password set here is written into the generated config file in the Nix store, which is world-readable, so any local user can read it. Prefer passwordFile, or a template such as {{ env('MQTT_PASS') }} referencing a variable supplied out-of-band at service runtime.";
       };
       passwordFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = ''
-          Path to a file containing the password; serialized into the
-          generated config as a minijinja read() template, read by the daemon
-          at startup on the host running the service. Must be an absolute
-          path and must not contain a single quote. Mutually exclusive with
-          password. Existence is not checked at evaluation time: the file
-          lives on the service host, not necessarily on the eval host, and
-          pathExists is unreliable for out-of-store paths under the pure
-          evaluation flake commands enforce. This is the recommended file-based
-          way to supply the password: the secret stays out of the Nix store.
+          Path to a file containing the password. This is the recommended
+          file-based way to supply the password: the secret stays out of the
+          Nix store. Serialized into the generated config as a minijinja
+          read() template, read by the daemon at startup on the host running
+          the service. Must be an absolute path and must not contain a single
+          quote or backslash (it is interpolated into a minijinja string
+          literal). Mutually exclusive with password. Existence is not
+          checked at evaluation time: the file lives on the service host, not
+          necessarily on the eval host, and pathExists is unreliable for
+          out-of-store paths under the pure evaluation flake commands enforce.
           Make sure the file exists on the service host with permissions that
           restrict it to the service user (e.g. mode 0600).
         '';
@@ -214,7 +220,7 @@
       tls = lib.mkOption {
         type = lib.types.nullOr mqttTlsModule;
         default = null;
-        description = "TLS settings. Setting any field enables TLS mode in the daemon.";
+        description = "TLS settings. Any non-null field enables TLS mode in the daemon; an all-null `tls` is omitted from the generated config.";
       };
     };
   };
@@ -268,10 +274,8 @@
     }
   ];
 
-  # passwordFile is deliberately not checked for existence: it is read at
-  # daemon startup on the service host, and pathExists returns false for
-  # out-of-store paths under the pure evaluation flake commands enforce.
-  # Only string properties are verified here, which hold under any purity.
+  # `passwordFile` existence is not checked here; the daemon reads it at
+  # startup on the service host. Only string properties are verified.
   mqttAssertions = m:
     [
       {
@@ -337,8 +341,8 @@
     cases consider systemd Service.LoadCredential.
   '';
 
-  # Map Nix option names to config field names. passwordFile uses the
-  # minijinja read() template since MqttSettings.password is rendered at load time.
+  # passwordFile uses the minijinja read() template since
+  # MqttSettings.password is rendered at load time.
   serializeMqtt = m: let
     tlsJson =
       if m.tls == null
@@ -381,27 +385,19 @@
     in
       if builtins.length parts < 2 then "" else lib.last parts;
 
-  # Copy the user-supplied configFile into the Nix store, preserving its
-  # extension. Reading the file at evaluation time means ExecStart refers
-  # to a store path whose contents are fixed by the evaluation, instead of
-  # a path that only exists on the machine that happened to run evaluation.
-  # This is the one filesystem read in the module: configFile is a
-  # path-typed option supplied by the configuration being evaluated, not a
-  # runtime path on the service host (unlike mqtt.passwordFile, which the
-  # daemon reads itself at startup). Lazy, so a null configFile and a
-  # disabled service never touch the file.
+  # Copy the user-supplied `configFile` into the Nix store, preserving its
+  # extension, so `ExecStart` uses a fixed store path. Lazy: a null
+  # `configFile` or a disabled service never reads the file.
   materializedConfigFile =
     if cfg.configFile == null
     then null
     else
       pkgs.writeText ("mqtt2dbus-config." + configFileExtension) (builtins.readFile cfg.configFile);
 
-  # Eval-time warning for an empty allowedHosts (no URL host restriction).
-  # lib.warnIf is lazy, so the result must be forced during eval to fire:
-  # it is referenced both from generatedConfig and from the assertions list
-  # (assertions are forced even when the service is disabled, and the
-  # generatedConfig body is lazy under `mkIf cfg.enable`). Both references
-  # share one thunk, so the warning is emitted at most once.
+  # Eval-time warning for an empty `allowedHosts`. `lib.warnIf` is lazy, so
+  # force it via `generatedConfig` and the assertions list (assertions are
+  # forced even when disabled; `generatedConfig` is lazy under `mkIf`) so
+  # the warning fires even when the service is disabled.
   allowedHostsForced = lib.warnIf (cfg.allowedHosts == [])
     "mqtt2dbus: services.mqtt2dbus.allowedHosts is empty: image and action URLs may target any host, including localhost and cloud metadata endpoints"
     true;
@@ -432,19 +428,19 @@ in {
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      description = "The mqtt2dbus package. If null, selected from backendPackages based on tlsBackend.";
+      description = "The mqtt2dbus package. If null, selected from `backendPackages` based on `tlsBackend`. When set, `tlsBackend` is ignored for package selection (TLS fields are then checked against the actual package's backend at daemon config load).";
     };
 
     backendPackages = lib.mkOption {
       type = lib.types.attrsOf lib.types.package;
       default = {};
-      description = "Mapping from TLS backend name to package. Populated by the flake's homeManagerModules entry.";
+      description = "Mapping from `tlsBackend` value (\"native-tls\" or \"rustls\") to package, used only when `package` is null. Normally leave unset: the flake's `homeManagerModules` entry supplies a default; set it only to override the mapping.";
     };
 
     configFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "Path to a base mqtt2dbus config file (TOML or JSON, by file extension). The file is copied into the Nix store at evaluation time, preserving its extension, and the store copy is loaded before the generated config.";
+      description = "Path to a base mqtt2dbus config file (TOML or JSON, by file extension). The file is copied into the Nix store at evaluation time, preserving its extension, and the store copy is loaded before the generated config. The generated config is loaded after this file, so generated values override it per-field.";
     };
 
     mqtt = lib.mkOption {
@@ -465,14 +461,15 @@ in {
         Topic rules. When non-empty, included in the generated JSON config.
         Fields mirror the [[topics]] and [[topics.actions]] config-file
         sections (camelCase names, e.g. appName for app_name); unknown fields
-        are rejected at eval time. See each option's description for details.
+        are rejected at eval time. The first matching rule in list order
+        handles a message.
       '';
     };
 
     settings = lib.mkOption {
       type = lib.types.json;
       default = {};
-      description = "Extra settings for the template `settings` global.";
+      description = "JSON values exposed to templates as `settings.<key>` (e.g. `{{ settings.camera }}`). String values are rendered at daemon config load, so `env()` and `read()` are available.";
     };
 
     allowedHosts = lib.mkOption {
@@ -484,9 +481,11 @@ in {
         a listed host are not matched. Entries are plain strings but are
         expanded as minijinja templates at daemon config load (env()/read()
         available), so "{{ env('...') }}" entries work; each rendered value
-        must be a bare hostname. Empty (the default) means no restriction —
-        evaluation emits a warning in that case, and the field is omitted from
-        the generated config so the daemon default applies.
+        must be a bare hostname. Empty (the default) means no
+        restriction: image and action URLs may
+        target any host, including localhost and cloud metadata endpoints.
+        Evaluation emits a warning in that case, and the field is omitted
+        from the generated config so the daemon default applies.
       '';
     };
   };
@@ -509,7 +508,7 @@ in {
         }
       ]
       # Contributes nothing; forces the allowedHosts eval-time warning even
-      # when the service is disabled (generatedConfig is lazy under mkIf).
+      # when the service is disabled.
       ++ lib.optionals allowedHostsForced [];
 
     systemd.user.services.mqtt2dbus = lib.mkIf cfg.enable {
