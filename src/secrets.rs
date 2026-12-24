@@ -11,8 +11,8 @@
 //! checked against file metadata and again during the read, so files
 //! whose reported size under-reports their contents are still rejected.
 //! `Reader<Text>` additionally validates UTF-8 strictly; `Reader<Bytes>`
-//! accepts any bytes. Failures return a human-readable `String`
-//! describing the cause.
+//! accepts any bytes. Failures return a [`ReadError`] describing the
+//! cause.
 //!
 //! Whether a `..` path component is rejected depends on the reader's
 //! [`ParentDirPolicy`]: readers for paths assembled from template or
@@ -28,10 +28,12 @@
 //!
 //! These readers hold no shared state and are safe to call concurrently.
 
+use std::fmt;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::marker::PhantomData;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::string::FromUtf8Error;
 
 use tokio::io::AsyncReadExt;
 
@@ -117,6 +119,71 @@ pub(crate) enum ParentDirPolicy {
     Verbatim,
 }
 
+/// Why a bounded file read failed.
+///
+/// Each variant names one guard enforced by [`Reader`]: a rejected `..`
+/// path component, a non-regular file, the size cap (checked against
+/// file metadata and again during the read), an underlying I/O failure,
+/// or non-UTF-8 content in a text read. The `Display` text identifies
+/// the guard and, where applicable, the path, sizes, or underlying
+/// error; [`std::error::Error::source`] exposes the wrapped I/O and
+/// UTF-8 errors for programmatic inspection.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    /// The path contains a `..` component and the reader's
+    /// [`ParentDirPolicy`] is [`ParentDirPolicy::Assembled`].
+    ParentDir { path: PathBuf },
+    /// The path does not name a regular file (for example, a directory).
+    NotRegularFile { path: PathBuf },
+    /// The size reported by file metadata exceeds the reader's cap.
+    TooLarge { reported: u64, max: u64 },
+    /// Metadata reported a size within the cap, but the contents
+    /// actually read exceeded it (for example, a pseudo-file whose
+    /// metadata under-reports its contents).
+    TooLargeDuringRead { reported: u64, max: u64 },
+    /// An underlying I/O operation failed. `operation` is the
+    /// human-readable prefix of the operation that failed: "could not
+    /// open", "could not stat", or "read failed".
+    Io {
+        operation: &'static str,
+        source: io::Error,
+    },
+    /// A text read produced bytes that are not valid UTF-8.
+    InvalidUtf8(FromUtf8Error),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::ParentDir { path } => {
+                write!(f, "path contains '..' component: '{}'", path.display())
+            }
+            ReadError::NotRegularFile { path } => {
+                write!(f, "not a regular file: '{}'", path.display())
+            }
+            ReadError::TooLarge { reported, max } => {
+                write!(f, "file is {reported} bytes, exceeds max {max}")
+            }
+            ReadError::TooLargeDuringRead { reported, max } => write!(
+                f,
+                "file exceeded max {max} bytes (metadata reported {reported})."
+            ),
+            ReadError::Io { operation, source } => write!(f, "{operation}: {source}"),
+            ReadError::InvalidUtf8(source) => write!(f, "content is not valid UTF-8: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ReadError::Io { source, .. } => Some(source),
+            ReadError::InvalidUtf8(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
 /// A bounded file reader for one scenario. The kind parameter selects
 /// the output: [`Text`] readers return UTF-8 strings, [`Bytes`] readers
 /// return raw bytes. The cap and parent-directory policy are fixed by
@@ -157,17 +224,17 @@ impl Reader<Text> {
     /// Read `path` synchronously as UTF-8 text, enforcing this reader's
     /// cap and parent-directory policy. Non-UTF-8 content is rejected.
     /// Contents are returned verbatim, without newline trimming.
-    pub(crate) fn read(&self, path: impl AsRef<Path>) -> Result<String, String> {
+    pub(crate) fn read(&self, path: impl AsRef<Path>) -> Result<String, ReadError> {
         let buf = read_bytes_sync(path.as_ref(), self.max_bytes, self.parent_dir)?;
-        String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
+        String::from_utf8(buf).map_err(ReadError::InvalidUtf8)
     }
 
     /// Read `path` as UTF-8 text, asynchronously and with the same
     /// guards as [`Reader::read`]. File I/O runs on the blocking pool
     /// via `tokio::fs`.
-    pub(crate) async fn read_async(&self, path: impl AsRef<Path>) -> Result<String, String> {
+    pub(crate) async fn read_async(&self, path: impl AsRef<Path>) -> Result<String, ReadError> {
         let buf = read_bytes_async(path.as_ref(), self.max_bytes, self.parent_dir).await?;
-        String::from_utf8(buf).map_err(|e| format!("content is not valid UTF-8: {e}"))
+        String::from_utf8(buf).map_err(ReadError::InvalidUtf8)
     }
 }
 
@@ -187,7 +254,7 @@ impl Reader<Bytes> {
     /// Read `path` asynchronously as raw bytes, enforcing this reader's
     /// cap and parent-directory policy. No encoding validation is
     /// performed. File I/O runs on the blocking pool via `tokio::fs`.
-    pub(crate) async fn read_async(&self, path: impl AsRef<Path>) -> Result<Vec<u8>, String> {
+    pub(crate) async fn read_async(&self, path: impl AsRef<Path>) -> Result<Vec<u8>, ReadError> {
         read_bytes_async(path.as_ref(), self.max_bytes, self.parent_dir).await
     }
 }
@@ -208,14 +275,13 @@ impl<K: Kind> Reader<K> {
 /// Reject a `..` component lexically when the policy is
 /// [`ParentDirPolicy::Assembled`]. Lexical only: symlinks are not
 /// resolved, and absolute paths are allowed.
-fn check_parent_dir(policy: ParentDirPolicy, path: &Path) -> Result<(), String> {
+fn check_parent_dir(policy: ParentDirPolicy, path: &Path) -> Result<(), ReadError> {
     if matches!(policy, ParentDirPolicy::Assembled) {
         for component in path.components() {
             if matches!(component, Component::ParentDir) {
-                return Err(format!(
-                    "path contains '..' component: '{}'",
-                    path.display()
-                ));
+                return Err(ReadError::ParentDir {
+                    path: path.to_path_buf(),
+                });
             }
         }
     }
@@ -230,29 +296,35 @@ fn read_bytes_sync(
     path: &Path,
     max_bytes: u64,
     parent_dir: ParentDirPolicy,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ReadError> {
     check_parent_dir(parent_dir, path)?;
 
-    let file = File::open(path).map_err(|e| format!("could not open: {e}"))?;
+    let file = File::open(path).map_err(|source| ReadError::Io {
+        operation: "could not open",
+        source,
+    })?;
 
     // Regular-file check: reject directories and other non-regular files
     // (devices, sockets) with a clear error. This runs after `File::open`,
     // so it does not prevent a blocking open on a FIFO; it only rejects a
     // FIFO once opened.
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("could not stat: {e}"))?;
+    let metadata = file.metadata().map_err(|source| ReadError::Io {
+        operation: "could not stat",
+        source,
+    })?;
     if !metadata.is_file() {
-        return Err(format!("not a regular file: '{}'", path.display()));
+        return Err(ReadError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
     }
 
     // Pre-allocation size cap: reject up front when the reported size exceeds
     // the cap, so an oversize file never gets buffered into memory.
     if metadata.len() > max_bytes {
-        return Err(format!(
-            "file is {} bytes, exceeds max {max_bytes}",
-            metadata.len()
-        ));
+        return Err(ReadError::TooLarge {
+            reported: metadata.len(),
+            max: max_bytes,
+        });
     }
 
     // Enforce the cap during the read as well: metadata length can
@@ -262,12 +334,15 @@ fn read_bytes_sync(
     let mut limited = file.take(max_bytes + 1);
     limited
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read failed: {e}"))?;
+        .map_err(|source| ReadError::Io {
+            operation: "read failed",
+            source,
+        })?;
     if buf.len() > max_bytes as usize {
-        return Err(format!(
-            "file exceeded max {max_bytes} bytes (metadata reported {}).",
-            metadata.len()
-        ));
+        return Err(ReadError::TooLargeDuringRead {
+            reported: metadata.len(),
+            max: max_bytes,
+        });
     }
 
     Ok(buf)
@@ -280,32 +355,37 @@ async fn read_bytes_async(
     path: &Path,
     max_bytes: u64,
     parent_dir: ParentDirPolicy,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ReadError> {
     check_parent_dir(parent_dir, path)?;
 
     let file = tokio::fs::File::open(path)
         .await
-        .map_err(|e| format!("could not open: {e}"))?;
+        .map_err(|source| ReadError::Io {
+            operation: "could not open",
+            source,
+        })?;
 
     // Regular-file check: reject directories and other non-regular files
     // (devices, sockets) with a clear error. This runs after opening the
     // file, so it does not prevent a blocking open on a FIFO; it only
     // rejects a FIFO once opened.
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|e| format!("could not stat: {e}"))?;
+    let metadata = file.metadata().await.map_err(|source| ReadError::Io {
+        operation: "could not stat",
+        source,
+    })?;
     if !metadata.is_file() {
-        return Err(format!("not a regular file: '{}'", path.display()));
+        return Err(ReadError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
     }
 
     // Pre-allocation size cap: reject up front when the reported size exceeds
     // the cap, so an oversize file never gets buffered into memory.
     if metadata.len() > max_bytes {
-        return Err(format!(
-            "file is {} bytes, exceeds max {max_bytes}",
-            metadata.len()
-        ));
+        return Err(ReadError::TooLarge {
+            reported: metadata.len(),
+            max: max_bytes,
+        });
     }
 
     // Enforce the cap during the read as well: metadata length can
@@ -315,12 +395,15 @@ async fn read_bytes_async(
     file.take(max_bytes + 1)
         .read_to_end(&mut buf)
         .await
-        .map_err(|e| format!("read failed: {e}"))?;
+        .map_err(|source| ReadError::Io {
+            operation: "read failed",
+            source,
+        })?;
     if buf.len() > max_bytes as usize {
-        return Err(format!(
-            "file exceeded max {max_bytes} bytes (metadata reported {}).",
-            metadata.len()
-        ));
+        return Err(ReadError::TooLargeDuringRead {
+            reported: metadata.len(),
+            max: max_bytes,
+        });
     }
 
     Ok(buf)
@@ -350,7 +433,16 @@ mod tests {
             let err = Reader::<Text>::with_cap(TEST_MAX, ParentDirPolicy::Assembled)
                 .read(file.path())
                 .expect_err("oversize file should be rejected");
-            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+            assert!(
+                matches!(
+                    err,
+                    ReadError::TooLarge {
+                        reported: size,
+                        max
+                    } if size == TEST_MAX + 1 && max == TEST_MAX
+                ),
+                "unexpected error: {err}"
+            );
         }
 
         #[test]
@@ -359,7 +451,16 @@ mod tests {
             let err = Reader::<Text>::secret_file()
                 .read(file.path())
                 .expect_err("oversize file should be rejected");
-            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+            assert!(
+                matches!(
+                    err,
+                    ReadError::TooLarge {
+                        reported,
+                        max
+                    } if reported == MAX_READ_FILE_BYTES + 1 && max == MAX_READ_FILE_BYTES
+                ),
+                "unexpected error: {err}"
+            );
         }
 
         #[test]
@@ -368,7 +469,16 @@ mod tests {
             let err = Reader::<Text>::config_file()
                 .read(file.path())
                 .expect_err("oversize file should be rejected");
-            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+            assert!(
+                matches!(
+                    err,
+                    ReadError::TooLarge {
+                        reported,
+                        max
+                    } if reported == MAX_CONFIG_FILE_BYTES + 1 && max == MAX_CONFIG_FILE_BYTES
+                ),
+                "unexpected error: {err}"
+            );
         }
 
         #[tokio::test]
@@ -378,7 +488,16 @@ mod tests {
                 .read_async(file.path())
                 .await
                 .expect_err("oversize file should be rejected");
-            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+            assert!(
+                matches!(
+                    err,
+                    ReadError::TooLarge {
+                        reported,
+                        max
+                    } if reported == TEST_MAX + 1 && max == TEST_MAX
+                ),
+                "unexpected error: {err}"
+            );
         }
 
         #[test]
@@ -430,7 +549,11 @@ mod tests {
                 Err(err) => err,
             };
             assert!(
-                err.contains("file exceeded max"),
+                matches!(
+                    err,
+                    ReadError::TooLargeDuringRead { reported, max }
+                        if reported == 0 && max == TEST_MAX
+                ),
                 "expected during-read rejection, got: {err}"
             );
         }
@@ -445,7 +568,10 @@ mod tests {
                 let err = Reader::<Text>::secret_file()
                     .read(path)
                     .expect_err(&format!("'{path}' should be rejected"));
-                assert!(err.contains("'..' component"), "unexpected error: {err}");
+                assert!(
+                    matches!(err, ReadError::ParentDir { .. }),
+                    "unexpected error: {err}"
+                );
             }
         }
 
@@ -455,7 +581,10 @@ mod tests {
                 .read_async("../secret")
                 .await
                 .expect_err("path with '..' component should be rejected");
-            assert!(err.contains("'..' component"), "unexpected error: {err}");
+            assert!(
+                matches!(err, ReadError::ParentDir { .. }),
+                "unexpected error: {err}"
+            );
         }
 
         #[test]
@@ -475,7 +604,7 @@ mod tests {
             assert!(
                 Reader::<Text>::with_cap(TEST_MAX, ParentDirPolicy::Assembled)
                     .read(&path)
-                    .is_err_and(|err| err.contains("'..' component")),
+                    .is_err_and(|err| matches!(err, ReadError::ParentDir { .. })),
                 "'..' path should be rejected under Assembled"
             );
             assert_eq!(Reader::<Text>::config_file().read(&path).unwrap(), "ok\n");
@@ -497,7 +626,10 @@ mod tests {
             // A plain relative name has no ".." component: it may legitimately
             // fail to open, but the failure must never be a traversal rejection.
             if let Err(err) = Reader::<Text>::secret_file().read("somefile.txt") {
-                assert!(!err.contains("'..' component"), "unexpected error: {err}");
+                assert!(
+                    !matches!(err, ReadError::ParentDir { .. }),
+                    "unexpected error: {err}"
+                );
             }
         }
     }
@@ -512,7 +644,7 @@ mod tests {
                 .read(dir.path())
                 .expect_err("directory should be rejected");
             assert!(
-                err.contains("not a regular file"),
+                matches!(err, ReadError::NotRegularFile { .. }),
                 "unexpected error: {err}"
             );
         }
@@ -525,7 +657,7 @@ mod tests {
                 .await
                 .expect_err("directory should be rejected");
             assert!(
-                err.contains("not a regular file"),
+                matches!(err, ReadError::NotRegularFile { .. }),
                 "unexpected error: {err}"
             );
         }
@@ -535,7 +667,13 @@ mod tests {
             let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
             let path = temp.path().to_path_buf();
             std::fs::remove_file(&path).expect("failed to remove temp file");
-            assert!(Reader::<Text>::secret_file().read(&path).is_err());
+            assert!(matches!(
+                Reader::<Text>::secret_file().read(&path),
+                Err(ReadError::Io {
+                    operation: "could not open",
+                    ..
+                })
+            ));
         }
     }
 
@@ -548,7 +686,10 @@ mod tests {
             let err = Reader::<Text>::secret_file()
                 .read(file.path())
                 .expect_err("non-UTF-8 content should be rejected");
-            assert!(err.contains("not valid UTF-8"), "unexpected error: {err}");
+            assert!(
+                matches!(err, ReadError::InvalidUtf8(_)),
+                "unexpected error: {err}"
+            );
         }
 
         // The byte-oriented reader (used for TLS material) accepts what
@@ -574,7 +715,16 @@ mod tests {
                 .read_async(file.path())
                 .await
                 .expect_err("oversize file should be rejected");
-            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+            assert!(
+                matches!(
+                    err,
+                    ReadError::TooLarge {
+                        reported,
+                        max
+                    } if reported == TEST_MAX + 1 && max == TEST_MAX
+                ),
+                "unexpected error: {err}"
+            );
         }
 
         #[tokio::test]
@@ -593,7 +743,10 @@ mod tests {
                 .read_async("../secret")
                 .await
                 .expect_err("path with '..' component should be rejected");
-            assert!(err.contains("'..' component"), "unexpected error: {err}");
+            assert!(
+                matches!(err, ReadError::ParentDir { .. }),
+                "unexpected error: {err}"
+            );
         }
 
         #[tokio::test]
@@ -603,7 +756,10 @@ mod tests {
                 .read_async(file.path())
                 .await
                 .expect_err("non-UTF-8 content should be rejected");
-            assert!(err.contains("not valid UTF-8"), "unexpected error: {err}");
+            assert!(
+                matches!(err, ReadError::InvalidUtf8(_)),
+                "unexpected error: {err}"
+            );
         }
 
         #[tokio::test]
@@ -614,7 +770,7 @@ mod tests {
                 .await
                 .expect_err("directory should be rejected");
             assert!(
-                err.contains("not a regular file"),
+                matches!(err, ReadError::NotRegularFile { .. }),
                 "unexpected error: {err}"
             );
         }
@@ -624,12 +780,13 @@ mod tests {
             let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
             let path = temp.path().to_path_buf();
             std::fs::remove_file(&path).expect("failed to remove temp file");
-            assert!(
-                Reader::<Text>::secret_file()
-                    .read_async(&path)
-                    .await
-                    .is_err()
-            );
+            assert!(matches!(
+                Reader::<Text>::secret_file().read_async(&path).await,
+                Err(ReadError::Io {
+                    operation: "could not open",
+                    ..
+                })
+            ));
         }
 
         #[tokio::test]
@@ -639,7 +796,16 @@ mod tests {
                 .read_async(file.path())
                 .await
                 .expect_err("oversize file should be rejected");
-            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+            assert!(
+                matches!(
+                    err,
+                    ReadError::TooLarge {
+                        reported,
+                        max
+                    } if reported == TEST_MAX + 1 && max == TEST_MAX
+                ),
+                "unexpected error: {err}"
+            );
         }
 
         #[tokio::test]
@@ -658,7 +824,10 @@ mod tests {
                 .read_async("../secret")
                 .await
                 .expect_err("path with '..' component should be rejected");
-            assert!(err.contains("'..' component"), "unexpected error: {err}");
+            assert!(
+                matches!(err, ReadError::ParentDir { .. }),
+                "unexpected error: {err}"
+            );
         }
 
         #[tokio::test]
@@ -669,7 +838,7 @@ mod tests {
                 .await
                 .expect_err("directory should be rejected");
             assert!(
-                err.contains("not a regular file"),
+                matches!(err, ReadError::NotRegularFile { .. }),
                 "unexpected error: {err}"
             );
         }
@@ -691,7 +860,16 @@ mod tests {
                 .read_async(file.path())
                 .await
                 .expect_err("oversize file should be rejected");
-            assert!(err.contains("exceeds max"), "unexpected error: {err}");
+            assert!(
+                matches!(
+                    err,
+                    ReadError::TooLarge {
+                        reported,
+                        max
+                    } if reported == MAX_READ_FILE_BYTES + 1 && max == MAX_READ_FILE_BYTES
+                ),
+                "unexpected error: {err}"
+            );
         }
 
         // During-read cap enforcement for the async core: same
@@ -707,7 +885,11 @@ mod tests {
                 Err(err) => err,
             };
             assert!(
-                err.contains("file exceeded max"),
+                matches!(
+                    err,
+                    ReadError::TooLargeDuringRead { reported, max }
+                        if reported == 0 && max == TEST_MAX
+                ),
                 "expected during-read rejection, got: {err}"
             );
         }
@@ -723,8 +905,103 @@ mod tests {
                 Err(err) => err,
             };
             assert!(
-                err.contains("file exceeded max"),
+                matches!(
+                    err,
+                    ReadError::TooLargeDuringRead { reported, max }
+                        if reported == 0 && max == TEST_MAX
+                ),
                 "expected during-read rejection, got: {err}"
+            );
+        }
+    }
+
+    mod error_display {
+        use super::*;
+        use std::io;
+
+        #[test]
+        fn parent_dir_and_not_regular_file_messages() {
+            assert_eq!(
+                ReadError::ParentDir {
+                    path: PathBuf::from("../secret")
+                }
+                .to_string(),
+                "path contains '..' component: '../secret'"
+            );
+            assert_eq!(
+                ReadError::NotRegularFile {
+                    path: PathBuf::from("/tmp/dir")
+                }
+                .to_string(),
+                "not a regular file: '/tmp/dir'"
+            );
+        }
+
+        #[test]
+        fn too_large_messages() {
+            assert_eq!(
+                ReadError::TooLarge {
+                    reported: 17,
+                    max: 16
+                }
+                .to_string(),
+                "file is 17 bytes, exceeds max 16"
+            );
+            assert_eq!(
+                ReadError::TooLargeDuringRead {
+                    reported: 0,
+                    max: 16
+                }
+                .to_string(),
+                "file exceeded max 16 bytes (metadata reported 0)."
+            );
+        }
+
+        #[test]
+        fn io_message_and_source() {
+            let err = ReadError::Io {
+                operation: "could not open",
+                source: io::Error::from(io::ErrorKind::NotFound),
+            };
+            assert_eq!(err.to_string(), "could not open: entity not found");
+            assert!(
+                std::error::Error::source(&err)
+                    .is_some_and(|source| { source.downcast_ref::<io::Error>().is_some() })
+            );
+            assert_eq!(
+                ReadError::Io {
+                    operation: "read failed",
+                    source: io::Error::from(io::ErrorKind::Other),
+                }
+                .to_string(),
+                "read failed: other error"
+            );
+        }
+
+        #[test]
+        fn invalid_utf8_message_and_source() {
+            let err = ReadError::InvalidUtf8(String::from_utf8(vec![0xFF, 0xFE]).unwrap_err());
+            assert!(err.to_string().starts_with("content is not valid UTF-8: "));
+            assert!(
+                std::error::Error::source(&err)
+                    .is_some_and(|source| { source.downcast_ref::<FromUtf8Error>().is_some() })
+            );
+        }
+
+        #[test]
+        fn non_wrapped_variants_have_no_source() {
+            assert!(
+                std::error::Error::source(&ReadError::TooLarge {
+                    reported: 17,
+                    max: 16
+                })
+                .is_none()
+            );
+            assert!(
+                std::error::Error::source(&ReadError::ParentDir {
+                    path: PathBuf::from("../secret")
+                })
+                .is_none()
             );
         }
     }
