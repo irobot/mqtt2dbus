@@ -50,19 +50,15 @@ pub async fn dispatch_notification(
     dbus: &NotificationsProxy<'_>,
     notification: RenderedNotification,
 ) -> Result<u32> {
-    info!("Dispatching over D-Bus...");
-
-    if notification.image_data.is_some() {
-        info!("Image attached to notification");
-    } else {
-        debug!("No image for notification");
-    }
+    debug!(
+        has_image = notification.image_data.is_some(),
+        actions_len = notification.actions.len(),
+        "Dispatching over D-Bus"
+    );
 
     // Always a new notification (0); expiry is chosen by the daemon (-1).
     let replaces_id: u32 = 0;
     let expire_timeout: i32 = -1;
-
-    info!(actions = ?notification.actions, "Dbus message actions");
 
     let result = dbus
         .notify(
@@ -208,14 +204,14 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
                     .ok();
             }
             ExecutableAction::Command(cmd) => {
-                debug!(command = %cmd.command, args = ?cmd.args, "spawning command");
+                debug!(command = %cmd.command, arg_count = cmd.args.len(), "spawning command");
                 Command::new(&cmd.command)
                     .args(cmd.args.iter().map(RenderedArg::as_str))
                     .spawn()
                     .inspect_err(|err| {
                         warn!(
                             command = %cmd.command,
-                            args = ?cmd.args,
+                            arg_count = cmd.args.len(),
                             error = ?err,
                             "failed to execute command"
                         );
