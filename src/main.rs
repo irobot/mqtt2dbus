@@ -545,7 +545,6 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
     let ca_bytes = crate::secrets::BytesReader::tls_material()
         .read_async(&tls.ca_cert)
         .await
-        .map_err(anyhow::Error::msg)
         .with_context(|| {
             format!(
                 "failed to read CA certificate file {}",
@@ -560,14 +559,12 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
                 let cert_pem = crate::secrets::BytesReader::tls_material()
                     .read_async(cert)
                     .await
-                    .map_err(anyhow::Error::msg)
                     .with_context(|| {
                         format!("failed to read client certificate file {}", cert.display())
                     })?;
                 let key_pem = crate::secrets::BytesReader::tls_material()
                     .read_async(key)
                     .await
-                    .map_err(anyhow::Error::msg)
                     .with_context(|| format!("failed to read client key file {}", key.display()))?;
                 Some((cert_pem, key_pem))
             }
@@ -588,7 +585,6 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
                 let der = crate::secrets::BytesReader::tls_material()
                     .read_async(path)
                     .await
-                    .map_err(anyhow::Error::msg)
                     .with_context(|| {
                         format!("failed to read PKCS12 identity file {}", path.display())
                     })?;

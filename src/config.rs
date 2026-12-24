@@ -1089,7 +1089,6 @@ impl Cli {
             let content = crate::secrets::TextReader::secret_file()
                 .read_async(path)
                 .await
-                .map_err(anyhow::Error::msg)
                 .with_context(|| format!("Failed to read password file '{}'", path.display()))?;
             mqtt.password = Some(Rendered::literal(content.trim_end_matches('\n')));
         }
@@ -1164,7 +1163,6 @@ pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<Fin
 
         let raw = crate::secrets::TextReader::config_file()
             .read(path)
-            .map_err(anyhow::Error::msg)
             .with_context(|| format!("failed to read config file: {}", path.display()))?;
 
         let config: Config = match extension {
