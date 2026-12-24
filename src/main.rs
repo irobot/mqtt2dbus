@@ -545,9 +545,10 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
     let ca_bytes = crate::secrets::BytesReader::tls_material()
         .read_async(&tls.ca_cert)
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed to read CA certificate file {}: {e}",
+        .map_err(anyhow::Error::msg)
+        .with_context(|| {
+            format!(
+                "failed to read CA certificate file {}",
                 tls.ca_cert.display()
             )
         })?;
@@ -559,18 +560,15 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
                 let cert_pem = crate::secrets::BytesReader::tls_material()
                     .read_async(cert)
                     .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "failed to read client certificate file {}: {e}",
-                            cert.display()
-                        )
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| {
+                        format!("failed to read client certificate file {}", cert.display())
                     })?;
                 let key_pem = crate::secrets::BytesReader::tls_material()
                     .read_async(key)
                     .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("failed to read client key file {}: {e}", key.display())
-                    })?;
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("failed to read client key file {}", key.display()))?;
                 Some((cert_pem, key_pem))
             }
             None => None,
@@ -590,11 +588,9 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
                 let der = crate::secrets::BytesReader::tls_material()
                     .read_async(path)
                     .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "failed to read PKCS12 identity file {}: {e}",
-                            path.display()
-                        )
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| {
+                        format!("failed to read PKCS12 identity file {}", path.display())
                     })?;
                 Some((der, password.to_string()))
             }
