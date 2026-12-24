@@ -537,12 +537,14 @@ impl Config {
             validate_topic_event_fields(topic)?;
             for action in &topic.actions {
                 if let Action::Mqtt(mqtt) = &action.action {
-                    validate_publish_topic(&mqtt.topic).map_err(|e| {
-                        anyhow::anyhow!(
-                            "topic '{}': invalid mqtt action publish topic: {e}",
-                            topic.pattern
-                        )
-                    })?;
+                    validate_publish_topic(&mqtt.topic)
+                        .map_err(anyhow::Error::msg)
+                        .with_context(|| {
+                            format!(
+                                "topic '{}': invalid mqtt action publish topic",
+                                topic.pattern
+                            )
+                        })?;
                 }
             }
         }
@@ -1087,9 +1089,8 @@ impl Cli {
             let content = crate::secrets::TextReader::secret_file()
                 .read_async(path)
                 .await
-                .map_err(|e| {
-                    anyhow::anyhow!("Failed to read password file '{}': {e}", path.display())
-                })?;
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("Failed to read password file '{}'", path.display()))?;
             mqtt.password = Some(Rendered::literal(content.trim_end_matches('\n')));
         }
 
@@ -1163,7 +1164,8 @@ pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<Fin
 
         let raw = crate::secrets::TextReader::config_file()
             .read(path)
-            .map_err(|e| anyhow::anyhow!("failed to read config file: {}: {e}", path.display()))?;
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("failed to read config file: {}", path.display()))?;
 
         let config: Config = match extension {
             "toml" => toml::from_str(&raw)

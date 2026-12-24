@@ -500,7 +500,8 @@ impl Action {
                     .map(|arg| arg.render(env, ctx))
                     .collect::<Result<Vec<RenderedArg>>>()?;
                 let exec = ExecutableCommandAction::new(command.clone(), rendered_args)
-                    .map_err(|e| anyhow::anyhow!("command action validation failed: {e}"))?;
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| "command action validation failed")?;
                 Ok(ExecutableAction::Command(exec))
             }
             Action::Mqtt(MqttAction { topic, payload }) => {
@@ -508,7 +509,8 @@ impl Action {
                     format!("failed to render action payload template '{payload}'")
                 })?;
                 let exec = ExecutableMqttAction::new(topic.clone(), rendered)
-                    .map_err(|e| anyhow::anyhow!("mqtt action validation failed: {e}"))?;
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| "mqtt action validation failed")?;
                 Ok(ExecutableAction::Mqtt(exec))
             }
         }
@@ -1094,7 +1096,8 @@ mod tests {
                 .action
                 .to_executable(&env, &ctx, &AllowedHosts::default())
                 .expect_err("click-time validation should reject the empty command");
-            assert!(err.to_string().contains("must not be empty"));
+            assert!(err.to_string().contains("command action validation failed"));
+            assert!(format!("{err:#}").contains("must not be empty"));
         }
 
         #[test]
