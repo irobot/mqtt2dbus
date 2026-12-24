@@ -182,11 +182,17 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
 
         match executable {
             ExecutableAction::Url(url) => {
-                open::that(url.as_str())
-                    .inspect_err(|err| {
+                let url_string = url.as_str().to_owned();
+                let result = tokio::task::spawn_blocking(move || open::that(url_string)).await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
                         warn!(url = %url, error = ?err, "failed to open event url");
-                    })
-                    .ok();
+                    }
+                    Err(err) => {
+                        warn!(url = %url, error = ?err, "open blocking task failed");
+                    }
+                }
             }
             ExecutableAction::Mqtt(mqtt_action) => {
                 publish_mqtt_action(&publisher, &mqtt_action)
