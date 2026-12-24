@@ -659,9 +659,6 @@ async fn main() -> Result<()> {
     // can vary (topic, event_key, key, error, rendered snapshot) are
     // excluded from signatures so they cannot mint unbounded signature
     // churn.
-    //
-    // The explicit INFO filter preserves tracing_subscriber::fmt::init()'s
-    // default max level, which a bare Registry does not impose.
     let rate_limit = tracing_throttle::TracingRateLimitLayer::builder()
         .with_policy(
             tracing_throttle::Policy::token_bucket(10.0, 1.0)
@@ -679,12 +676,20 @@ async fn main() -> Result<()> {
         .with_max_signatures(10_000)
         .build()
         .expect("throttle layer configuration is valid");
+    // `RUST_LOG` selects the verbosity; an unset or empty value defaults
+    // to `info`, and an unparsable value is reported and falls back to
+    // `info`. As a registry-level filter it composes (AND) with the
+    // throttle filter on the fmt layer below, rather than replacing it.
+    let env_filter = tracing_subscriber::filter::EnvFilter::builder()
+        .with_default_directive(tracing_subscriber::filter::LevelFilter::INFO.into())
+        .from_env()
+        .unwrap_or_else(|err| {
+            eprintln!("invalid RUST_LOG, falling back to \"info\": {err}");
+            tracing_subscriber::filter::EnvFilter::new("info")
+        });
     tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_filter(tracing_subscriber::filter::LevelFilter::INFO)
-                .with_filter(rate_limit),
-        )
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer().with_filter(rate_limit))
         .init();
 
     let cli = Cli::parse();
