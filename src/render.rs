@@ -21,7 +21,7 @@ use minijinja::{Environment, Value};
 use tracing::warn;
 
 use crate::config::{Action, CommandAction, LabeledAction, MqttAction, Topic};
-use crate::secrets::read_file_bounded;
+use crate::secrets::TextReader;
 use crate::template::{Rendered, Template};
 use crate::urlpolicy::AllowedHosts;
 use serde::Deserialize;
@@ -82,7 +82,7 @@ pub fn build_load_environment() -> LoadEnvironment {
     // `{{ read('...') | default('fallback') }}` keeps working. The guards
     // themselves live in `crate::secrets`.
     env.add_function("read", |path: String| -> Value {
-        match read_file_bounded(&path) {
+        match TextReader::secret_file().read(&path) {
             Ok(contents) => Value::from(contents.trim_end_matches('\n')),
             Err(reason) => {
                 warn!(path = %path, reason = %reason, "read() refused");

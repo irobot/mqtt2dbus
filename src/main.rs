@@ -537,31 +537,40 @@ fn tls_has_client_auth(tls: &ResolvedTls) -> bool {
 /// or PKCS12 identity) via the bounded reader and construct a `Tls`
 /// configuration. Any read failure is an `Err` naming the file; no partial
 /// transport is returned.
-fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> {
+async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> {
     let Some(tls) = tls else {
         return Ok(rumqttc::Transport::Tcp);
     };
 
-    let ca_bytes = crate::secrets::read_bytes_bounded(&tls.ca_cert).map_err(|e| {
-        anyhow::anyhow!(
-            "failed to read CA certificate file {}: {e}",
-            tls.ca_cert.display()
-        )
-    })?;
+    let ca_bytes = crate::secrets::BytesReader::tls_material()
+        .read_async(&tls.ca_cert)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "failed to read CA certificate file {}: {e}",
+                tls.ca_cert.display()
+            )
+        })?;
 
     #[cfg(feature = "rustls")]
     {
         let client_auth = match &tls.client_auth {
             Some((cert, key)) => {
-                let cert_pem = crate::secrets::read_bytes_bounded(cert).map_err(|e| {
-                    anyhow::anyhow!(
-                        "failed to read client certificate file {}: {e}",
-                        cert.display()
-                    )
-                })?;
-                let key_pem = crate::secrets::read_bytes_bounded(key).map_err(|e| {
-                    anyhow::anyhow!("failed to read client key file {}: {e}", key.display())
-                })?;
+                let cert_pem = crate::secrets::BytesReader::tls_material()
+                    .read_async(cert)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to read client certificate file {}: {e}",
+                            cert.display()
+                        )
+                    })?;
+                let key_pem = crate::secrets::BytesReader::tls_material()
+                    .read_async(key)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("failed to read client key file {}: {e}", key.display())
+                    })?;
                 Some((cert_pem, key_pem))
             }
             None => None,
@@ -578,12 +587,15 @@ fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Transport> 
     {
         let client_auth = match &tls.pkcs12_identity {
             Some((path, password)) => {
-                let der = crate::secrets::read_bytes_bounded(path).map_err(|e| {
-                    anyhow::anyhow!(
-                        "failed to read PKCS12 identity file {}: {e}",
-                        path.display()
-                    )
-                })?;
+                let der = crate::secrets::BytesReader::tls_material()
+                    .read_async(path)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to read PKCS12 identity file {}: {e}",
+                            path.display()
+                        )
+                    })?;
                 Some((der, password.to_string()))
             }
             None => None,
@@ -620,7 +632,7 @@ async fn setup_mqtt(
         mqtt_opts.set_credentials(user.as_str(), pass.as_str());
     }
 
-    let transport = build_tls_transport(&mqtt.tls)?;
+    let transport = build_tls_transport(&mqtt.tls).await?;
     if matches!(transport, rumqttc::Transport::Tls(_)) {
         mqtt_opts.set_transport(transport);
     }
@@ -711,7 +723,7 @@ async fn main() -> Result<()> {
     let load_env = build_load_environment();
 
     let mut config = load_config_files(&config_paths, &load_env)?;
-    cli.apply_overrides(&mut config.mqtt)?;
+    cli.apply_overrides(&mut config.mqtt).await?;
 
     // Structural TLS validation must run post-merge: fields may be split
     // across multiple config files (e.g. cert in file 1, key in file 2).
@@ -805,7 +817,8 @@ async fn main() -> Result<()> {
     let http = Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(Policy::none())
-        .build()?;
+        .build()
+        .context("failed to build HTTP client")?;
 
     let active = Arc::new(ActiveEvents::default());
     let active_for_event_loop = Arc::clone(&active);
