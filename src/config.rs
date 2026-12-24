@@ -1065,11 +1065,12 @@ impl Cli {
     /// Cli-provided values override config file values. CLI values are
     /// deliberate literals (`Rendered::literal`): overrides apply after
     /// per-file finalization and are never rendered through minijinja.
-    /// `--mqtt-password-file` is read through the bounded file reader and
-    /// its trailing `\n` stripped; a read failure aborts. Any TLS flag
-    /// creates a `RenderedTls` section if absent and merges per field;
-    /// other fields are replaced wholesale when present.
-    pub fn apply_overrides(&self, mqtt: &mut RenderedMqtt) -> Result<()> {
+    /// `--mqtt-password-file` is read asynchronously through the bounded
+    /// file reader and its trailing `\n` stripped; a read failure
+    /// aborts. Any TLS flag creates a `RenderedTls` section if absent
+    /// and merges per field; other fields are replaced wholesale when
+    /// present.
+    pub async fn apply_overrides(&self, mqtt: &mut RenderedMqtt) -> Result<()> {
         if let Some(host) = &self.host {
             mqtt.host = Some(Rendered::literal(host.clone()));
         }
@@ -1083,9 +1084,12 @@ impl Cli {
             mqtt.password = Some(Rendered::literal(password.clone()));
         }
         if let Some(path) = &self.password_file {
-            let content = crate::secrets::read_file_bounded(path).map_err(|e| {
-                anyhow::anyhow!("Failed to read password file '{}': {e}", path.display())
-            })?;
+            let content = crate::secrets::TextReader::secret_file()
+                .read_async(path)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to read password file '{}': {e}", path.display())
+                })?;
             mqtt.password = Some(Rendered::literal(content.trim_end_matches('\n')));
         }
 
@@ -1157,8 +1161,9 @@ pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<Fin
             )
         })?;
 
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read config file: {}", path.display()))?;
+        let raw = crate::secrets::TextReader::config_file()
+            .read(path)
+            .map_err(|e| anyhow::anyhow!("failed to read config file: {}: {e}", path.display()))?;
 
         let config: Config = match extension {
             "toml" => toml::from_str(&raw)
@@ -2323,6 +2328,32 @@ navigate = "https://example.com""#,
         }
 
         #[test]
+        fn test_load_rejects_config_exceeding_cap() -> Result<()> {
+            let path =
+                write_temp_config(&"x".repeat(crate::secrets::MAX_CONFIG_FILE_BYTES as usize + 1));
+            let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
+                .expect_err("oversize config file should fail to load");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("failed to read config file") && chain.contains("exceeds max"),
+                "expected a capped file-read error, got: {chain}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_load_accepts_parent_dir_component_in_config_path() -> Result<()> {
+            let dir = tempfile::tempdir().expect("failed to create temp dir");
+            std::fs::create_dir(dir.path().join("sub")).expect("failed to create sub dir");
+            std::fs::write(dir.path().join("config.toml"), "[settings]\n")
+                .expect("failed to write config file");
+            let path = dir.path().join("sub/../config.toml");
+            let config = load_config_files(&[path], &test_load_env())?;
+            assert!(config.topics.is_empty());
+            Ok(())
+        }
+
+        #[test]
         fn test_load_invalid_toml() -> Result<()> {
             let path = write_temp_config("this is {{{ not valid toml");
             let err = load_config_files(&[path.path().to_path_buf()], &test_load_env())
@@ -3424,8 +3455,8 @@ navigate = "https://example.com""#,
             );
         }
 
-        #[test]
-        fn apply_overrides_reads_password_file_via_bounded_path() -> Result<()> {
+        #[tokio::test]
+        async fn apply_overrides_reads_password_file_via_bounded_path() -> Result<()> {
             let mut file = tempfile::NamedTempFile::new()?;
             file.write_all(b"s3kr3t\n")?;
             file.flush()?;
@@ -3435,13 +3466,13 @@ navigate = "https://example.com""#,
                 ..Default::default()
             };
             let mut mqtt = RenderedMqtt::default();
-            cli.apply_overrides(&mut mqtt)?;
+            cli.apply_overrides(&mut mqtt).await?;
             assert_eq!(rstr(&mqtt.password), Some("s3kr3t"));
             Ok(())
         }
 
-        #[test]
-        fn apply_overrides_password_file_rejects_parent_dir() {
+        #[tokio::test]
+        async fn apply_overrides_password_file_rejects_parent_dir() {
             let cli = Cli {
                 password_file: Some(PathBuf::from("../secret")),
                 ..Default::default()
@@ -3449,6 +3480,7 @@ navigate = "https://example.com""#,
             let mut mqtt = RenderedMqtt::default();
             let err = cli
                 .apply_overrides(&mut mqtt)
+                .await
                 .expect_err("'..' password file path should be rejected");
             let msg = format!("{err:#}");
             assert!(
@@ -3457,8 +3489,8 @@ navigate = "https://example.com""#,
             );
         }
 
-        #[test]
-        fn apply_overrides_scalar_overrides_are_verbatim_literals() -> Result<()> {
+        #[tokio::test]
+        async fn apply_overrides_scalar_overrides_are_verbatim_literals() -> Result<()> {
             let mut mqtt = RenderedMqtt {
                 host: Some(rendered("base-host")),
                 port: Some(port_n(1883)),
@@ -3473,7 +3505,7 @@ navigate = "https://example.com""#,
                 password: Some("cli-pass".to_string()),
                 ..Default::default()
             };
-            cli.apply_overrides(&mut mqtt)?;
+            cli.apply_overrides(&mut mqtt).await?;
             // CLI values are deliberate literals: the template-looking
             // host is stored verbatim, never rendered through minijinja.
             assert_eq!(rstr(&mqtt.host), Some("{{ env('MQTT_HOST') }}"));
@@ -3484,8 +3516,8 @@ navigate = "https://example.com""#,
             Ok(())
         }
 
-        #[test]
-        fn apply_overrides_no_flags_leaves_config_unchanged() -> Result<()> {
+        #[tokio::test]
+        async fn apply_overrides_no_flags_leaves_config_unchanged() -> Result<()> {
             let mut mqtt = RenderedMqtt {
                 host: Some(rendered("base-host")),
                 port: Some(port_n(1883)),
@@ -3503,7 +3535,7 @@ navigate = "https://example.com""#,
                     pkcs12_password: None,
                 }),
             };
-            Cli::default().apply_overrides(&mut mqtt)?;
+            Cli::default().apply_overrides(&mut mqtt).await?;
             assert_eq!(rstr(&mqtt.host), Some("base-host"));
             assert_eq!(mqtt.port, Some(port_n(1883)));
             assert_eq!(rstr(&mqtt.username), Some("base-user"));
@@ -3523,14 +3555,14 @@ navigate = "https://example.com""#,
             Ok(())
         }
 
-        #[test]
-        fn apply_overrides_tls_ca_cert_creates_tls_section() -> Result<()> {
+        #[tokio::test]
+        async fn apply_overrides_tls_ca_cert_creates_tls_section() -> Result<()> {
             let mut mqtt = RenderedMqtt::default();
             let cli = Cli {
                 tls_ca_cert: Some(PathBuf::from("/cli/ca.pem")),
                 ..Default::default()
             };
-            cli.apply_overrides(&mut mqtt)?;
+            cli.apply_overrides(&mut mqtt).await?;
             let tls = mqtt.tls.expect("tls section should be created");
             assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/cli/ca.pem")));
             #[cfg(feature = "rustls")]
@@ -3547,8 +3579,8 @@ navigate = "https://example.com""#,
         }
 
         #[cfg(feature = "rustls")]
-        #[test]
-        fn apply_overrides_tls_cert_and_key() -> Result<()> {
+        #[tokio::test]
+        async fn apply_overrides_tls_cert_and_key() -> Result<()> {
             let mut mqtt = RenderedMqtt {
                 tls: Some(RenderedTls {
                     ca_cert: Some(PathBuf::from("/base/ca.pem")),
@@ -3562,7 +3594,7 @@ navigate = "https://example.com""#,
                 tls_key: Some(PathBuf::from("/cli/key.pem")),
                 ..Default::default()
             };
-            cli.apply_overrides(&mut mqtt)?;
+            cli.apply_overrides(&mut mqtt).await?;
             let tls = mqtt.tls.expect("tls section should be present");
             assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/base/ca.pem")));
             assert_eq!(tls.cert.as_deref(), Some(Path::new("/cli/cert.pem")));
@@ -3575,7 +3607,7 @@ navigate = "https://example.com""#,
                 tls_key: Some(PathBuf::from("/cli/key.pem")),
                 ..Default::default()
             };
-            cli.apply_overrides(&mut mqtt)?;
+            cli.apply_overrides(&mut mqtt).await?;
             let tls = mqtt.tls.expect("tls section should be created");
             assert_eq!(tls.ca_cert, None);
             assert_eq!(tls.cert, None);
@@ -3584,8 +3616,8 @@ navigate = "https://example.com""#,
         }
 
         #[cfg(feature = "native-tls")]
-        #[test]
-        fn apply_overrides_tls_pkcs12_and_password() -> Result<()> {
+        #[tokio::test]
+        async fn apply_overrides_tls_pkcs12_and_password() -> Result<()> {
             let mut mqtt = RenderedMqtt {
                 tls: Some(RenderedTls {
                     ca_cert: Some(PathBuf::from("/base/ca.pem")),
@@ -3599,7 +3631,7 @@ navigate = "https://example.com""#,
                 tls_pkcs12_password: Some("cli-pass".to_string()),
                 ..Default::default()
             };
-            cli.apply_overrides(&mut mqtt)?;
+            cli.apply_overrides(&mut mqtt).await?;
             let tls = mqtt.tls.expect("tls section should be present");
             assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/base/ca.pem")));
             assert_eq!(tls.pkcs12.as_deref(), Some(Path::new("/cli/id.p12")));
@@ -3612,7 +3644,7 @@ navigate = "https://example.com""#,
                 tls_pkcs12_password: Some("cli-pass".to_string()),
                 ..Default::default()
             };
-            cli.apply_overrides(&mut mqtt)?;
+            cli.apply_overrides(&mut mqtt).await?;
             let tls = mqtt.tls.expect("tls section should be created");
             assert_eq!(tls.ca_cert, None);
             assert_eq!(tls.pkcs12, None);
@@ -3620,8 +3652,8 @@ navigate = "https://example.com""#,
             Ok(())
         }
 
-        #[test]
-        fn apply_overrides_password_file_rejects_oversize() -> Result<()> {
+        #[tokio::test]
+        async fn apply_overrides_password_file_rejects_oversize() -> Result<()> {
             let mut file = tempfile::NamedTempFile::new()?;
             // One byte over the cap: rejected by the metadata size check.
             file.write_all(&vec![
@@ -3637,6 +3669,7 @@ navigate = "https://example.com""#,
             let mut mqtt = RenderedMqtt::default();
             let err = cli
                 .apply_overrides(&mut mqtt)
+                .await
                 .expect_err("oversize password file should be rejected");
             assert!(
                 format!("{err:#}").contains("exceeds max"),
