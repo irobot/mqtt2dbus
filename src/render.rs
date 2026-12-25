@@ -278,7 +278,7 @@ pub struct RenderedArg(Rendered);
 
 impl RenderedArg {
     /// The validated argument string, safe to pass as a single argv element
-    /// to `std::process::Command::arg`.
+    /// to `tokio::process::Command::arg`.
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
@@ -291,7 +291,7 @@ impl RenderedArg {
 pub struct ExecutableCommandAction {
     /// Never template-rendered, by design: rendering it would allow
     /// payload-controlled binary substitution. Feeds
-    /// `std::process::Command::new` directly.
+    /// `tokio::process::Command::new` directly.
     pub command: String,
     /// Pre-validated via `ArgTemplate::render`; `new` does not re-check them.
     pub args: Vec<RenderedArg>,

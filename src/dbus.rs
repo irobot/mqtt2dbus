@@ -6,7 +6,6 @@
 //! rendered notifications and consuming `ActionInvoked` /
 //! `NotificationClosed` signals against the shared `ActiveEvents`
 //! registry.
-use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -18,7 +17,9 @@ use rumqttc::{AsyncClient, QoS};
 
 use crate::active::ActiveEvents;
 use crate::image::ImageData;
-use crate::render::{ExecutableAction, ExecutableMqttAction, MessageEnvironment, RenderedArg};
+use crate::render::{
+    ExecutableAction, ExecutableCommandAction, ExecutableMqttAction, MessageEnvironment,
+};
 use crate::template::Rendered;
 use crate::urlpolicy::AllowedHosts;
 
@@ -119,6 +120,48 @@ async fn publish_mqtt_action<P: MqttPublisher>(
         .await
 }
 
+/// Spawn a validated command and arrange for its child to be reaped.
+///
+/// Returns synchronously with the spawn result: an error means the
+/// command was not started. Once spawned, the child runs detached and
+/// its exit is awaited by a separate task, so it does not linger as an
+/// unreaped child after exiting; a non-zero exit status or a failure to
+/// wait for it is logged, a successful exit is silent.
+fn spawn_and_reap(action: ExecutableCommandAction) -> std::io::Result<()> {
+    let args: Vec<String> = action
+        .args
+        .iter()
+        .map(|arg| arg.as_str().to_owned())
+        .collect();
+    let arg_count = args.len();
+    let mut child = tokio::process::Command::new(&action.command)
+        .args(args)
+        .spawn()?;
+    let command = action.command;
+    tokio::spawn(async move {
+        match child.wait().await {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                warn!(
+                    command = %command,
+                    arg_count = arg_count,
+                    status = %status,
+                    "spawned command exited with non-zero status"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    command = %command,
+                    arg_count = arg_count,
+                    error = ?err,
+                    "failed to wait for spawned command"
+                );
+            }
+        }
+    });
+    Ok(())
+}
+
 /// Consume `ActionInvoked` signals and execute the matching action at
 /// click time: take the registry entry (once, before rendering), render
 /// and validate the raw action against the payload substituted by
@@ -210,14 +253,14 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
                     .ok();
             }
             ExecutableAction::Command(cmd) => {
-                debug!(command = %cmd.command, arg_count = cmd.args.len(), "spawning command");
-                Command::new(&cmd.command)
-                    .args(cmd.args.iter().map(RenderedArg::as_str))
-                    .spawn()
+                let command = cmd.command.clone();
+                let arg_count = cmd.args.len();
+                debug!(command = %command, arg_count = arg_count, "spawning command");
+                spawn_and_reap(cmd)
                     .inspect_err(|err| {
                         warn!(
-                            command = %cmd.command,
-                            arg_count = cmd.args.len(),
+                            command = %command,
+                            arg_count = arg_count,
                             error = ?err,
                             "failed to execute command"
                         );
