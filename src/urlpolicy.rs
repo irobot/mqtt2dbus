@@ -206,7 +206,6 @@ fn validate_host(entry: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minijinja::Environment;
 
     fn host_template(s: &str) -> HostTemplate {
         HostTemplate::new(Template::from(s))
@@ -215,7 +214,7 @@ mod tests {
     /// Fresh empty load environment for allow-list tests that do not need
     /// template functions.
     fn test_load_env() -> LoadEnvironment {
-        LoadEnvironment::from_environment(Environment::new())
+        LoadEnvironment::empty_for_test()
     }
 
     fn allow_list(entries: &[&str]) -> AllowedHosts {
