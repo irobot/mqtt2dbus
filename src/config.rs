@@ -1301,13 +1301,13 @@ mod tests {
                 .map(Value::from)
                 .unwrap_or(Value::UNDEFINED)
         });
-        LoadEnvironment::from_environment(env)
+        LoadEnvironment::from_environment_for_test(env)
     }
 
     /// Fresh empty load environment for tests that do not need any
     /// template functions.
     fn test_load_env() -> LoadEnvironment {
-        LoadEnvironment::from_environment(Environment::new())
+        LoadEnvironment::empty_for_test()
     }
 
     const VALID_CONFIG: &str = r#"

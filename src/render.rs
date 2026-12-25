@@ -98,17 +98,31 @@ pub fn build_load_environment() -> LoadEnvironment {
 ///
 /// Render sites that run at config load (settings values, MQTT connection
 /// fields, topic icons, `allowed_hosts` entries) receive this type rather
-/// than [`MessageEnvironment`]. Guarantee: the type marks a load-time
-/// environment. Limitation: `from_environment` is an unchecked
-/// crate-internal wrap, so use [`build_load_environment`] for the
-/// `read()`-registered environment.
+/// than [`MessageEnvironment`]. Guarantee: production construction is only
+/// possible through [`build_load_environment`], which registers `read()`;
+/// the wrapping constructor is private, so no other code can produce a
+/// load-time environment with a different function set. Test builds use
+/// the `#[cfg(test)]` constructors below.
 pub struct LoadEnvironment(Environment<'static>);
 
 impl LoadEnvironment {
-    /// Wrap a raw environment. Crate-internal: production construction goes
-    /// through [`build_load_environment`].
-    pub(crate) fn from_environment(env: Environment<'static>) -> Self {
+    /// Wrap a raw environment. Private: only [`build_load_environment`]
+    /// can construct a load-time environment in production builds.
+    fn from_environment(env: Environment<'static>) -> Self {
         Self(env)
+    }
+
+    /// Wrap a raw environment for tests that need a custom function set.
+    #[cfg(test)]
+    pub(crate) fn from_environment_for_test(env: Environment<'static>) -> Self {
+        Self(env)
+    }
+
+    /// Fresh empty environment for tests that do not need any template
+    /// functions.
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self(Environment::new())
     }
 
     /// Render a config-side template with `env()` and `read()` available;
@@ -139,15 +153,32 @@ impl LoadEnvironment {
 /// file path passed to `read()`.
 ///
 /// The newtype distinguishes load-time from message-time rendering at
-/// render sites; `from_environment` is an unchecked crate-internal wrap,
-/// so the distinction relies on the factories, not on the constructor.
+/// render sites, and production construction is only possible through
+/// [`build_message_environment`]: the wrapping constructor is private,
+/// so no other code can produce a message-time environment with a
+/// different function set. Test builds use the `#[cfg(test)]`
+/// constructors below.
 pub struct MessageEnvironment(Environment<'static>);
 
 impl MessageEnvironment {
-    /// Wrap a raw environment. Crate-internal: production construction goes
-    /// through [`build_message_environment`].
-    pub(crate) fn from_environment(env: Environment<'static>) -> Self {
+    /// Wrap a raw environment. Private: only
+    /// [`build_message_environment`] can construct a message-time
+    /// environment in production builds.
+    fn from_environment(env: Environment<'static>) -> Self {
         Self(env)
+    }
+
+    /// Wrap a raw environment for tests that need a custom function set.
+    #[cfg(test)]
+    pub(crate) fn from_environment_for_test(env: Environment<'static>) -> Self {
+        Self(env)
+    }
+
+    /// Fresh empty environment for tests that do not need any template
+    /// functions.
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self(Environment::new())
     }
 
     /// Render a template against a payload-derived context using only
@@ -551,7 +582,7 @@ mod tests {
                 .map(Value::from)
                 .unwrap_or(Value::UNDEFINED)
         });
-        MessageEnvironment::from_environment(env)
+        MessageEnvironment::from_environment_for_test(env)
     }
 
     /// Build a test load environment from the production load-time
@@ -563,13 +594,13 @@ mod tests {
     /// Fresh empty message environment for tests that only need plain
     /// template rendering (no `env()`/`read()` functions).
     fn test_msg_env() -> MessageEnvironment {
-        MessageEnvironment::from_environment(Environment::new())
+        MessageEnvironment::empty_for_test()
     }
 
     /// Fresh empty load environment for tests that call load-time APIs
     /// (e.g. `AllowedHosts::from_templates`).
     fn test_load_env() -> LoadEnvironment {
-        LoadEnvironment::from_environment(Environment::new())
+        LoadEnvironment::empty_for_test()
     }
 
     mod topic {
