@@ -16,6 +16,7 @@ mod path;
 mod render;
 mod secrets;
 mod template;
+mod tls_features;
 mod urlpolicy;
 
 use clap::Parser;
