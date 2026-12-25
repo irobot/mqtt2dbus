@@ -157,6 +157,11 @@ pub async fn fetch_image_as_dbus_hint(
 
     let (width, height) = rgba.dimensions();
 
+    // The `image-data` hint is specified as `(iiibiiay)`, so the
+    // dimensions must be `i32` on the wire even though they are
+    // inherently non-negative. The casts are safe: `downscale_target`
+    // caps the longest side at `MAX_OUTPUT_DIMENSION` (256), so
+    // `width`, `height`, and `rowstride` (width * 4) always fit.
     let channels: i32 = 4;
     let rowstride = (width as i32) * channels;
 
