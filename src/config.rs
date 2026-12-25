@@ -1186,23 +1186,34 @@ pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<Fin
     Ok(merged)
 }
 
-/// Resolve the list of config file paths.
-/// Priority: --config-file flags > MQTT2DBUS_CONFIG env var > default path.
-/// When `dirs::config_dir()` is unavailable, the default is the relative
-/// path `./mqtt2dbus/config.toml`.
-pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Vec<PathBuf> {
+/// Resolve the list of config file paths to load.
+///
+/// Priority: `--config-file` flags, then the `MQTT2DBUS_CONFIG` env var,
+/// then the default `<config_dir>/mqtt2dbus/config.toml`. Errors when no
+/// explicit path is given and no config directory can be determined, so
+/// the caller fails at startup instead of loading from a surprising
+/// relative path.
+pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Result<Vec<PathBuf>> {
     if !cli.config_files.is_empty() {
-        return cli.config_files.clone();
+        return Ok(cli.config_files.clone());
     }
     if let Some(path) = env_config_path {
-        return vec![PathBuf::from(path)];
+        return Ok(vec![PathBuf::from(path)]);
     }
-    vec![
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("mqtt2dbus")
-            .join("config.toml"),
-    ]
+    Ok(vec![default_config_path(dirs::config_dir())?])
+}
+
+/// Default config path under the platform config directory.
+///
+/// Errors when `config_dir` is `None`, since there is no sensible default
+/// location to fall back to.
+fn default_config_path(config_dir: Option<PathBuf>) -> Result<PathBuf> {
+    let Some(dir) = config_dir else {
+        bail!(
+            "no config directory could be determined and no explicit config file was given; set --config-file or MQTT2DBUS_CONFIG"
+        );
+    };
+    Ok(dir.join("mqtt2dbus").join("config.toml"))
 }
 
 #[cfg(test)]
@@ -3421,38 +3432,72 @@ navigate = "https://example.com""#,
         use super::*;
 
         #[test]
-        fn test_resolve_paths_cli_wins_over_env() {
+        fn test_resolve_paths_cli_wins_over_env() -> Result<()> {
             let cli = Cli {
                 config_files: vec![PathBuf::from("/cli/a.toml"), PathBuf::from("/cli/b.json")],
                 ..Default::default()
             };
-            let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()));
+            let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()))?;
             assert_eq!(
                 paths,
                 vec![PathBuf::from("/cli/a.toml"), PathBuf::from("/cli/b.json")]
             );
+            Ok(())
         }
 
         #[test]
-        fn test_resolve_paths_env_when_no_cli() {
+        fn test_resolve_paths_env_when_no_cli() -> Result<()> {
             let cli = Cli::default();
-            let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()));
+            let paths = resolve_config_paths(&cli, Some("/env/config.toml".into()))?;
             assert_eq!(paths, vec![PathBuf::from("/env/config.toml")]);
+            Ok(())
         }
 
         #[test]
-        fn test_resolve_paths_default_when_nothing() {
-            if dirs::config_dir().is_none() {
-                return;
-            }
+        fn test_resolve_paths_default_when_nothing() -> Result<()> {
             let cli = Cli::default();
-            let paths = resolve_config_paths(&cli, None);
+            let result = resolve_config_paths(&cli, None);
+            if dirs::config_dir().is_none() {
+                let err = result.expect_err("no config directory should be an error");
+                assert!(
+                    err_chain(&err).contains("no config directory could be determined"),
+                    "unexpected error: {}",
+                    err_chain(&err)
+                );
+                return Ok(());
+            }
+            let paths = result?;
             assert_eq!(paths.len(), 1);
             assert!(
                 paths[0].ends_with("mqtt2dbus/config.toml"),
                 "expected default path to end with mqtt2dbus/config.toml, got: {}",
                 paths[0].display()
             );
+            Ok(())
+        }
+
+        #[test]
+        fn test_default_config_path_errors_without_config_dir() {
+            let err = default_config_path(None).expect_err("None config dir should error");
+            let chain = err_chain(&err);
+            assert!(
+                chain.contains("no config directory could be determined"),
+                "error should name the missing config directory, got: {chain}"
+            );
+            assert!(
+                chain.contains("--config-file") && chain.contains("MQTT2DBUS_CONFIG"),
+                "error should name the explicit-path remedies, got: {chain}"
+            );
+        }
+
+        #[test]
+        fn test_default_config_path_joins_config_dir() -> Result<()> {
+            let path = default_config_path(Some(PathBuf::from("/home/user/.config")))?;
+            assert_eq!(
+                path,
+                PathBuf::from("/home/user/.config/mqtt2dbus/config.toml")
+            );
+            Ok(())
         }
 
         #[tokio::test]

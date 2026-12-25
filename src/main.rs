@@ -698,7 +698,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let config_paths = resolve_config_paths(&cli, std::env::var("MQTT2DBUS_CONFIG").ok());
+    let config_paths = resolve_config_paths(&cli, std::env::var("MQTT2DBUS_CONFIG").ok())?;
     let paths_joined = config_paths
         .iter()
         .map(|p| p.display().to_string())
