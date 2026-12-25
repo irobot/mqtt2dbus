@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 
-# TLS backend selection (mutually exclusive at compile time):
+# TLS backend selection (mutually exclusive: enabling both `rustls` and
+# `native-tls` fails the build via the `compile_error!` guard in
+# `src/tls_features.rs`):
 #   rustls (default)     — no system deps; mTLS uses standard PEM files.
 #   native-tls           — links OpenSSL; mTLS requires a PKCS12 bundle.
 #   Build the native-tls variant with:
