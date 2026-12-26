@@ -603,13 +603,38 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
     }
 }
 
+/// The error to report when exactly one MQTT credential is present.
+///
+/// Returns `Some` naming the missing half when exactly one of
+/// `username` and `password` is present, and `None` when both are
+/// present or both are absent. Presence is all that is inspected: an
+/// empty string counts as present, so a lone empty value is still a
+/// gap and a pair of empty values is not. The returned message never
+/// contains either credential value.
+fn credential_gap(
+    username: Option<&Rendered>,
+    password: Option<&Rendered>,
+) -> Option<&'static str> {
+    match (username.is_some(), password.is_some()) {
+        (true, false) => Some(
+            "mqtt username is set but no password was given; set a password or remove the username",
+        ),
+        (false, true) => Some(
+            "mqtt password is set but no username was given; set a username or remove the password",
+        ),
+        _ => None,
+    }
+}
+
 /// Subscribe to all `patterns` at QoS 0 (`AtMostOnce`), then perform an
 /// initial `poll()` to establish the connection. QoS 0 is deliberate:
 /// messages published during a disconnect are lost, but stale
 /// notifications are worse than missed ones. A 60 s keep-alive and the
 /// [`MAX_MQTT_PACKET_SIZE`] packet-size cap are configured on the MQTT
 /// options. Credentials are set only when *both* username and password
-/// are present; a lone username or password is silently ignored. Any
+/// are present (empty strings count as present); setting only one of
+/// them fails startup before any connection attempt, naming the
+/// missing half. When neither is present, credentials are omitted. Any
 /// subscribe or initial-poll failure is an `Err`.
 async fn setup_mqtt(
     mqtt: &ResolvedMqtt,
@@ -621,6 +646,9 @@ async fn setup_mqtt(
     mqtt_opts.set_keep_alive(Duration::from_secs(60));
     mqtt_opts.set_max_packet_size(MAX_MQTT_PACKET_SIZE, MAX_MQTT_PACKET_SIZE);
 
+    if let Some(gap) = credential_gap(mqtt.username.as_ref(), mqtt.password.as_ref()) {
+        anyhow::bail!("{gap}");
+    }
     if let (Some(user), Some(pass)) = (&mqtt.username, &mqtt.password) {
         mqtt_opts.set_credentials(user.as_str(), pass.as_str());
     }
@@ -1962,6 +1990,85 @@ mod tests {
                     .is_some(),
                 "key should re-emit after render-failure rollback"
             );
+        }
+    }
+
+    mod credentials {
+        use super::*;
+
+        fn rendered(s: &str) -> Rendered {
+            Rendered::literal(s)
+        }
+
+        #[test]
+        fn credential_gap_both_present_is_none() {
+            let user = rendered("alice");
+            let pass = rendered("s3cret");
+            // `None` lets `setup_mqtt` call `set_credentials` verbatim.
+            assert_eq!(credential_gap(Some(&user), Some(&pass)), None);
+        }
+
+        #[test]
+        fn credential_gap_neither_present_is_none() {
+            // `None` lets `setup_mqtt` proceed without credentials.
+            assert_eq!(credential_gap(None, None), None);
+        }
+
+        #[test]
+        fn credential_gap_username_only_names_missing_password() {
+            let user = rendered("alice");
+            let gap = credential_gap(Some(&user), None).expect("lone username is a gap");
+            assert_eq!(
+                gap,
+                "mqtt username is set but no password was given; set a password or remove the username"
+            );
+            assert!(!gap.contains("alice"), "error must not leak the username");
+        }
+
+        #[test]
+        fn credential_gap_password_only_names_missing_username() {
+            let pass = rendered("s3cret");
+            let gap = credential_gap(None, Some(&pass)).expect("lone password is a gap");
+            assert_eq!(
+                gap,
+                "mqtt password is set but no username was given; set a username or remove the password"
+            );
+            assert!(!gap.contains("s3cret"), "error must not leak the password");
+        }
+
+        #[test]
+        fn credential_gap_both_present_with_empty_username_is_none() {
+            let user = Rendered::EMPTY;
+            let pass = rendered("s3cret");
+            // Empty strings count as present: `set_credentials` is taken.
+            assert_eq!(credential_gap(Some(&user), Some(&pass)), None);
+        }
+
+        #[test]
+        fn credential_gap_both_present_with_empty_password_is_none() {
+            let user = rendered("alice");
+            let pass = Rendered::EMPTY;
+            // Empty strings count as present: `set_credentials` is taken.
+            assert_eq!(credential_gap(Some(&user), Some(&pass)), None);
+        }
+
+        #[test]
+        fn credential_gap_both_present_with_both_empty_is_none() {
+            // Empty strings count as present: `set_credentials` is taken.
+            assert_eq!(
+                credential_gap(Some(&Rendered::EMPTY), Some(&Rendered::EMPTY)),
+                None
+            );
+        }
+
+        #[test]
+        fn credential_gap_lone_empty_username_is_still_a_gap() {
+            assert!(credential_gap(Some(&Rendered::EMPTY), None).is_some());
+        }
+
+        #[test]
+        fn credential_gap_lone_empty_password_is_still_a_gap() {
+            assert!(credential_gap(None, Some(&Rendered::EMPTY)).is_some());
         }
     }
 }

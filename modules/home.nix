@@ -192,12 +192,12 @@
       username = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Auth username. Rendered as a minijinja template at config load. null omits it. Credentials are used only when both username and password (or `passwordFile`) are set; a lone value is silently ignored.";
+        description = "Auth username. Rendered as a minijinja template at config load. null omits it. Startup fails when only one of username and password (or `passwordFile`) is set; set both or neither.";
       };
       password = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Auth password. Rendered as a minijinja template at config load. Mutually exclusive with passwordFile. Credentials are used only when both username and password (or `passwordFile`) are set; a lone value is silently ignored. Should be avoided in production: a plaintext password set here is written into the generated config file in the Nix store, which is world-readable, so any local user can read it. Prefer passwordFile, or a template such as {{ env('MQTT_PASS') }} referencing a variable supplied out-of-band at service runtime.";
+        description = "Auth password. Rendered as a minijinja template at config load. Mutually exclusive with passwordFile. Startup fails when only one of password (or `passwordFile`) and username is set; set both or neither. Should be avoided in production: a plaintext password set here is written into the generated config file in the Nix store, which is world-readable, so any local user can read it. Prefer passwordFile, or a template such as {{ env('MQTT_PASS') }} referencing a variable supplied out-of-band at service runtime.";
       };
       passwordFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
