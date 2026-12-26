@@ -14,7 +14,7 @@ flowchart TD
     resub -->|"no"| select
     resub_ok --> select["select_rule(topic)<br/>first match in config order<br/>→ (rule_idx, TopicRuntime)"]
     select -->|"no match"| drop_msg["warn + drop message"]
-    select -->|"rule_idx + TopicRuntime (rule + EventStore)"| input["handle_payload_input()"]
+    select -->|"rule_idx + TopicRuntime (rule + EventStore)"| input["screen_payload()"]
 
     input --> parse{"Parse JSON +<br/>object check"}
     parse -->|"invalid JSON"| err["Err → error!-logged"]
@@ -23,7 +23,7 @@ flowchart TD
     haskey -->|"no"| rec_check{"resolved_key is Some<br/>AND rule has actions?"}
     haskey -->|"yes"| key["key_at(payload, event_key path)<br/>→ resolved_key"]
     key --> rec_check
-    rec_check -->|"yes"| observe["active.record_observation(rule_idx, key, payload)<br/>(every observed payload —<br/>emits and suppressions alike)"]
+    rec_check -->|"yes"| observe["active.record_observation(rule_idx, key, payload, payload_len)<br/>(every observed payload —<br/>emits and suppressions alike)"]
     observe --> decide
     rec_check -->|"no"| decide
     decide --> suppressed{"EmitDecision::Suppress?"}
@@ -50,18 +50,28 @@ flowchart TD
 
 - `entries`: keyed by **D-Bus notification id** (`u32`). Each `ActiveEvent`
   carries the dispatch-time payload snapshot, the raw (unrendered) actions
-  keyed `action_{i}`, the topic's retain strategy, and the rule's **topic
-  index** (its position in the config-order `TopicRuntime` slice). Under
+  keyed `action_{i}`, the topic's retain strategy, and the rule's
+  **`rule_idx`** (its position in the config-order `TopicRuntime` slice). Under
   `First` retention with a resolved event key, `insert()` replaces the
   snapshot with a clone of an earlier live entry's payload for the same
   `(rule_idx, event_key)` pair.
 - `latest_payloads`: keyed by **`(rule_idx, resolved event key)`** (rule
   index + key string), holding the newest observed payload with a
-  monotonic sequence stamp; FIFO-evicted at
-  4096 records. Written by `record_observation()` for every observation
-  (emits *and* suppressions). The `(rule_idx, key)` namespacing mirrors the
-  per-rule `EventStore`: two rules whose keys resolve to the same string do
-  not share records.
+  monotonic sequence stamp. Two caps apply, and `record_observation()`
+  refreshes the sequence stamp on re-observation:
+  - `MAX_LATEST_PAYLOADS` = 4096 records (`src/active.rs:65`): inserting a
+    *new* `(rule_idx, key)` pair past the cap evicts the lowest-sequence
+    (oldest) record; refreshing an existing pair does not change the record
+    count and does not evict by this cap.
+  - `MAX_LATEST_PAYLOAD_BYTES` = `64 * 1024 * 1024` (64 MiB) cumulative
+    (`src/active.rs:72`): each record counts by its raw MQTT byte length
+    (`payload_len`, not parsed-`Value` heap usage); after insertion, oldest
+    records are evicted until the total is within budget (a record no larger
+    than the budget always survives its own insertion).
+  Written by `record_observation()` for every observation (emits *and*
+  suppressions). The `(rule_idx, key)` namespacing mirrors the per-rule
+  `EventStore`: two rules whose keys resolve to the same string do not share
+  records.
 
 ## Click Path (ActionInvoked / NotificationClosed)
 
