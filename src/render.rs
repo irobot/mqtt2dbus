@@ -29,11 +29,11 @@ use serde::Deserialize;
 /// Byte cap enforced on a command string and on each rendered command
 /// argument (not on their sum) by `ExecutableCommandAction::new` /
 /// `ArgTemplate::render`.
-pub const MAX_COMMAND_AND_ARG_LEN: usize = 4096;
+pub(crate) const MAX_COMMAND_AND_ARG_LEN: usize = 4096;
 
 /// Byte cap enforced by `ExecutableMqttAction::new` on rendered MQTT
 /// action payloads.
-pub const MAX_PUBLISH_PAYLOAD_LEN: usize = 64 * 1024;
+pub(crate) const MAX_PUBLISH_PAYLOAD_LEN: usize = 64 * 1024;
 
 /// Schemes permitted for action-button URLs.
 const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https"];
@@ -63,7 +63,7 @@ fn build_base_environment() -> Environment<'static> {
 /// payload is part of the template context, which would let a publisher
 /// influence the file path passed to `read()`. Callers attach additional
 /// globals (e.g. `settings`) via [`MessageEnvironment::add_global`].
-pub fn build_message_environment() -> MessageEnvironment {
+pub(crate) fn build_message_environment() -> MessageEnvironment {
     MessageEnvironment::from_environment(build_base_environment())
 }
 
@@ -72,7 +72,7 @@ pub fn build_message_environment() -> MessageEnvironment {
 /// `read()` is scoped to this environment because config files are authored
 /// by the operator, not influenced by the MQTT payload. `read()` failures
 /// warn and render as empty (undefined) rather than aborting rendering.
-pub fn build_load_environment() -> LoadEnvironment {
+pub(crate) fn build_load_environment() -> LoadEnvironment {
     let mut env = build_base_environment();
 
     // Register `read()` as a config-load-time function. Templates can call
@@ -103,7 +103,7 @@ pub fn build_load_environment() -> LoadEnvironment {
 /// the wrapping constructor is private, so no other code can produce a
 /// load-time environment with a different function set. Test builds use
 /// the `#[cfg(test)]` constructors below.
-pub struct LoadEnvironment(Environment<'static>);
+pub(crate) struct LoadEnvironment(Environment<'static>);
 
 impl LoadEnvironment {
     /// Wrap a raw environment. Private: only [`build_load_environment`]
@@ -128,7 +128,7 @@ impl LoadEnvironment {
     /// Render a config-side template with `env()` and `read()` available;
     /// rendering errors propagate. (`environment()` additionally exposes
     /// `render_str` for crate-internal load-time rendering of raw strings.)
-    pub fn render(&self, template: &Template, ctx: &Value) -> Result<Rendered> {
+    pub(crate) fn render(&self, template: &Template, ctx: &Value) -> Result<Rendered> {
         template.render(&self.0, ctx)
     }
 
@@ -158,7 +158,7 @@ impl LoadEnvironment {
 /// so no other code can produce a message-time environment with a
 /// different function set. Test builds use the `#[cfg(test)]`
 /// constructors below.
-pub struct MessageEnvironment(Environment<'static>);
+pub(crate) struct MessageEnvironment(Environment<'static>);
 
 impl MessageEnvironment {
     /// Wrap a raw environment. Private: only
@@ -183,7 +183,7 @@ impl MessageEnvironment {
 
     /// Render a template against a payload-derived context using only
     /// `env()` (no `read()`); rendering errors propagate.
-    pub fn render(&self, template: &Template, ctx: &Value) -> Result<Rendered> {
+    pub(crate) fn render(&self, template: &Template, ctx: &Value) -> Result<Rendered> {
         template.render(&self.0, ctx)
     }
 
@@ -206,13 +206,13 @@ impl MessageEnvironment {
 /// it applies the literal-prefix + null-byte + length rules.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
-pub struct ArgTemplate(Template);
+pub(crate) struct ArgTemplate(Template);
 
 impl ArgTemplate {
     #[cfg(test)]
     /// Wrap a `Template` for non-serde construction;
     /// deserialization uses the transparent newtype.
-    pub fn new(t: Template) -> Self {
+    pub(crate) fn new(t: Template) -> Self {
         Self(t)
     }
 
@@ -228,7 +228,7 @@ impl ArgTemplate {
     /// - Null bytes and lengths exceeding [`MAX_COMMAND_AND_ARG_LEN`] are rejected.
     ///
     /// An empty rendered arg is allowed.
-    pub fn render(&self, env: &MessageEnvironment, ctx: &Value) -> Result<RenderedArg> {
+    pub(crate) fn render(&self, env: &MessageEnvironment, ctx: &Value) -> Result<RenderedArg> {
         let template = self.0.as_str();
         let rendered = env
             .render(&self.0, ctx)
@@ -259,13 +259,13 @@ impl ArgTemplate {
 /// way out, and it applies the URL scheme and host allow-list rules.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
-pub struct UrlTemplate(Template);
+pub(crate) struct UrlTemplate(Template);
 
 impl UrlTemplate {
     #[cfg(test)]
     /// Wrap a `Template` for non-serde construction;
     /// deserialization uses the transparent newtype.
-    pub fn new(t: Template) -> Self {
+    pub(crate) fn new(t: Template) -> Self {
         Self(t)
     }
 
@@ -275,7 +275,7 @@ impl UrlTemplate {
     /// `allowed_hosts` — an empty list allows every host. Errors on
     /// template failure, unparseable output, disallowed scheme, or host
     /// rejection.
-    pub fn render(
+    pub(crate) fn render(
         &self,
         env: &MessageEnvironment,
         ctx: &Value,
@@ -305,12 +305,12 @@ impl UrlTemplate {
 /// constructor, so every value of this type has passed the
 /// literal-prefix + null-byte + length rules in [`ArgTemplate::render`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderedArg(Rendered);
+pub(crate) struct RenderedArg(Rendered);
 
 impl RenderedArg {
     /// The validated argument string, safe to pass as a single argv element
     /// to `tokio::process::Command::arg`.
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -319,20 +319,20 @@ impl RenderedArg {
 /// plus pre-validated `args`. Prefer `new` — the fields are public, so
 /// direct struct construction does not enforce the checks.
 #[derive(Clone, Debug)]
-pub struct ExecutableCommandAction {
+pub(crate) struct ExecutableCommandAction {
     /// Never template-rendered, by design: rendering it would allow
     /// payload-controlled binary substitution. Feeds
     /// `tokio::process::Command::new` directly.
-    pub command: String,
+    pub(crate) command: String,
     /// Pre-validated via `ArgTemplate::render`; `new` does not re-check them.
-    pub args: Vec<RenderedArg>,
+    pub(crate) args: Vec<RenderedArg>,
 }
 
 impl ExecutableCommandAction {
     /// Fails on empty command, null bytes in the command, and command
     /// strings exceeding [`MAX_COMMAND_AND_ARG_LEN`]. Args arrive
     /// pre-validated via [`ArgTemplate::render`].
-    pub fn new(command: String, args: Vec<RenderedArg>) -> Result<Self, String> {
+    pub(crate) fn new(command: String, args: Vec<RenderedArg>) -> Result<Self, String> {
         if command.is_empty() {
             return Err("command must not be empty".into());
         }
@@ -359,12 +359,12 @@ impl ExecutableCommandAction {
 /// `Action::to_executable`. Fields are public, so direct construction
 /// bypasses `new`.
 #[derive(Clone, Debug)]
-pub struct ExecutableMqttAction {
+pub(crate) struct ExecutableMqttAction {
     /// Literal publish topic; never template-rendered.
-    pub topic: String,
+    pub(crate) topic: String,
     /// Rendered payload, at most [`MAX_PUBLISH_PAYLOAD_LEN`] bytes and
     /// free of null bytes.
-    pub payload: Rendered,
+    pub(crate) payload: Rendered,
 }
 
 impl ExecutableMqttAction {
@@ -373,7 +373,7 @@ impl ExecutableMqttAction {
     /// [`MAX_PUBLISH_PAYLOAD_LEN`]. Topic rules (wildcards, whitespace,
     /// template syntax, length): see `crate::config::validate_publish_topic`.
     /// An empty payload is allowed.
-    pub fn new(topic: String, payload: Rendered) -> Result<Self, String> {
+    pub(crate) fn new(topic: String, payload: Rendered) -> Result<Self, String> {
         crate::config::validate_publish_topic(&topic)?;
         let payload_str = payload.as_str();
         if let Some(pos) = payload_str.find('\0') {
@@ -397,7 +397,7 @@ impl ExecutableMqttAction {
 /// constructing variants directly — variants are public constructors and
 /// do not re-validate.
 #[derive(Clone, Debug)]
-pub enum ExecutableAction {
+pub(crate) enum ExecutableAction {
     Url(Rendered),
     Command(ExecutableCommandAction),
     Mqtt(ExecutableMqttAction),
@@ -406,11 +406,11 @@ pub enum ExecutableAction {
 /// A dispatch-time rendered action: rendered label + the raw, unrendered
 /// action (rendered and validated at click time).
 #[derive(Clone, Debug)]
-pub struct RenderedAction {
+pub(crate) struct RenderedAction {
     /// Rendered at dispatch time.
-    pub label: Rendered,
+    pub(crate) label: Rendered,
     /// Raw, unrendered config action; rendered and validated at click time.
-    pub action: Action,
+    pub(crate) action: Action,
 }
 
 /// Output of `Topic::render`. Title, body, image, app name, and action
@@ -418,17 +418,17 @@ pub struct RenderedAction {
 /// payload template remains raw for click time. Icon is absent: it is
 /// resolved at config load time, not per message.
 #[derive(Debug)]
-pub struct RenderedTopic {
+pub(crate) struct RenderedTopic {
     /// Rendered.
-    pub title: Rendered,
+    pub(crate) title: Rendered,
     /// Rendered.
-    pub body: Rendered,
+    pub(crate) body: Rendered,
     /// Rendered URL, or `None` if the template is absent or renders empty.
-    pub image: Option<Rendered>,
+    pub(crate) image: Option<Rendered>,
     /// Labels rendered; action payloads raw.
-    pub actions: Vec<RenderedAction>,
+    pub(crate) actions: Vec<RenderedAction>,
     /// Rendered.
-    pub app_name: Rendered,
+    pub(crate) app_name: Rendered,
 }
 
 impl Topic {
@@ -437,7 +437,7 @@ impl Topic {
     /// image template that renders to an empty string becomes `None`; a
     /// missing `app_name` becomes `Rendered::literal("mqtt2dbus")`. Render
     /// errors abort with context naming the field and topic.
-    pub fn render(&self, env: &MessageEnvironment, ctx: &Value) -> Result<RenderedTopic> {
+    pub(crate) fn render(&self, env: &MessageEnvironment, ctx: &Value) -> Result<RenderedTopic> {
         let title = env
             .render(&self.title, ctx)
             .with_context(|| format!("failed to render title for topic {}", self.pattern))?;
@@ -498,7 +498,7 @@ impl Topic {
 impl LabeledAction {
     /// Render the label template. The action payload is untouched; it is
     /// rendered and validated at click time by [`Action::to_executable`].
-    pub fn render_label(&self, env: &MessageEnvironment, ctx: &Value) -> Result<Rendered> {
+    pub(crate) fn render_label(&self, env: &MessageEnvironment, ctx: &Value) -> Result<Rendered> {
         env.render(&self.label, ctx)
             .with_context(|| format!("failed to render action label '{}'", self.label))
     }
@@ -513,7 +513,7 @@ impl Action {
     /// literal, re-validated by `ExecutableMqttAction::new`; the payload is
     /// rendered and checked there. Any failure returns `Err` and the caller
     /// drops the click.
-    pub fn to_executable(
+    pub(crate) fn to_executable(
         &self,
         env: &MessageEnvironment,
         ctx: &Value,

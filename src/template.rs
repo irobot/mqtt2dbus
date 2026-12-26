@@ -24,7 +24,7 @@ use serde::Deserialize;
 /// `#[serde(transparent)]` keeps the on-disk config format a plain string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(transparent)]
-pub struct Template(String);
+pub(crate) struct Template(String);
 
 impl Template {
     /// The template source exactly as written in config, before any rendering.
@@ -34,7 +34,7 @@ impl Template {
     /// checks its syntax, so callers can inspect its structure (for
     /// example, whether it contains template delimiters) without
     /// triggering a render.
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 
@@ -45,7 +45,7 @@ impl Template {
     /// added here. Performs no validation beyond minijinja evaluation — no
     /// scheme, host, length, or null-byte checks — and may return an empty
     /// string; validation, where required, is the caller's responsibility.
-    pub fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<Rendered> {
+    pub(crate) fn render(&self, env: &Environment<'_>, ctx: &Value) -> Result<Rendered> {
         Ok(Rendered(env.render_str(&self.0, ctx)?))
     }
 }
@@ -75,19 +75,19 @@ impl fmt::Display for Template {
 /// rules, where required, are enforced by the caller that produced or
 /// consumes the value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Rendered(String);
+pub(crate) struct Rendered(String);
 
 impl Rendered {
     /// Construct a `Rendered` from a value known not to need rendering,
     /// stored verbatim: `{{ … }}` in `s` is not evaluated, and no validation
     /// is performed. Typical uses are built-in defaults and CLI/file-supplied
     /// overrides. Do not use for template output; use [`Template::render`].
-    pub fn literal(s: impl Into<String>) -> Self {
+    pub(crate) fn literal(s: impl Into<String>) -> Self {
         Self(s.into())
     }
 
     /// The empty string as a `Rendered` value.
-    pub const EMPTY: Rendered = Rendered(String::new());
+    pub(crate) const EMPTY: Rendered = Rendered(String::new());
 
     /// The final string value, ready to use as-is.
     ///
@@ -95,13 +95,13 @@ impl Rendered {
     /// when the value was created directly. The returned text is final: it
     /// must be used as plain text and not passed through template
     /// rendering again.
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 
     #[cfg(test)]
     /// Consume this value and return the owned string.
-    pub fn into_string(self) -> String {
+    pub(crate) fn into_string(self) -> String {
         self.0
     }
 }

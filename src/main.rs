@@ -134,21 +134,21 @@ struct NotificationContext<'a> {
 struct PreparedNotification {
     /// Fully rendered notification. `image_data` is always `None` here —
     /// the I/O task fills it in after fetching.
-    pub notification: RenderedNotification,
+    pub(crate) notification: RenderedNotification,
     /// Rendered image URL to fetch (if the topic rule has one).
-    pub image_url: Option<Rendered>,
+    pub(crate) image_url: Option<Rendered>,
     /// Raw (unrendered) actions keyed by D-Bus action key (`action_{i}`).
     /// Rendered and validated at click time.
-    pub actions: HashMap<String, Action>,
+    pub(crate) actions: HashMap<String, Action>,
     /// Resolved event key, filled in by the caller after key resolution.
-    pub event_key: Option<EventKey>,
+    pub(crate) event_key: Option<EventKey>,
     /// Resolved event key for dedup-state rollback. On dispatch failure
     /// the spawned task sends this over the rollback channel so the
     /// event-loop task can apply [`EventStore::forget`].
-    pub rollback: Option<EventKey>,
+    pub(crate) rollback: Option<EventKey>,
     /// The rule's click-time retention policy, copied into the registry
     /// entry when the notification is dispatched.
-    pub retain: RetainStrategy,
+    pub(crate) retain: RetainStrategy,
 }
 
 /// Best-effort dedup-state rollback request: the event-loop task drains

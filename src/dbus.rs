@@ -27,18 +27,18 @@ use crate::urlpolicy::AllowedHosts;
 /// are final rendered values, not templates; no rendering or validation
 /// happens at dispatch time.
 #[derive(Debug)]
-pub struct RenderedNotification {
-    pub app_name: Rendered,
-    pub title: Rendered,
-    pub body: Rendered,
+pub(crate) struct RenderedNotification {
+    pub(crate) app_name: Rendered,
+    pub(crate) title: Rendered,
+    pub(crate) body: Rendered,
     /// `None` selects the notification daemon's default icon.
-    pub icon: Option<Rendered>,
+    pub(crate) icon: Option<Rendered>,
     /// `None` sends no image hint. The caller fills this after fetching
     /// the image; dispatch does not fetch.
-    pub image_data: Option<ImageData>,
+    pub(crate) image_data: Option<ImageData>,
     /// Flat D-Bus wire array `[key, label, ...]`, in config order. Must be
     /// supplied as key/label pairs; dispatch passes it through unchecked.
-    pub actions: Vec<String>,
+    pub(crate) actions: Vec<String>,
 }
 
 /// Send one notification over D-Bus and return its new notification id.
@@ -47,7 +47,7 @@ pub struct RenderedNotification {
 /// to the daemon (`expire_timeout` -1). Inputs are assumed fully rendered
 /// and validated upstream: this function performs no template rendering,
 /// URL/host checking, or action validation. Propagates D-Bus errors.
-pub async fn dispatch_notification(
+pub(crate) async fn dispatch_notification(
     dbus: &NotificationsProxy<'_>,
     notification: RenderedNotification,
 ) -> Result<u32> {
@@ -83,7 +83,7 @@ pub async fn dispatch_notification(
 /// crate; other hint keys are not sent.
 #[derive(SerializeDict, DeserializeDict, Type, Default)]
 #[zvariant(signature = "dict")]
-pub struct NotifyHints {
+pub(crate) struct NotifyHints {
     #[zvariant(rename = "image-data")]
     image_data: Option<ImageData>,
 }
@@ -93,7 +93,7 @@ pub struct NotifyHints {
 /// itself (QoS 0, unretained, enqueue-only; see the `impl` below); tests
 /// substitute a recording fake. Errors from the underlying publish call
 /// propagate to the caller.
-pub trait MqttPublisher {
+pub(crate) trait MqttPublisher {
     async fn publish(&self, topic: &str, payload: &[u8]) -> Result<()>;
 }
 
@@ -173,7 +173,7 @@ fn spawn_and_reap(action: ExecutableCommandAction) -> std::io::Result<()> {
 /// caller does not restart it. `env`, `allowed_hosts`, and `publisher` are
 /// taken by value because the listener is spawned once and moved into its
 /// task.
-pub async fn action_invoked_listener<P: MqttPublisher>(
+pub(crate) async fn action_invoked_listener<P: MqttPublisher>(
     bus: Arc<Connection>,
     active: Arc<ActiveEvents>,
     env: MessageEnvironment,
@@ -277,7 +277,7 @@ pub async fn action_invoked_listener<P: MqttPublisher>(
 /// 2 seconds after its signal arrives (see the delay rationale inline).
 /// Returns `Ok(())` when the signal stream ends and `Err` if
 /// proxy/subscription setup fails; the caller does not restart it.
-pub async fn notification_closed_listener(
+pub(crate) async fn notification_closed_listener(
     bus: Arc<Connection>,
     active: Arc<ActiveEvents>,
 ) -> Result<()> {
@@ -315,7 +315,7 @@ pub async fn notification_closed_listener(
     default_service = "org.freedesktop.Notifications",
     default_path = "/org/freedesktop/Notifications"
 )]
-pub trait Notifications {
+pub(crate) trait Notifications {
     #[zbus(signal)]
     fn notification_closed(&self, id: u32, reason: u32) -> zbus::Result<()>;
 

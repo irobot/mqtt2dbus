@@ -35,13 +35,13 @@ use crate::{
 /// any other `usize` as it crosses subsystem boundaries (dedup rollback,
 /// active-event registry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RuleIndex(usize);
+pub(crate) struct RuleIndex(usize);
 
 impl RuleIndex {
     /// Position this rule occupies in the config-order runtimes slice.
     /// Use it to index that slice; distinct rules always have distinct
     /// indices.
-    pub fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self.0
     }
 }
@@ -101,28 +101,28 @@ struct LatestPayloadStore {
 /// `payload` is the dispatch-time snapshot, but `insert()` may replace it
 /// under `First` and `take()` may replace it under `Last`; `actions` stay
 /// raw (unrendered) until click time.
-pub struct ActiveEvent {
+pub(crate) struct ActiveEvent {
     /// Index of the topic rule (position in the config-order runtimes
     /// slice) that dispatched this notification; the namespace for
     /// `latest_payloads` records and the `First` retention scan.
-    pub rule_idx: RuleIndex,
+    pub(crate) rule_idx: RuleIndex,
     /// Resolved event key at dispatch time. `None` when the key path did
     /// not resolve or the rule configures no `event_key`.
-    pub event_key: Option<EventKey>,
+    pub(crate) event_key: Option<EventKey>,
     /// Dispatch-time payload snapshot. `insert()` may replace it under
     /// `First`; `take()` may replace it under `Last` with the newest observed
     /// payload for the pair. Otherwise this is what click-time rendering uses.
-    pub payload: Value,
+    pub(crate) payload: Value,
     /// Raw (unrendered) config actions keyed by D-Bus action key
     /// (`action_{i}`). Rendering and validation are deferred to click time.
-    pub actions: HashMap<String, Action>,
+    pub(crate) actions: HashMap<String, Action>,
     /// Click-time retention policy for this entry's payload.
     ///
     /// `First`: keep the dispatch-time snapshot, normalized at `insert()` to
     /// a live entry's snapshot for the same `(rule_idx, event_key)` pair.
     /// `Last`: `take()` replaces the snapshot with the newest observed payload
     /// for the same pair, if one is still retained.
-    pub retain: RetainStrategy,
+    pub(crate) retain: RetainStrategy,
 }
 
 /// Registry of live notifications and their newest observed payloads.
@@ -133,7 +133,7 @@ pub struct ActiveEvent {
 /// take `&self` and may be called from multiple tasks; a poisoned lock is
 /// recovered (with a `warn!`) rather than propagating an error. `Default`
 /// yields an empty registry using the production byte budget.
-pub struct ActiveEvents {
+pub(crate) struct ActiveEvents {
     /// Live entries only, keyed by D-Bus notification id. An entry is present
     /// only until `take()` or `remove()`; `insert()` overwrites any existing
     /// entry under the same id and does not cap the count.
@@ -183,7 +183,7 @@ impl ActiveEvents {
     /// clicks render against the newest observed payload, including
     /// payloads whose own notification was suppressed. Two caps apply —
     /// see [`MAX_LATEST_PAYLOADS`] and [`MAX_LATEST_PAYLOAD_BYTES`].
-    pub fn record_observation(
+    pub(crate) fn record_observation(
         &self,
         rule_idx: RuleIndex,
         key: &EventKey,
@@ -235,7 +235,7 @@ impl ActiveEvents {
     /// so the choice among them does not matter. If none remain, keeps its own
     /// payload. Does not touch `latest_payloads`: `Last` substitution is
     /// deferred to `take()`. There is no cap on live entries.
-    pub fn insert(&self, id: u32, mut event: ActiveEvent) {
+    pub(crate) fn insert(&self, id: u32, mut event: ActiveEvent) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| {
             warn!(error = %e, "active event entries lock is poisoned; recovering");
             e.into_inner()
@@ -263,7 +263,7 @@ impl ActiveEvents {
     /// pair was evicted from `latest_payloads` keep their own
     /// dispatch-time snapshot. Removal for closed notifications goes
     /// through `remove()`, which discards the returned entry.
-    pub fn take(&self, id: u32) -> Option<ActiveEvent> {
+    pub(crate) fn take(&self, id: u32) -> Option<ActiveEvent> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| {
             warn!(error = %e, "active event entries lock is poisoned; recovering");
             e.into_inner()
@@ -286,7 +286,7 @@ impl ActiveEvents {
     /// Remove the entry for `id` without returning it. Used for closed
     /// notifications, where the `Last` substitution performed by `take()`
     /// is discarded. Returns whether an entry was present.
-    pub fn remove(&self, id: u32) -> bool {
+    pub(crate) fn remove(&self, id: u32) -> bool {
         self.take(id).is_some()
     }
 }

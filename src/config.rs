@@ -24,22 +24,22 @@ use crate::urlpolicy::{AllowedHosts, HostTemplate};
 
 #[derive(Parser, Default)]
 #[command(name = "mqtt2dbus", about = "MQTT → D-Bus notification bridge")]
-pub struct Cli {
+pub(crate) struct Cli {
     /// Path(s) to config file(s). Repeatable; later files override earlier ones.
     #[arg(short, long = "config-file", num_args = 1)]
-    pub config_files: Vec<PathBuf>,
+    pub(crate) config_files: Vec<PathBuf>,
 
     /// MQTT broker host (overrides config)
     #[arg(long = "mqtt-host")]
-    pub host: Option<String>,
+    pub(crate) host: Option<String>,
 
     /// MQTT broker port (overrides config)
     #[arg(long = "mqtt-port")]
-    pub port: Option<Port>,
+    pub(crate) port: Option<Port>,
 
     /// MQTT username (overrides config)
     #[arg(long = "mqtt-username")]
-    pub username: Option<String>,
+    pub(crate) username: Option<String>,
 
     /// MQTT password (overrides config; mutually exclusive with --mqtt-password-file)
     ///
@@ -47,67 +47,67 @@ pub struct Cli {
     /// via the process list (e.g. `ps`, `/proc/<pid>/cmdline`). Prefer
     /// --mqtt-password-file.
     #[arg(long = "mqtt-password", conflicts_with = "password_file")]
-    pub password: Option<String>,
+    pub(crate) password: Option<String>,
 
     /// Path to a file containing the MQTT password (mutually exclusive with --mqtt-password)
     #[arg(long = "mqtt-password-file", conflicts_with = "password")]
-    pub password_file: Option<PathBuf>,
+    pub(crate) password_file: Option<PathBuf>,
 
     /// Path to CA certificate file for TLS (PEM). Any TLS flag enables TLS when set.
     #[arg(long = "tls-ca-cert")]
-    pub tls_ca_cert: Option<PathBuf>,
+    pub(crate) tls_ca_cert: Option<PathBuf>,
 
     /// Path to client certificate file (PEM, rustls build only)
     #[cfg(feature = "rustls")]
     #[arg(long = "tls-cert")]
-    pub tls_cert: Option<PathBuf>,
+    pub(crate) tls_cert: Option<PathBuf>,
 
     /// Path to client private key file (PEM, rustls build only)
     #[cfg(feature = "rustls")]
     #[arg(long = "tls-key")]
-    pub tls_key: Option<PathBuf>,
+    pub(crate) tls_key: Option<PathBuf>,
 
     /// Path to PKCS12 identity file (native-tls build only)
     #[cfg(feature = "native-tls")]
     #[arg(long = "tls-pkcs12")]
-    pub tls_pkcs12: Option<PathBuf>,
+    pub(crate) tls_pkcs12: Option<PathBuf>,
 
     /// Password for the PKCS12 file (native-tls build only)
     #[cfg(feature = "native-tls")]
     #[arg(long = "tls-pkcs12-password")]
-    pub tls_pkcs12_password: Option<String>,
+    pub(crate) tls_pkcs12_password: Option<String>,
 }
 
 /// Raw MQTT settings from a config file, before load-time finalization.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct MqttSettings {
-    pub host: Option<Template>,
-    pub port: Option<Port>,
-    pub username: Option<Template>,
-    pub password: Option<Template>,
+pub(crate) struct MqttSettings {
+    pub(crate) host: Option<Template>,
+    pub(crate) port: Option<Port>,
+    pub(crate) username: Option<Template>,
+    pub(crate) password: Option<Template>,
     #[serde(default)]
-    pub tls: Option<TlsSettings>,
+    pub(crate) tls: Option<TlsSettings>,
 }
 
 /// Raw TLS settings from a config file, before load-time finalization.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct TlsSettings {
+pub(crate) struct TlsSettings {
     /// CA certificate file (PEM). Required when TLS is enabled.
-    pub ca_cert: Option<PathBuf>,
+    pub(crate) ca_cert: Option<PathBuf>,
     /// Client certificate chain (PEM). rustls backend only.
     #[cfg(feature = "rustls")]
-    pub cert: Option<PathBuf>,
+    pub(crate) cert: Option<PathBuf>,
     /// Client private key (PEM). rustls backend only; must pair with `cert`.
     #[cfg(feature = "rustls")]
-    pub key: Option<PathBuf>,
+    pub(crate) key: Option<PathBuf>,
     /// PKCS12 identity file (DER). native-tls backend only.
     #[cfg(feature = "native-tls")]
-    pub pkcs12: Option<PathBuf>,
+    pub(crate) pkcs12: Option<PathBuf>,
     /// Password for the PKCS12 file (rendered through minijinja at load time).
     #[cfg(feature = "native-tls")]
-    pub pkcs12_password: Option<Template>,
+    pub(crate) pkcs12_password: Option<Template>,
 }
 
 impl TlsSettings {
@@ -185,12 +185,12 @@ impl MqttSettings {
 /// across files, CLI overrides, [`validate_tls`], and [`Self::resolve`]
 /// defaulting.
 #[derive(Default)]
-pub struct RenderedMqtt {
-    pub host: Option<Rendered>,
-    pub port: Option<Port>,
-    pub username: Option<Rendered>,
-    pub password: Option<Rendered>,
-    pub tls: Option<RenderedTls>,
+pub(crate) struct RenderedMqtt {
+    pub(crate) host: Option<Rendered>,
+    pub(crate) port: Option<Port>,
+    pub(crate) username: Option<Rendered>,
+    pub(crate) password: Option<Rendered>,
+    pub(crate) tls: Option<RenderedTls>,
 }
 
 impl fmt::Debug for RenderedMqtt {
@@ -215,7 +215,7 @@ impl RenderedMqtt {
     /// Merge `other` (consumed) into self. Fields present in `other`
     /// override self. When both sides carry a TLS section, it is merged
     /// per field via [`RenderedTls::merge_from`] rather than replaced.
-    pub fn merge_from(&mut self, other: Self) {
+    pub(crate) fn merge_from(&mut self, other: Self) {
         self.host = other.host.or_else(|| self.host.take());
         self.port = other.port.or(self.port);
         self.username = other.username.or_else(|| self.username.take());
@@ -234,7 +234,7 @@ impl RenderedMqtt {
     /// `ca_cert` is unset. An unpaired `cert`/`key` or
     /// `pkcs12`/`pkcs12_password` half is silently dropped here --
     /// pairing is enforced separately by [`validate_tls`].
-    pub fn resolve(self) -> Result<ResolvedMqtt> {
+    pub(crate) fn resolve(self) -> Result<ResolvedMqtt> {
         let tls = match self.tls {
             Some(t) => {
                 let ca_cert = t.ca_cert.ok_or_else(|| {
@@ -278,21 +278,21 @@ impl RenderedMqtt {
 /// Finalized TLS settings (`pkcs12_password` rendered at load time);
 /// structural validation runs on this shape.
 #[derive(Default)]
-pub struct RenderedTls {
+pub(crate) struct RenderedTls {
     /// As in `TlsSettings::ca_cert`; the path passes through unchanged.
-    pub ca_cert: Option<PathBuf>,
+    pub(crate) ca_cert: Option<PathBuf>,
     /// As in `TlsSettings::cert`; the path passes through unchanged.
     #[cfg(feature = "rustls")]
-    pub cert: Option<PathBuf>,
+    pub(crate) cert: Option<PathBuf>,
     /// As in `TlsSettings::key`; the path passes through unchanged.
     #[cfg(feature = "rustls")]
-    pub key: Option<PathBuf>,
+    pub(crate) key: Option<PathBuf>,
     /// As in `TlsSettings::pkcs12`; the path passes through unchanged.
     #[cfg(feature = "native-tls")]
-    pub pkcs12: Option<PathBuf>,
+    pub(crate) pkcs12: Option<PathBuf>,
     /// As in `TlsSettings::pkcs12_password`, after load-time rendering.
     #[cfg(feature = "native-tls")]
-    pub pkcs12_password: Option<Rendered>,
+    pub(crate) pkcs12_password: Option<Rendered>,
 }
 
 impl fmt::Debug for RenderedTls {
@@ -319,7 +319,7 @@ impl fmt::Debug for RenderedTls {
 
 impl RenderedTls {
     /// Merge `other` (consumed) into self. Fields present in `other` override self.
-    pub fn merge_from(&mut self, other: Self) {
+    pub(crate) fn merge_from(&mut self, other: Self) {
         self.ca_cert = other.ca_cert.or_else(|| self.ca_cert.take());
         #[cfg(feature = "rustls")]
         {
@@ -337,12 +337,12 @@ impl RenderedTls {
 }
 
 /// Resolved MQTT connection parameters after merging, CLI overrides, and defaulting.
-pub struct ResolvedMqtt {
-    pub host: Rendered,
-    pub port: Port,
-    pub username: Option<Rendered>,
-    pub password: Option<Rendered>,
-    pub tls: Option<ResolvedTls>,
+pub(crate) struct ResolvedMqtt {
+    pub(crate) host: Rendered,
+    pub(crate) port: Port,
+    pub(crate) username: Option<Rendered>,
+    pub(crate) password: Option<Rendered>,
+    pub(crate) tls: Option<ResolvedTls>,
 }
 
 impl fmt::Debug for ResolvedMqtt {
@@ -365,14 +365,14 @@ impl fmt::Debug for ResolvedMqtt {
 
 /// TLS configuration after resolution. File paths are carried as-is;
 /// file contents are read at connect time in `setup_mqtt()`.
-pub struct ResolvedTls {
-    pub ca_cert: PathBuf,
+pub(crate) struct ResolvedTls {
+    pub(crate) ca_cert: PathBuf,
     /// `(certificate path, private-key path)` -- order is significant.
     #[cfg(feature = "rustls")]
-    pub client_auth: Option<(PathBuf, PathBuf)>,
+    pub(crate) client_auth: Option<(PathBuf, PathBuf)>,
     /// `(PKCS12 file path, rendered password)` -- order is significant.
     #[cfg(feature = "native-tls")]
-    pub pkcs12_identity: Option<(PathBuf, Rendered)>,
+    pub(crate) pkcs12_identity: Option<(PathBuf, Rendered)>,
 }
 
 impl fmt::Debug for ResolvedTls {
@@ -399,7 +399,7 @@ impl fmt::Debug for ResolvedTls {
 
 /// Validate structural constraints on TLS settings.
 /// Called after merging all config files and applying CLI overrides.
-pub fn validate_tls(tls: &RenderedTls) -> Result<()> {
+pub(crate) fn validate_tls(tls: &RenderedTls) -> Result<()> {
     if tls.ca_cert.is_none() {
         bail!("[mqtt.tls] requires 'ca_cert' (path to a CA certificate PEM file)");
     }
@@ -427,19 +427,19 @@ pub fn validate_tls(tls: &RenderedTls) -> Result<()> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+pub(crate) struct Config {
     #[serde(default)]
-    pub settings: HashMap<String, serde_json::Value>,
+    pub(crate) settings: HashMap<String, serde_json::Value>,
     #[serde(default)]
-    pub topics: Vec<Topic>,
+    pub(crate) topics: Vec<Topic>,
     #[serde(default)]
-    pub mqtt: MqttSettings,
+    pub(crate) mqtt: MqttSettings,
     /// Exact-host allow-list for image fetches and click-time action URLs.
     /// Entries are minijinja templates, expanded at load time through the
     /// load-time environment; each rendered value must be a bare hostname.
     /// Absent or empty means no restriction.
     #[serde(default)]
-    pub allowed_hosts: Option<Vec<HostTemplate>>,
+    pub(crate) allowed_hosts: Option<Vec<HostTemplate>>,
 }
 
 /// Finalized merge unit: [`Config::finalize_file`] output, merged across
@@ -450,11 +450,11 @@ pub struct Config {
 /// literal/typed fields (`command`, publish `topic`, `DottedPath`s)
 /// that are never rendered.
 #[derive(Debug, Default)]
-pub struct FinalizedConfig {
-    pub settings: HashMap<String, serde_json::Value>,
-    pub topics: Vec<FinalizedTopic>,
-    pub mqtt: RenderedMqtt,
-    pub allowed_hosts: Option<AllowedHosts>,
+pub(crate) struct FinalizedConfig {
+    pub(crate) settings: HashMap<String, serde_json::Value>,
+    pub(crate) topics: Vec<FinalizedTopic>,
+    pub(crate) mqtt: RenderedMqtt,
+    pub(crate) allowed_hosts: Option<AllowedHosts>,
 }
 
 /// A topic rule after load-time finalization: the rule itself plus the
@@ -462,26 +462,26 @@ pub struct FinalizedConfig {
 /// remain templates for per-message or click-time rendering (or are never
 /// rendered); the load-time-resolved values live in [`Resolved`].
 #[derive(Debug)]
-pub struct FinalizedTopic {
-    pub rule: Topic,
-    pub resolved: Resolved,
+pub(crate) struct FinalizedTopic {
+    pub(crate) rule: Topic,
+    pub(crate) resolved: Resolved,
 }
 
 /// Values rendered once at config load time through the load-time
 /// environment, with no payload context. As opposed to the templates on
 /// [`FinalizedTopic::rule`], which render per message or at click time.
 #[derive(Debug)]
-pub struct Resolved {
+pub(crate) struct Resolved {
     /// `None` when no usable icon was provided: the field is unset or
     /// rendered to empty (daemon default).
-    pub icon: Option<Rendered>,
+    pub(crate) icon: Option<Rendered>,
 }
 
 impl Resolved {
     /// Render the topic's icon through the load-time environment with no
     /// payload context. An absent icon, or one rendering to empty, yields
     /// `None`; a render failure aborts with the topic pattern as context.
-    pub fn new(topic: &Topic, env: &LoadEnvironment) -> Result<Self> {
+    pub(crate) fn new(topic: &Topic, env: &LoadEnvironment) -> Result<Self> {
         let icon = match &topic.icon {
             Some(template) => {
                 let rendered = template
@@ -511,7 +511,7 @@ impl FinalizedConfig {
     /// - topics: append
     /// - mqtt: per-field override
     /// - allowed_hosts: later file wins only when it contains the field
-    pub fn merge_from(&mut self, other: Self) {
+    pub(crate) fn merge_from(&mut self, other: Self) {
         for (k, v) in other.settings {
             self.settings.insert(k, v);
         }
@@ -613,7 +613,7 @@ macro_rules! action_variants {
         /// Config-side action: `navigate`, `exec`, or `publish`, exactly
         /// one per `LabeledAction`.
         #[derive(Clone, Debug, Deserialize)]
-        pub enum Action {
+        pub(crate) enum Action {
             #[serde(rename = $first_key)]
             $first_variant($first_payload),
             $( #[serde(rename = $key)] $variant($payload), )*
@@ -675,9 +675,9 @@ macro_rules! action_variants {
 /// Action button: the label is rendered per message; the action payload
 /// is rendered at click time.
 #[derive(Debug)]
-pub struct LabeledAction {
-    pub label: Template,
-    pub action: Action,
+pub(crate) struct LabeledAction {
+    pub(crate) label: Template,
+    pub(crate) action: Action,
 }
 
 action_variants! {
@@ -688,30 +688,30 @@ action_variants! {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CommandAction {
+pub(crate) struct CommandAction {
     /// Executable to spawn. Required; never template-rendered, by design:
     /// rendering it would allow payload-controlled binary substitution.
     /// `args` ARE rendered; see [`Action::to_executable`].
-    pub command: String,
+    pub(crate) command: String,
     /// Args for the command, rendered through minijinja with the MQTT
     /// payload as context at click time. An arg whose template does not
     /// start with `-` may not render to something starting with `-`
     /// (literal-prefix rule; enforced in `ArgTemplate::render`).
     #[serde(default)]
-    pub args: Vec<ArgTemplate>,
+    pub(crate) args: Vec<ArgTemplate>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MqttAction {
+pub(crate) struct MqttAction {
     /// Publish topic: a literal string, never template-rendered (plain
     /// `String`, not `Template`), so a payload cannot steer the publish
     /// destination. Validated at load time by
     /// [`validate_publish_topic`].
-    pub topic: String,
+    pub(crate) topic: String,
     /// Payload template, rendered at click time against the retained
     /// payload (like the `navigate` URL template and command `args`).
-    pub payload: Template,
+    pub(crate) payload: Template,
 }
 
 /// Default MQTT port when TLS is not active.
@@ -724,19 +724,19 @@ const DEFAULT_TLS_PORT: Port = Port(8883);
 /// path — [`TryFrom<u16>`], [`FromStr`], and [`Deserialize`] — rejects it,
 /// so an invalid port is unrepresentable in this type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Port(u16);
+pub(crate) struct Port(u16);
 
 impl Port {
     /// The inner port number, for call sites needing a raw `u16`
     /// (e.g. rumqttc's `MqttOptions::new`).
-    pub fn as_u16(self) -> u16 {
+    pub(crate) fn as_u16(self) -> u16 {
         self.0
     }
 }
 
 /// Error constructing a [`Port`] from an unvalidated input.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PortError {
+pub(crate) enum PortError {
     /// The value 0 is not a valid TCP port.
     Zero,
     /// The input could not be parsed as a port number at all.
@@ -797,16 +797,16 @@ impl fmt::Display for Port {
 /// [`TopicPattern::matches`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(transparent)]
-pub struct TopicPattern(String);
+pub(crate) struct TopicPattern(String);
 
 impl TopicPattern {
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 
     /// True only for an identical topic, or when the pattern ends in `/#`
     /// and the topic is the parent or a `/`-separated descendant.
-    pub fn matches(&self, topic: &str) -> bool {
+    pub(crate) fn matches(&self, topic: &str) -> bool {
         if self.0 == topic {
             return true;
         }
@@ -839,7 +839,7 @@ impl From<String> for TopicPattern {
 /// A topic rule. Per-message rendering is implemented in [`crate::render`].
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Topic {
+pub(crate) struct Topic {
     /// MQTT topic pattern (exact match or trailing `/#` wildcard).
     ///
     /// Only `title`, `body`, `image`, `app_name`, action labels, command
@@ -850,23 +850,23 @@ pub struct Topic {
     /// different schema render empty or undefined, and actions may end up
     /// wrong. Use narrowly-targeted topics per payload type.
     #[serde(rename = "match")]
-    pub pattern: TopicPattern,
-    pub title: Template,
-    pub body: Template,
+    pub(crate) pattern: TopicPattern,
+    pub(crate) title: Template,
+    pub(crate) body: Template,
     #[serde(default)]
-    pub image: Option<Template>,
+    pub(crate) image: Option<Template>,
     #[serde(default)]
-    pub actions: Vec<LabeledAction>,
+    pub(crate) actions: Vec<LabeledAction>,
     /// App name shown in the notification center (rendered through minijinja).
     /// Defaults to "mqtt2dbus" when omitted.
     #[serde(default)]
-    pub app_name: Option<Template>,
+    pub(crate) app_name: Option<Template>,
     /// Icon, resolved once at config load time through the load-time
     /// environment (see [`IconTemplate`]); payload variables do not apply.
     /// When omitted or rendered to empty, the notification daemon's
     /// default icon is used.
     #[serde(default)]
-    pub icon: Option<IconTemplate>,
+    pub(crate) icon: Option<IconTemplate>,
     /// Dotted path (e.g. `after.id`) identifying the event within the topic.
     /// When set, repeat messages for an already-notified key are suppressed
     /// unless a `renotify_on` value changed since the last emit.
@@ -876,24 +876,24 @@ pub struct Topic {
     /// schemas, messages whose key does not resolve are still emitted
     /// (no dedup applies).
     #[serde(default)]
-    pub event_key: Option<DottedPath>,
+    pub(crate) event_key: Option<DottedPath>,
     /// Dotted paths whose values trigger a re-notification when they differ
     /// from their values at the last emit for the same event key.
     /// Requires `event_key`.
     #[serde(default)]
-    pub renotify_on: Vec<DottedPath>,
+    pub(crate) renotify_on: Vec<DottedPath>,
     /// Selects which observed payload click-time action rendering uses for
     /// live notifications of this topic's event key. Defaults to `last`.
     /// Requires `event_key`. Consumed by [`crate::active::ActiveEvents`].
     #[serde(default)]
-    pub retain: Option<RetainStrategy>,
+    pub(crate) retain: Option<RetainStrategy>,
     /// Payload deny-list: dotted paths (e.g. `after.data.person`) mapped to
     /// string literals. A message whose value at any listed path is exactly
     /// (case-sensitive) one of the listed strings is suppressed before
     /// dedup and observation recording. Missing or non-string values do not
     /// suppress. Paths are not templates; literals are not patterns.
     #[serde(default)]
-    pub ignore: BTreeMap<DottedPath, Vec<String>>,
+    pub(crate) ignore: BTreeMap<DottedPath, Vec<String>>,
 }
 
 /// Config-side icon template. Rendered exactly once, at config load time,
@@ -904,17 +904,17 @@ pub struct Topic {
 /// context.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
-pub struct IconTemplate(Template);
+pub(crate) struct IconTemplate(Template);
 
 impl IconTemplate {
     #[cfg(test)]
     // Deserialization goes through the serde-transparent newtype.
-    pub fn new(t: Template) -> Self {
+    pub(crate) fn new(t: Template) -> Self {
         Self(t)
     }
 
     /// Render through the load-time environment with no template context.
-    pub fn render(&self, env: &LoadEnvironment) -> Result<Rendered> {
+    pub(crate) fn render(&self, env: &LoadEnvironment) -> Result<Rendered> {
         env.render(&self.0, &Value::UNDEFINED)
             .with_context(|| format!("failed to render icon template '{}'", self.0))
     }
@@ -925,7 +925,7 @@ impl IconTemplate {
 /// Orthogonal to `renotify_on`, which governs popup frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum RetainStrategy {
+pub(crate) enum RetainStrategy {
     /// Render clicks against the payload from the first sighting of the key
     /// while that entry is live.
     First,
@@ -937,7 +937,7 @@ pub enum RetainStrategy {
 
 impl Topic {
     /// Effective retention strategy: `Last` when `retain` is unset.
-    pub fn retain_strategy(&self) -> RetainStrategy {
+    pub(crate) fn retain_strategy(&self) -> RetainStrategy {
         self.retain.unwrap_or_default()
     }
 }
@@ -1072,7 +1072,7 @@ impl Cli {
     /// aborts. Any TLS flag creates a `RenderedTls` section if absent
     /// and merges per field; other fields are replaced wholesale when
     /// present.
-    pub async fn apply_overrides(&self, mqtt: &mut RenderedMqtt) -> Result<()> {
+    pub(crate) async fn apply_overrides(&self, mqtt: &mut RenderedMqtt) -> Result<()> {
         if let Some(host) = &self.host {
             mqtt.host = Some(Rendered::literal(host.clone()));
         }
@@ -1146,7 +1146,10 @@ impl Cli {
 /// only when the later file sets it. The first unreadable, unparseable,
 /// or invalid file aborts the whole load -- no partial config is
 /// returned. Empty `paths` is an error.
-pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<FinalizedConfig> {
+pub(crate) fn load_config_files(
+    paths: &[PathBuf],
+    env: &LoadEnvironment,
+) -> Result<FinalizedConfig> {
     if paths.is_empty() {
         bail!("no config files specified");
     }
@@ -1193,7 +1196,10 @@ pub fn load_config_files(paths: &[PathBuf], env: &LoadEnvironment) -> Result<Fin
 /// explicit path is given and no config directory can be determined, so
 /// the caller fails at startup instead of loading from a surprising
 /// relative path.
-pub fn resolve_config_paths(cli: &Cli, env_config_path: Option<String>) -> Result<Vec<PathBuf>> {
+pub(crate) fn resolve_config_paths(
+    cli: &Cli,
+    env_config_path: Option<String>,
+) -> Result<Vec<PathBuf>> {
     if !cli.config_files.is_empty() {
         return Ok(cli.config_files.clone());
     }
