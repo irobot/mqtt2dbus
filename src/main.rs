@@ -658,6 +658,26 @@ async fn setup_mqtt(
     Ok((client, event_loop))
 }
 
+#[cfg(unix)]
+async fn wait_for_shutdown() -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigint =
+        signal(SignalKind::interrupt()).with_context(|| "failed to register SIGINT handler")?;
+    let mut sigterm =
+        signal(SignalKind::terminate()).with_context(|| "failed to register SIGTERM handler")?;
+    tokio::select! {
+        _ = sigint.recv() => {}
+        _ = sigterm.recv() => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown() -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Log rate limiting (token bucket). High-cardinality fields a publisher
@@ -955,8 +975,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    info!("Bridge is running. Press Ctrl+C to stop.");
-    tokio::signal::ctrl_c().await?;
+    info!("Bridge is running.");
+    wait_for_shutdown().await?;
     info!("Shutting down...");
 
     client.disconnect().await?;
