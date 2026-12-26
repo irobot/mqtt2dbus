@@ -1,11 +1,11 @@
-// The zbus-generated `notify()` method (below) exceeds clippy's
-// argument limit.
-#![allow(clippy::too_many_arguments)]
-
 //! D-Bus boundary for `org.freedesktop.Notifications`: dispatching
 //! rendered notifications and consuming `ActionInvoked` /
 //! `NotificationClosed` signals against the shared `ActiveEvents`
 //! registry.
+
+// The zbus-generated `notify()` method (below) exceeds clippy's
+// argument limit.
+#![allow(clippy::too_many_arguments)]
 use std::sync::Arc;
 
 use anyhow::{Context, Result};

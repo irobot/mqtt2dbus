@@ -24,6 +24,12 @@ use tracing::warn;
 pub struct DottedPath(String);
 
 impl DottedPath {
+    /// The dotted path exactly as written in config.
+    ///
+    /// Returns the path text verbatim (`after.data.detections[0]` style),
+    /// as supplied in the config file. Reading it does not validate the
+    /// path syntax, so an unvalidated path may still fail to resolve;
+    /// validate the path separately before relying on lookups.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -62,7 +68,12 @@ pub struct EventKey(String);
 
 impl EventKey {
     #[cfg(test)]
-    /// Return the underlying stringified key.
+    /// The event key as a plain string.
+    ///
+    /// Returns the stringified form of the payload value this key was
+    /// resolved from: the string itself for string values, or the display
+    /// form of a number or boolean. Two keys are equal exactly when these
+    /// strings match, which is how dedup distinguishes distinct events.
     pub fn as_str(&self) -> &str {
         &self.0
     }
