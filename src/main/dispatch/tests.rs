@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::Resolved;
+use crate::render::{MessageEnvironment, build_message_environment};
 use serde_json::json;
 
 #[test]
@@ -144,7 +145,7 @@ mod input {
             title: "T".into(),
             body: "B".into(),
             image: None,
-            actions: vec![config::LabeledAction {
+            actions: vec![crate::config::LabeledAction {
                 label: "Open".into(),
                 action: Action::Url(crate::render::UrlTemplate::new(
                     "https://example.com".into(),
@@ -382,7 +383,7 @@ mod input {
             title: "T".into(),
             body: "B".into(),
             image: None,
-            actions: vec![config::LabeledAction {
+            actions: vec![crate::config::LabeledAction {
                 label: "Open".into(),
                 action: Action::Url(crate::render::UrlTemplate::new(
                     "https://example.com".into(),
@@ -474,7 +475,7 @@ mod input {
             title: "{{ after.camera }}".into(),
             body: "{{ after.severity }}".into(),
             image: None,
-            actions: vec![config::LabeledAction {
+            actions: vec![crate::config::LabeledAction {
                 label: "Open".into(),
                 action: Action::Url(crate::render::UrlTemplate::new(
                     "https://example.com".into(),
@@ -591,7 +592,7 @@ mod input {
             title: "T".into(),
             body: "B".into(),
             image: None,
-            actions: vec![config::LabeledAction {
+            actions: vec![crate::config::LabeledAction {
                 label: "Open".into(),
                 action: Action::Url(crate::render::UrlTemplate::new(
                     "https://example.com".into(),
@@ -744,7 +745,7 @@ mod rendering {
             title: "T".into(),
             body: "B".into(),
             image: None,
-            actions: vec![config::LabeledAction {
+            actions: vec![crate::config::LabeledAction {
                 label: "Open".into(),
                 action: Action::Url(crate::render::UrlTemplate::new(
                     "https://example.com/{{ id }}".into(),
@@ -792,7 +793,7 @@ mod rendering {
             title: "T".into(),
             body: "B".into(),
             image: None,
-            actions: vec![config::LabeledAction {
+            actions: vec![crate::config::LabeledAction {
                 label: "Open".into(),
                 action: Action::Url(crate::render::UrlTemplate::new(
                     "https://example.com/{{ unclosed".into(),
@@ -925,7 +926,7 @@ mod rollback {
             title: "{{ unclosed".into(),
             body: "B".into(),
             image: None,
-            actions: vec![config::LabeledAction {
+            actions: vec![crate::config::LabeledAction {
                 label: "Open".into(),
                 action: Action::Url(crate::render::UrlTemplate::new(
                     "https://example.com".into(),
