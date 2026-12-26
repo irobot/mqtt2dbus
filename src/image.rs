@@ -41,14 +41,14 @@ const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 /// `has_alpha` is `true`, `bits_per_sample` is 8, `channels` is 4,
 /// `rowstride == width * 4`, and `data.len() == width * height * 4`.
 #[derive(Debug, Clone, OwnedValue, Type, Serialize, Deserialize)]
-pub struct ImageData {
-    pub width: i32,
-    pub height: i32,
-    pub rowstride: i32,
-    pub has_alpha: bool,
-    pub bits_per_sample: i32,
-    pub channels: i32,
-    pub data: Vec<u8>,
+pub(crate) struct ImageData {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) rowstride: i32,
+    pub(crate) has_alpha: bool,
+    pub(crate) bits_per_sample: i32,
+    pub(crate) channels: i32,
+    pub(crate) data: Vec<u8>,
 }
 
 /// Return the dimensions to downscale `(width, height)` to, or `None`
@@ -87,7 +87,7 @@ fn downscale_target(width: u32, height: u32) -> Result<Option<(u32, u32)>> {
 /// redirects are not re-checked. The request times out after 5 s;
 /// non-2xx responses, bodies over 20 MiB, decoder limits, and areas
 /// over 50,000,000 px all return `Err`.
-pub async fn fetch_image_as_dbus_hint(
+pub(crate) async fn fetch_image_as_dbus_hint(
     http: &Client,
     url: &str,
     allowed_hosts: &AllowedHosts,

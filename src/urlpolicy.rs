@@ -43,14 +43,14 @@ const FORBIDDEN_BARE_HOST_CHARS: &[char] = &['*', '?', '/', '@', '#', '\\', '%']
 /// unvalidated entry.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
-pub struct HostTemplate(Template);
+pub(crate) struct HostTemplate(Template);
 
 impl HostTemplate {
     #[cfg(test)]
     /// Construct an unvalidated `HostTemplate` from a template string.
     /// Production entries deserialize from config and are validated
     /// only by `render`.
-    pub fn new(t: Template) -> Self {
+    pub(crate) fn new(t: Template) -> Self {
         Self(t)
     }
 
@@ -59,7 +59,7 @@ impl HostTemplate {
     /// validate the result as a bare hostname. Returns the lowercased
     /// [`RenderedHost`] on success and `Err` on render or validation
     /// failure; `from_templates` propagates that `Err`.
-    pub fn render(&self, env: &LoadEnvironment) -> Result<RenderedHost> {
+    pub(crate) fn render(&self, env: &LoadEnvironment) -> Result<RenderedHost> {
         let template = self.0.as_str();
         let rendered = env
             .render(&self.0, &Value::UNDEFINED)
@@ -74,11 +74,11 @@ impl HostTemplate {
 /// [`HostTemplate::render`]; every value has passed the
 /// bare-hostname validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderedHost(Rendered);
+pub(crate) struct RenderedHost(Rendered);
 
 impl RenderedHost {
     /// Return the validated, lowercased bare hostname.
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -89,7 +89,7 @@ impl RenderedHost {
 /// empty set, which imposes no restriction — it is not a deny-all
 /// list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AllowedHosts {
+pub(crate) struct AllowedHosts {
     hosts: BTreeSet<String>,
 }
 
@@ -98,7 +98,10 @@ impl AllowedHosts {
     /// failure (later entries are not attempted). Entries are
     /// lowercased and deduplicated; empty input yields the empty,
     /// allow-all set.
-    pub fn from_templates(templates: Vec<HostTemplate>, env: &LoadEnvironment) -> Result<Self> {
+    pub(crate) fn from_templates(
+        templates: Vec<HostTemplate>,
+        env: &LoadEnvironment,
+    ) -> Result<Self> {
         let mut hosts = BTreeSet::new();
         for template in &templates {
             hosts.insert(template.render(env)?.as_str().to_owned());
@@ -109,13 +112,13 @@ impl AllowedHosts {
     #[cfg(test)]
     /// Whether this is the empty, allow-all set. An empty set imposes
     /// no restriction; it is not a deny-all list.
-    pub fn is_allow_all(&self) -> bool {
+    pub(crate) fn is_allow_all(&self) -> bool {
         self.hosts.is_empty()
     }
 
     /// Whether the set is empty. An empty set is allow-all; see
     /// `AllowedHosts::is_allow_all`.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.hosts.is_empty()
     }
 
@@ -125,7 +128,7 @@ impl AllowedHosts {
     /// is not allowed. An empty list allows every URL that has a host.
     /// Only the host is checked; scheme, port, path, and userinfo are
     /// not validated here.
-    pub fn check_url(&self, url: &Url) -> Result<()> {
+    pub(crate) fn check_url(&self, url: &Url) -> Result<()> {
         let Some(host) = url.host_str() else {
             bail!("URL '{}' has no host", url.as_str());
         };
@@ -145,7 +148,7 @@ impl AllowedHosts {
     /// validate, or trim the input — pass an unbracketed bare host,
     /// as produced by `check_url` after bracket stripping. An empty
     /// list returns `Ok(())` for any string.
-    pub fn check_host(&self, host: &str) -> Result<()> {
+    pub(crate) fn check_host(&self, host: &str) -> Result<()> {
         if self.hosts.is_empty() || self.hosts.contains(host.to_lowercase().as_str()) {
             return Ok(());
         }

@@ -21,7 +21,7 @@ use tracing::warn;
 /// paths simply return `None` from [`value_at`] and [`key_at`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(transparent)]
-pub struct DottedPath(String);
+pub(crate) struct DottedPath(String);
 
 impl DottedPath {
     /// The dotted path exactly as written in config.
@@ -30,7 +30,7 @@ impl DottedPath {
     /// as supplied in the config file. Reading it does not validate the
     /// path syntax, so an unvalidated path may still fail to resolve;
     /// validate the path separately before relying on lookups.
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -64,7 +64,7 @@ impl From<String> for DottedPath {
 /// Production resolution goes through [`key_at`]; the `From` impls build
 /// an unchecked key from an already-known string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EventKey(String);
+pub(crate) struct EventKey(String);
 
 impl EventKey {
     #[cfg(test)]
@@ -74,7 +74,7 @@ impl EventKey {
     /// resolved from: the string itself for string values, or the display
     /// form of a number or boolean. Two keys are equal exactly when these
     /// strings match, which is how dedup distinguishes distinct events.
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -150,7 +150,7 @@ fn parse_path(path: &str) -> Option<Vec<PathSegment>> {
 /// defect, so callers that report the failure should add their own
 /// context. Syntax only: this does not check that the path resolves in
 /// any particular payload.
-pub fn validate_path(path: &DottedPath) -> Result<(), String> {
+pub(crate) fn validate_path(path: &DottedPath) -> Result<(), String> {
     parse_path(path.as_str())
         .map(|_| ())
         .ok_or_else(|| format!("invalid path: {path:?}"))
@@ -164,7 +164,7 @@ pub fn validate_path(path: &DottedPath) -> Result<(), String> {
 /// only to arrays, in bounds. Missing intermediates or leaves, wrong-kind
 /// steps, out-of-bounds indices, and malformed paths all return `None`.
 /// This function does not log on failure.
-pub fn value_at<'a>(root: &'a Value, path: &DottedPath) -> Option<&'a Value> {
+pub(crate) fn value_at<'a>(root: &'a Value, path: &DottedPath) -> Option<&'a Value> {
     let segments = parse_path(path.as_str())?;
     let mut current = root;
     for segment in &segments {
@@ -189,7 +189,7 @@ pub fn value_at<'a>(root: &'a Value, path: &DottedPath) -> Option<&'a Value> {
 /// A path that does not resolve (or is malformed) also returns `None` and
 /// logs a `warn!`. All failure causes are indistinguishable in the
 /// return value; only the log distinguishes them.
-pub fn key_at(root: &Value, path: &DottedPath) -> Option<EventKey> {
+pub(crate) fn key_at(root: &Value, path: &DottedPath) -> Option<EventKey> {
     match value_at(root, path) {
         None => {
             warn!(

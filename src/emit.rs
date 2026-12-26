@@ -41,7 +41,7 @@ struct EventEntry {
 /// in the store; "last emit" below means the last emit commit, not the most
 /// recent observation.
 #[derive(Debug)]
-pub enum SuppressReason {
+pub(crate) enum SuppressReason {
     /// The key was already seen and the topic configures no `renotify_on`
     /// paths, so every repeat suppresses until eviction or `forget`.
     NoRenotifyPaths,
@@ -55,7 +55,7 @@ pub enum SuppressReason {
 /// `renotify_on`/`payload` passed to it, so call it with the same values
 /// used for `decide`, exactly once per decision.
 #[derive(Debug)]
-pub enum EmitCommit {
+pub(crate) enum EmitCommit {
     /// First sighting of the key: insert a new entry (evicting the oldest
     /// entry when the tracking cap is reached).
     ///
@@ -75,7 +75,7 @@ pub enum EmitCommit {
 /// `commit`; `Suppress` carries the key and reason. `decide` alone changes
 /// nothing — call `commit` to take effect.
 #[derive(Debug)]
-pub enum EmitDecision {
+pub(crate) enum EmitDecision {
     Emit {
         /// State change for `commit`.
         commit: EmitCommit,
@@ -97,7 +97,7 @@ pub enum EmitDecision {
 /// call `forget` to roll the commit back. Not internally synchronized:
 /// confine each instance to a single task.
 #[derive(Default)]
-pub struct EventStore {
+pub(crate) struct EventStore {
     entries: HashMap<EventKey, EventEntry>,
 }
 
@@ -130,7 +130,7 @@ impl EventStore {
     ///   its value at the last emit commit.
     /// - Eviction and `forget` remove the entry, so the next sighting counts
     ///   as a first sighting.
-    pub fn decide(
+    pub(crate) fn decide(
         &self,
         event_key: Option<&EventKey>,
         renotify_on: &[DottedPath],
@@ -187,7 +187,12 @@ impl EventStore {
     ///   and bump `last_observed_at`.
     /// - Suppress: if the entry is still present, bump `last_observed_at` only.
     /// - NoOp: no state change.
-    pub fn commit(&mut self, decision: &EmitDecision, renotify_on: &[DottedPath], payload: &Value) {
+    pub(crate) fn commit(
+        &mut self,
+        decision: &EmitDecision,
+        renotify_on: &[DottedPath],
+        payload: &Value,
+    ) {
         match decision {
             EmitDecision::Emit {
                 commit: EmitCommit::Insert { key },
@@ -228,7 +233,7 @@ impl EventStore {
     /// commit when the dispatch it authorized later fails: the spawned
     /// dispatch task sends the resolved event key over the rollback channel
     /// and the event-loop task applies this.
-    pub fn forget(&mut self, event_key: &EventKey) {
+    pub(crate) fn forget(&mut self, event_key: &EventKey) {
         self.entries.remove(event_key);
     }
 
