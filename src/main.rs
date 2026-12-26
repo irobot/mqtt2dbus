@@ -10,6 +10,8 @@
 mod active;
 mod config;
 mod dbus;
+#[path = "main/dispatch.rs"]
+mod dispatch;
 mod emit;
 mod image;
 #[path = "main/mqtt.rs"]
@@ -23,498 +25,23 @@ mod urlpolicy;
 
 use clap::Parser;
 use config::Cli;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use minijinja::Value;
-use reqwest::Client;
 use reqwest::redirect::Policy;
 use rumqttc::{AsyncClient, Event, Packet, QoS};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::prelude::*;
 use zbus::Connection;
 
 use crate::{
-    active::{ActiveEvent, ActiveEvents, RuleIndex},
-    config::{
-        Action, FinalizedConfig, FinalizedTopic, RetainStrategy, Topic, load_config_files,
-        resolve_config_paths, validate_tls,
-    },
-    dbus::{
-        NotificationsProxy, RenderedNotification, action_invoked_listener, dispatch_notification,
-        notification_closed_listener,
-    },
-    emit::{EmitDecision, EventStore},
-    image::fetch_image_as_dbus_hint,
-    path::{EventKey, key_at, value_at},
-    render::{MessageEnvironment, build_load_environment, build_message_environment},
-    template::Rendered,
-    urlpolicy::AllowedHosts,
+    active::ActiveEvents,
+    config::{FinalizedConfig, load_config_files, resolve_config_paths, validate_tls},
+    dbus::{action_invoked_listener, notification_closed_listener},
+    emit::EventStore,
+    render::{build_load_environment, build_message_environment},
 };
-
-/// Capacity of the dedup-rollback channel (spawned dispatch task → event
-/// loop). Bounded and best-effort: a full channel means a send warns and
-/// drops the request.
-const ROLLBACK_CHANNEL_CAPACITY: usize = 256;
-
-/// Maximum number of concurrently in-flight dispatch tasks (D-Bus proxy
-/// creation + image fetch + dispatch). A message that finds the limit
-/// saturated is dropped before dedup state is committed, so no rollback
-/// is needed for dropped notifications.
-const MAX_CONCURRENT_DISPATCHES: usize = 8;
-
-/// One dedup-state rollback request: the owning rule's [`RuleIndex`] in
-/// the config-order `TopicRuntime` slice (the same stable namespace
-/// [`ActiveEvents`] uses, and thus the same event store to roll back) and
-/// the resolved event key.
-#[derive(Debug)]
-struct RollbackRequest {
-    rule_idx: RuleIndex,
-    event_key: EventKey,
-}
-
-/// A load-time-finalized topic definition paired with its own runtime
-/// event store, built once at startup from the loaded config (in `topics`
-/// order).
-struct TopicRuntime {
-    finalized: FinalizedTopic,
-    store: EventStore,
-}
-
-/// Helper struct for [`dispatch_mqtt_payload`].
-///
-/// Bundles the shared dependencies (D-Bus connection, HTTP client, template
-/// environment, the selected topic rule with its event store) with the
-/// per-message data (topic, payload) needed to handle a single MQTT publish.
-struct NotificationContext<'a> {
-    /// D-Bus session connection, shared with the dispatch task.
-    bus: &'a Arc<Connection>,
-    /// The actual topic on which the message was published.
-    /// In contrast, `runtime.finalized.rule.pattern` could be a broad match pattern
-    /// such as `frigate/#`.
-    topic: &'a str,
-    /// Raw publish bytes.
-    payload: &'a [u8],
-    /// Client for image fetches.
-    http: &'a Client,
-    /// The selected rule, mutably borrowed (sole access while handling
-    /// this message).
-    runtime: &'a mut TopicRuntime,
-    /// Position of the selected rule in the config-order `TopicRuntime`s
-    /// slice; the namespace for [`ActiveEvents`] payload records and the
-    /// `First` retention scan.
-    rule_idx: RuleIndex,
-    /// Template environment for this message (`env()` only, no `read()`).
-    env: &'a MessageEnvironment,
-    /// Click-time registry for dispatched notifications.
-    active_events: &'a Arc<ActiveEvents>,
-    /// Bounded rollback channel back to the event-loop task, which owns
-    /// the per-rule event stores (confined to that task, accessed
-    /// sequentially). The spawned dispatch task cannot touch those
-    /// directly, so dispatch failures hand the resolved event key back
-    /// through this channel.
-    rollback_tx: &'a tokio::sync::mpsc::Sender<RollbackRequest>,
-    /// Caps concurrent dispatch tasks (see MAX_CONCURRENT_DISPATCHES).
-    dispatch_sem: &'a Arc<tokio::sync::Semaphore>,
-    /// Config-level `allowed_hosts` for image fetches (empty = no
-    /// restriction). Action URLs are checked against the same list at click
-    /// time, inside the D-Bus listener.
-    allowed_hosts: &'a Arc<AllowedHosts>,
-}
-
-/// Output of rendering one message: the rendered D-Bus notification, the
-/// image URL to fetch, and the raw actions for click-time rendering.
-/// `event_key` and `rollback` start as `None` and are filled in by the
-/// caller from the resolved key; `retain` carries the rule's click-time
-/// retention policy.
-struct PreparedNotification {
-    /// Fully rendered notification. `image_data` is always `None` here —
-    /// the I/O task fills it in after fetching.
-    pub(crate) notification: RenderedNotification,
-    /// Rendered image URL to fetch (if the topic rule has one).
-    pub(crate) image_url: Option<Rendered>,
-    /// Raw (unrendered) actions keyed by D-Bus action key (`action_{i}`).
-    /// Rendered and validated at click time.
-    pub(crate) actions: HashMap<String, Action>,
-    /// Resolved event key, filled in by the caller after key resolution.
-    pub(crate) event_key: Option<EventKey>,
-    /// Resolved event key for dedup-state rollback. On dispatch failure
-    /// the spawned task sends this over the rollback channel so the
-    /// event-loop task can apply [`EventStore::forget`].
-    pub(crate) rollback: Option<EventKey>,
-    /// The rule's click-time retention policy, copied into the registry
-    /// entry when the notification is dispatched.
-    pub(crate) retain: RetainStrategy,
-}
-
-/// Best-effort dedup-state rollback request: the event-loop task drains
-/// these and applies [`EventStore::forget`]. `latest_payloads` is not
-/// rolled back — an observed-but-not-dispatched payload still counts as an
-/// observation and is refreshed by the next observation recorded for that
-/// key.
-fn request_rollback(
-    tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
-    rule_idx: RuleIndex,
-    event_key: Option<&EventKey>,
-) {
-    let Some(event_key) = event_key else {
-        return;
-    };
-    if let Err(e) = tx.try_send(RollbackRequest {
-        rule_idx,
-        event_key: event_key.clone(),
-    }) {
-        warn!(
-            error = %e,
-            event_key = %event_key,
-            rule_idx = %rule_idx,
-            "dedup rollback send failed; event key will not be rolled back"
-        );
-    }
-}
-
-/// Drain pending rollback requests (non-blocking) and apply
-/// [`EventStore::forget`] on the store of the rule identified by each
-/// request's `rule_idx` (a [`RuleIndex`] into the runtimes slice).
-/// Out-of-range indices warn and drop rather than panic, preserving the
-/// best-effort property of the rollback channel. Called on every
-/// event-loop iteration (after each `poll()` result), so a rollback may
-/// wait until the next poll completes.
-fn drain_rollbacks(
-    rx: &mut tokio::sync::mpsc::Receiver<RollbackRequest>,
-    runtimes: &mut [TopicRuntime],
-) {
-    while let Ok(RollbackRequest {
-        rule_idx,
-        event_key,
-    }) = rx.try_recv()
-    {
-        match runtimes.get_mut(rule_idx.index()) {
-            Some(rt) => {
-                rt.store.forget(&event_key);
-                debug!(
-                    event_key = %event_key,
-                    pattern = rt.finalized.rule.pattern.as_str(),
-                    "rolled back dedup state"
-                );
-            }
-            None => warn!(rule_idx = %rule_idx, "rollback for out-of-range rule index; dropped"),
-        }
-    }
-}
-
-/// Select the rule that handles a message on the given topic, returning its
-/// [`RuleIndex`] in `runtimes` alongside a mutable reference. The first
-/// matching rule in config order wins. The index is a stable namespace key
-/// for [`ActiveEvents`]: it is built once from config order and never
-/// reordered or resized.
-fn select_rule<'a>(
-    runtimes: &'a mut [TopicRuntime],
-    topic: &str,
-) -> Option<(RuleIndex, &'a mut TopicRuntime)> {
-    runtimes
-        .iter_mut()
-        .enumerate()
-        .find(|(_, rt)| rt.finalized.rule.pattern.matches(topic))
-        .map(|(idx, rt)| (RuleIndex::from(idx), rt))
-}
-
-/// Escape a string so it cannot inject control characters or terminal
-/// escapes into log output.
-fn escape_for_log(s: &str) -> String {
-    s.escape_default().to_string()
-}
-
-/// First 256 characters of `payload` if it is valid UTF-8, escaped via
-/// `escape_for_log`; `"<invalid utf-8>"` otherwise.
-fn payload_preview(payload: &[u8]) -> String {
-    match std::str::from_utf8(payload) {
-        Ok(s) => escape_for_log(&s.chars().take(256).collect::<String>()),
-        Err(_) => "<invalid utf-8>".to_string(),
-    }
-}
-
-/// Whether `rule`'s `ignore` deny-list matches `payload`: true when the
-/// string value at any configured path is exactly one of that path's
-/// literals. Missing paths and non-string values fail open (no match).
-fn is_ignored(rule: &Topic, payload: &serde_json::Value) -> bool {
-    if rule.ignore.is_empty() {
-        return false;
-    }
-    for (path, literals) in &rule.ignore {
-        match value_at(payload, path) {
-            Some(serde_json::Value::String(s)) if literals.contains(s) => {
-                debug!(
-                    topic = %rule.pattern,
-                    path = ?path,
-                    value = %s,
-                    "ignoring message matching deny-list"
-                );
-                return true;
-            }
-            Some(_) => {}
-            None => debug!(
-                topic = %rule.pattern,
-                path = ?path,
-                "ignore path did not resolve; not ignoring"
-            ),
-        }
-    }
-    false
-}
-
-/// Parse, validate, and screen one message for an already-selected rule.
-/// Side effects: records a click-time observation (before dedup, only when
-/// the rule has actions and the key resolves) and, when `event_key` is
-/// configured, commits dedup state immediately — even if later rendering or
-/// dispatch fails, so callers must request rollback on those failures.
-/// Returns `Ok(None)` to silently skip (non-object JSON, deny-list match,
-/// or dedup suppression); `Ok(Some((payload, resolved_key)))` to proceed to
-/// rendering; `Err` only for malformed JSON.
-fn screen_payload(
-    runtime: &mut TopicRuntime,
-    rule_idx: RuleIndex,
-    active_events: &ActiveEvents,
-    topic: &str,
-    payload: &[u8],
-) -> Result<Option<(serde_json::Value, Option<EventKey>)>> {
-    let TopicRuntime { finalized, store } = runtime;
-    let rule = &finalized.rule;
-
-    let json_value: serde_json::Value = serde_json::from_slice(payload).with_context(|| {
-        format!(
-            "failed to parse JSON on topic {}. json (truncated): {}",
-            escape_for_log(topic),
-            payload_preview(payload)
-        )
-    })?;
-
-    if !json_value.is_object() {
-        let kind = match &json_value {
-            serde_json::Value::Array(_) => "array",
-            serde_json::Value::String(_) => "string",
-            serde_json::Value::Number(_) => "number",
-            serde_json::Value::Bool(_) => "boolean",
-            serde_json::Value::Null => "null",
-            serde_json::Value::Object(_) => "object", // unreachable
-        };
-        warn!(
-            topic = %escape_for_log(topic),
-            kind = %kind,
-            "Skipping non-object JSON payload; expected a JSON object for template context"
-        );
-        return Ok(None);
-    }
-
-    if is_ignored(rule, &json_value) {
-        return Ok(None);
-    }
-
-    let resolved_key = rule
-        .event_key
-        .as_ref()
-        .and_then(|path| key_at(&json_value, path));
-
-    // Record the observation for click-time rendering (`Last` retention
-    // resolves clicks against the newest observed payload). Runs for every
-    // observed payload — emits and suppressions alike; suppression affects
-    // notification policy only, not retention. Skipped for rules without
-    // actions: nothing can ever read the recorded payload.
-    if !rule.actions.is_empty()
-        && let Some(key) = &resolved_key
-    {
-        active_events.record_observation(rule_idx, key, &json_value, payload.len());
-    }
-
-    // Dedup check: runs on the single event-loop task before any spawn,
-    // so check-then-act on the store is race-free. A suppressed message skips
-    // rendering, image fetch, and D-Bus dispatch entirely.
-    if rule.event_key.is_some() {
-        let decision = store.decide(resolved_key.as_ref(), &rule.renotify_on, &json_value);
-        // Commit at decision time; not gated on dispatch success.
-        store.commit(&decision, &rule.renotify_on, &json_value);
-        if let EmitDecision::Suppress { reason, .. } = &decision {
-            debug!(
-                topic = %escape_for_log(topic),
-                event_key_path = ?rule.event_key,
-                reason = ?reason,
-                "suppressed duplicate notification"
-            );
-            return Ok(None);
-        }
-    }
-
-    Ok(Some((json_value, resolved_key)))
-}
-
-/// Render title/body/image and action *labels* for an already-validated
-/// JSON object, and build the D-Bus notification plus the raw action map.
-/// Action payload templates are not evaluated (click-time only); the
-/// load-time-resolved `icon` is passed through unrendered. The returned
-/// `PreparedNotification` has `event_key`/`rollback` set to `None` for the
-/// caller to fill.
-fn render_notification(
-    rule: &Topic,
-    icon: Option<&Rendered>,
-    env: &MessageEnvironment,
-    payload: &serde_json::Value,
-) -> Result<PreparedNotification> {
-    let template_ctx = minijinja::Value::from(minijinja::value::Serde(payload));
-
-    let rendered = rule.render(env, &template_ctx)?;
-    tracing::debug!(rendered = ?rendered, "rendered topic");
-
-    let mut dbus_actions: Vec<String> = Vec::with_capacity(rendered.actions.len() * 2);
-    let mut actions: HashMap<String, Action> = HashMap::with_capacity(rendered.actions.len());
-
-    for (i, ra) in rendered.actions.iter().enumerate() {
-        let key = format!("action_{i}");
-        dbus_actions.extend([key.clone(), ra.label.as_str().to_string()]);
-        actions.insert(key, ra.action.clone());
-    }
-
-    let notification = RenderedNotification {
-        app_name: rendered.app_name,
-        title: rendered.title,
-        body: rendered.body,
-        icon: icon.cloned(),
-        image_data: None,
-        actions: dbus_actions,
-    };
-
-    Ok(PreparedNotification {
-        notification,
-        image_url: rendered.image,
-        actions,
-        // event_key/rollback are set by dispatch_mqtt_payload from the
-        // resolved key returned by screen_payload.
-        event_key: None,
-        rollback: None,
-        retain: rule.retain_strategy(),
-    })
-}
-
-/// Render templates for an already-committed payload. If rendering fails
-/// after [`screen_payload`] committed the dedup state, request
-/// rollback so the commit does not permanently suppress a key that never
-/// produced a notification (same mechanism as dispatch failure).
-fn render_or_rollback(
-    rule: &Topic,
-    icon: Option<&Rendered>,
-    env: &MessageEnvironment,
-    payload: &serde_json::Value,
-    rule_idx: RuleIndex,
-    resolved_key: Option<&EventKey>,
-    rollback_tx: &tokio::sync::mpsc::Sender<RollbackRequest>,
-) -> Result<PreparedNotification> {
-    render_notification(rule, icon, env, payload).inspect_err(|_| {
-        // No notification will be dispatched for this key; roll the
-        // committed dedup state back. No-op when the key did not resolve
-        // (an unresolved key commits no dedup state).
-        request_rollback(rollback_tx, rule_idx, resolved_key);
-    })
-}
-
-/// Handle one MQTT publish for its selected rule. Acquires a dispatch
-/// permit *before* input handling, so a saturated semaphore drops the
-/// message with `Ok(())` and no dedup commit. Returns `Err` only for
-/// malformed JSON or render failure; suppressed/ignored messages return
-/// `Ok(())`. On success it spawns the image-fetch + D-Bus dispatch task
-/// (holding the permit for the task's lifetime) and returns immediately.
-async fn dispatch_mqtt_payload(ctx: NotificationContext<'_>) -> Result<()> {
-    // Acquiring the dispatch permit before input handling means a rejected
-    // message neither commits dedup state nor records an observation, so no
-    // rollback request is needed (unlike render/dispatch failures, which
-    // roll back after the commit).
-    let Ok(dispatch_permit) = ctx.dispatch_sem.clone().try_acquire_owned() else {
-        warn!(
-            topic = %escape_for_log(ctx.topic),
-            "dispatch concurrency limit reached ({MAX_CONCURRENT_DISPATCHES} in flight); dropped notification"
-        );
-        return Ok(());
-    };
-
-    let Some((json_value, resolved_key)) = screen_payload(
-        ctx.runtime,
-        ctx.rule_idx,
-        ctx.active_events,
-        ctx.topic,
-        ctx.payload,
-    )?
-    else {
-        return Ok(());
-    };
-
-    let mut prepared = render_or_rollback(
-        &ctx.runtime.finalized.rule,
-        ctx.runtime.finalized.resolved.icon.as_ref(),
-        ctx.env,
-        &json_value,
-        ctx.rule_idx,
-        resolved_key.as_ref(),
-        ctx.rollback_tx,
-    )?;
-    prepared.event_key = resolved_key.clone();
-    prepared.rollback = resolved_key;
-
-    let bus = Arc::clone(ctx.bus);
-    let http = (*ctx.http).clone();
-    let active = Arc::clone(ctx.active_events);
-    let rollback_tx = ctx.rollback_tx.clone();
-    let rule_idx = ctx.rule_idx;
-    let allowed_hosts = Arc::clone(ctx.allowed_hosts);
-    tokio::spawn(async move {
-        let _dispatch_permit = dispatch_permit;
-        let Ok(proxy) = NotificationsProxy::new(&bus).await.inspect_err(|e| {
-            error!(error = %e, "failed to create D-Bus proxy");
-            // The dedup commit stands for a notification that was never
-            // dispatched; roll it back like a dispatch failure.
-            request_rollback(&rollback_tx, rule_idx, prepared.rollback.as_ref());
-        }) else {
-            return;
-        };
-
-        let image_data = if let Some(url) = &prepared.image_url {
-            fetch_image_as_dbus_hint(&http, url.as_str(), &allowed_hosts)
-                .await
-                .inspect_err(|e| warn!(error = ?e, "image fetch failed"))
-                .ok()
-        } else {
-            None
-        };
-
-        let mut notification = prepared.notification;
-        notification.image_data = image_data;
-
-        let Ok(id) = dispatch_notification(&proxy, notification)
-            .await
-            .inspect_err(|e| {
-                error!(error = %e, "notification dispatch failed");
-                request_rollback(&rollback_tx, rule_idx, prepared.rollback.as_ref());
-            })
-        else {
-            return;
-        };
-        info!(id = id, "dbus notification sent");
-        // Register actions only for notifications that have them; topics
-        // without actions drop the payload snapshot here. The dispatch
-        // payload is moved, never cloned, into the registry.
-        if !prepared.actions.is_empty() {
-            active.insert(
-                id,
-                ActiveEvent {
-                    rule_idx,
-                    event_key: prepared.event_key,
-                    payload: json_value,
-                    actions: prepared.actions,
-                    retain: prepared.retain,
-                },
-            );
-        }
-    });
-
-    Ok(())
-}
 
 #[cfg(unix)]
 async fn wait_for_shutdown() -> Result<()> {
@@ -669,9 +196,9 @@ async fn main() -> Result<()> {
             .context("Failed to connect to D-Bus session bus")?,
     );
 
-    let mut topic_runtimes: Vec<TopicRuntime> = topics
+    let mut topic_runtimes: Vec<crate::dispatch::TopicRuntime> = topics
         .into_iter()
-        .map(|finalized| TopicRuntime {
+        .map(|finalized| crate::dispatch::TopicRuntime {
             finalized,
             store: EventStore::default(),
         })
@@ -685,7 +212,7 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    let http = Client::builder()
+    let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(Policy::none())
         .build()
@@ -693,7 +220,9 @@ async fn main() -> Result<()> {
 
     let active = Arc::new(ActiveEvents::default());
     let active_for_event_loop = Arc::clone(&active);
-    let dispatch_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISPATCHES));
+    let dispatch_sem = Arc::new(tokio::sync::Semaphore::new(
+        crate::dispatch::MAX_CONCURRENT_DISPATCHES,
+    ));
 
     // Clone the client for resubscribing on reconnect.
     let resubscribe_client = client.clone();
@@ -712,12 +241,13 @@ async fn main() -> Result<()> {
         // sequentially here, so no Arc/Mutex is needed. State is lost on
         // restart. Each topic rule carries its own event store, keeping
         // event keys scoped per rule.
-        let (rollback_tx, mut rollback_rx) = tokio::sync::mpsc::channel(ROLLBACK_CHANNEL_CAPACITY);
+        let (rollback_tx, mut rollback_rx) =
+            tokio::sync::mpsc::channel(crate::dispatch::ROLLBACK_CHANNEL_CAPACITY);
         let mut needs_resubscribe = false;
         loop {
             match event_loop.poll().await {
                 Ok(event) => {
-                    drain_rollbacks(&mut rollback_rx, &mut topic_runtimes);
+                    crate::dispatch::drain_rollbacks(&mut rollback_rx, &mut topic_runtimes);
 
                     // Resubscribe after reconnect.
                     // Default MqttOptions::clean_session = true
@@ -757,16 +287,16 @@ async fn main() -> Result<()> {
                     };
 
                     let Some((rule_idx, runtime)) =
-                        select_rule(&mut topic_runtimes, &publish.topic)
+                        crate::dispatch::select_rule(&mut topic_runtimes, &publish.topic)
                     else {
                         // No configured pattern matched; warn and skip
                         // (subscriptions are built from the same patterns,
                         // so this is defensive).
-                        warn!(topic = %escape_for_log(&publish.topic), "No rule matched topic");
+                        warn!(topic = %crate::dispatch::escape_for_log(&publish.topic), "No rule matched topic");
                         continue;
                     };
 
-                    let ctx = NotificationContext {
+                    let ctx = crate::dispatch::NotificationContext {
                         bus: &bus_for_event_loop,
                         topic: &publish.topic,
                         payload: &publish.payload,
@@ -780,13 +310,13 @@ async fn main() -> Result<()> {
                         allowed_hosts: &allowed_hosts_arc,
                     };
 
-                    if let Err(e) = dispatch_mqtt_payload(ctx).await {
+                    if let Err(e) = crate::dispatch::dispatch_mqtt_payload(ctx).await {
                         error!(error = ?e, "mqtt payload error");
                     }
                 }
                 Err(e) => {
                     error!(error = %e, "MQTT error");
-                    drain_rollbacks(&mut rollback_rx, &mut topic_runtimes);
+                    crate::dispatch::drain_rollbacks(&mut rollback_rx, &mut topic_runtimes);
                     needs_resubscribe = true;
                     // Back off 5 s before retrying.
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -841,7 +371,3 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "main/tests.rs"]
-mod tests;
