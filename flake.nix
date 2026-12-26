@@ -14,18 +14,39 @@
   }: let
     pname = "mqtt2dbus";
     version = "0.1.0";
-    # This flake targets x86_64-linux only.
-    system = "x86_64-linux";
-    pkgs = import nixpkgs {
-      inherit system;
-      overlays = [rust-overlay.overlays.default];
-    };
-    toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+
+    # Systems this flake builds for. x86_64-linux is the tested/verified
+    # system; the aarch64-linux wiring is present but untested.
+    systems = ["x86_64-linux" "aarch64-linux"];
+
+    mkPkgs = system:
+      import nixpkgs {
+        inherit system;
+        overlays = [rust-overlay.overlays.default];
+      };
+
+    # System-standard dynamic linker path for the genericLinux (non-Nix)
+    # build, per architecture.
+    interpreterFor = pkgs:
+      if pkgs.stdenv.hostPlatform.system == "x86_64-linux" then
+        "/lib64/ld-linux-x86-64.so.2"
+      else if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
+        "/lib/ld-linux-aarch64.so.1"
+      else
+        throw "genericLinux interpreter not defined for ${pkgs.stdenv.hostPlatform.system}";
+
+    # makeRustPackage builds the daemon for the system of the given `pkgs`
+    # (a nixpkgs instance with the rust-overlay applied); callers are
+    # responsible for supplying the per-system instance.
     makeRustPackage = {
+      pkgs,
       enablePatchelf ? false,
       tlsBackend ? "rustls",
       doCheck ? false,
-    }:
+    }: let
+      toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      interpreter = interpreterFor pkgs;
+    in
       pkgs.rustPlatform.buildRustPackage {
         inherit pname version doCheck;
         # The nixpkgs cargo setup hook sets AWS_LC_SYS_USE_SYSTEM=1,
@@ -60,14 +81,15 @@
           # by absolute path under /nix/store, which does not exist on
           # non-Nix systems, so the kernel cannot execute the binary there.
           # When enablePatchelf is set, patchelf rewrites the interpreter
-          # to the system-standard /lib64/ld-linux-x86-64.so.2.
+          # to the system-standard path for this architecture (see
+          # interpreterFor above).
           ++ pkgs.lib.optionals enablePatchelf [pkgs.patchelf];
 
         buildInputs = with pkgs;
           pkgs.lib.optionals (tlsBackend == "native-tls") [openssl];
 
         postFixup = pkgs.lib.optionalString enablePatchelf ''
-          patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/mqtt2dbus
+          patchelf --set-interpreter ${interpreter} $out/bin/mqtt2dbus
         '';
 
         meta = {
@@ -75,18 +97,16 @@
           license = pkgs.lib.licenses.mit;
         };
       };
-  in let
-    defaultPackage = makeRustPackage {};
-    genericLinuxPackage = makeRustPackage {enablePatchelf = true;};
-    nativeTlsPackage = makeRustPackage {tlsBackend = "native-tls";};
 
     # mkDevShell builds a `cargo` wrapper that forces
     # `--no-default-features --features native-tls` for compile-invoking
     # subcommands (Cargo has no feature-selection environment variable);
     # other subcommands pass through. The wrapper is defined unconditionally
     # but only added to PATH for the native-tls shell, which also adds
-    # OpenSSL/pkg-config.
-    mkDevShell = {tlsBackend ? "rustls"}: let
+    # OpenSSL/pkg-config. Like makeRustPackage, it takes the per-system
+    # `pkgs` instance from the caller.
+    mkDevShell = {pkgs, tlsBackend ? "rustls"}: let
+      toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       isNativeTls = tlsBackend == "native-tls";
       cargoNativeTls = pkgs.writeShellScriptBin "cargo" ''
         case "''${1-}" in
@@ -113,8 +133,13 @@
             echo "> mqtt2dbus dev shell (${tlsBackend} TLS backend) <"
           '';
       };
-  in {
-    packages.${system} = {
+
+    packagesFor = system: let
+      pkgs = mkPkgs system;
+      defaultPackage = makeRustPackage {inherit pkgs;};
+      genericLinuxPackage = makeRustPackage {inherit pkgs; enablePatchelf = true;};
+      nativeTlsPackage = makeRustPackage {inherit pkgs; tlsBackend = "native-tls";};
+    in {
       default = defaultPackage;
       # Non-Nix Linux build: the same package with the interpreter patched (see above).
       genericLinux = genericLinuxPackage;
@@ -126,21 +151,46 @@
       rustls = defaultPackage;
       genericLinuxRustls = genericLinuxPackage;
     };
-    homeManagerModules.mqtt2dbus = {lib, ...}: {
-      imports = [./modules/home.nix];
-      # Default backendPackages: the two non-patchelf TLS packages;
-      # mkDefault lets a user override this.
-      config.services.mqtt2dbus.backendPackages = lib.mkDefault {
-        native-tls = nativeTlsPackage;
-        rustls = defaultPackage;
-      };
+
+    devShellsFor = system: let
+      pkgs = mkPkgs system;
+    in {
+      default = mkDevShell {inherit pkgs;};
+      nativeTls = mkDevShell {inherit pkgs; tlsBackend = "native-tls";};
     };
-    devShells.${system} = {
-      default = mkDevShell {};
-      nativeTls = mkDevShell {tlsBackend = "native-tls";};
-    };
+
     # Same packages as above, but with tests enabled.
-    checks.x86_64-linux.default = defaultPackage // {doCheck = true;};
-    checks.x86_64-linux.nativeTls = nativeTlsPackage // {doCheck = true;};
+    checksFor = system: let
+      pkgs = mkPkgs system;
+    in {
+      default = makeRustPackage {inherit pkgs; doCheck = true;};
+      nativeTls = makeRustPackage {inherit pkgs; tlsBackend = "native-tls"; doCheck = true;};
+    };
+
+    # Default backendPackages for the Home Manager module, built from the
+    # Home Manager evaluation's own `pkgs` (extended with the rust-overlay
+    # so the rust-bin toolchain is available). Building here, rather than
+    # reusing a per-system package built above, means an aarch64 Home
+    # Manager user gets packages for their own system, not x86_64-linux.
+    backendPackagesFor = pkgs: let
+      pkgsWithRust = pkgs.extend rust-overlay.overlays.default;
+    in {
+      native-tls = makeRustPackage {pkgs = pkgsWithRust; tlsBackend = "native-tls";};
+      rustls = makeRustPackage {pkgs = pkgsWithRust;};
+    };
+  in {
+    # genAttrs over the explicit `systems` list: nixpkgs.lib has no
+    # eachSystem at the locked nixpkgs rev. Each builder takes the
+    # system name as its single argument.
+    packages = nixpkgs.lib.genAttrs systems packagesFor;
+    devShells = nixpkgs.lib.genAttrs systems devShellsFor;
+    checks = nixpkgs.lib.genAttrs systems checksFor;
+    homeManagerModules.mqtt2dbus = {lib, pkgs, ...}: {
+      imports = [./modules/home.nix];
+      # Default backendPackages: the two non-patchelf TLS packages, built
+      # from this Home Manager evaluation's own `pkgs` (see
+      # backendPackagesFor above); mkDefault lets a user override this.
+      config.services.mqtt2dbus.backendPackages = lib.mkDefault (backendPackagesFor pkgs);
+    };
   };
 }
