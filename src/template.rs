@@ -27,8 +27,13 @@ use serde::Deserialize;
 pub struct Template(String);
 
 impl Template {
-    /// The unrendered template source, without rendering or validating it.
-    /// Callers may inspect the literal structure of the source before rendering.
+    /// The template source exactly as written in config, before any rendering.
+    ///
+    /// Returns the literal text, including any `{{ … }}` expressions,
+    /// exactly as supplied. Reading it never evaluates the template or
+    /// checks its syntax, so callers can inspect its structure (for
+    /// example, whether it contains template delimiters) without
+    /// triggering a render.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -84,7 +89,12 @@ impl Rendered {
     /// The empty string as a `Rendered` value.
     pub const EMPTY: Rendered = Rendered(String::new());
 
-    /// The rendered or literal string, without rendering it again.
+    /// The final string value, ready to use as-is.
+    ///
+    /// Returns the evaluated template output, or the literal text supplied
+    /// when the value was created directly. The returned text is final: it
+    /// must be used as plain text and not passed through template
+    /// rendering again.
     pub fn as_str(&self) -> &str {
         &self.0
     }
