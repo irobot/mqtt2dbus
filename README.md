@@ -407,6 +407,10 @@ variant uses OpenSSL and a PKCS12 identity file (`pkcs12` /
 
 ### Nix
 
+The flake builds for `x86_64-linux` and `aarch64-linux`. `x86_64-linux` is
+the tested/verified system; the `aarch64-linux` wiring is present but
+untested.
+
 ```sh
 nix build                # → result/bin/mqtt2dbus (rustls TLS backend)
 nix run                  # run directly
