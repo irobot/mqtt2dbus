@@ -514,6 +514,8 @@ in {
     systemd.user.services.mqtt2dbus = lib.mkIf cfg.enable {
       Unit.Description = "Relay notification messages from MQTT to D-Bus";
       Service.Type = "simple";
+      Service.Restart = "on-failure";
+      Service.RestartSec = "5s";
       # Both --config-file arguments are Nix store paths (the materialized
       # configFile and the generated config), whose characters are
       # structurally safe for systemd's ExecStart parser, so neither needs
