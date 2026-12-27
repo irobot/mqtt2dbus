@@ -38,6 +38,98 @@ Timing terms used below: **load time** = when the config is read; **dispatch**
 - **Nix flake** — Reproducible builds, dev shell, and Home Manager module for a
   systemd user service.
 
+## Installation
+
+The default TLS backend is rustls (no OpenSSL); the `nativeTls` / `native-tls`
+variant needs OpenSSL and uses a PKCS12 identity file for mTLS. See
+[Building](#building) for the full TLS-backend details. The Nix paths below
+build for `x86_64-linux` and `aarch64-linux`; `x86_64-linux` is the
+tested system and the `aarch64-linux` wiring is untested. The Nix paths
+require [Nix flakes](https://nixos.org/manual/nix/stable/command-ref/conf-file.html)
+to be enabled.
+
+### Home Manager
+
+Recommended if you want the daemon to start automatically: this is the only
+install path that installs the `systemd` user service (`mqtt2dbus.service`).
+Just trying it out and don't need autostart? Skip to [Nix one-offs](#nix-one-offs).
+
+```nix
+{ ... }:
+{
+  imports = [ inputs.mqtt2dbus.lib.homeManagerModules.mqtt2dbus ];
+
+  services.mqtt2dbus = {
+    enable = true;
+    mqtt.host = "localhost";
+  };
+}
+```
+
+Apply your Home Manager configuration, and see
+[Home Manager module](#home-manager-module) for `topics`, `settings`,
+`allowedHosts`, and `tlsBackend` detail. `tlsBackend` defaults to `"rustls"`
+(`"native-tls"` for OpenSSL/PKCS12); `package` overrides that selection, and
+the `backendPackages` default is supplied by the flake's
+`homeManagerModules` wrapper — do not import `modules/home.nix` directly.
+
+### Nix one-offs
+
+Run the built binary without installing anything — ephemeral, foreground, and
+no service:
+
+```sh
+nix run . -- --config-file /path/to/config.toml   # default (rustls), foreground
+nix run .#nativeTls -- --config-file /path/to/config.toml
+nix shell .           # mqtt2dbus on PATH; then run `mqtt2dbus ...`
+nix shell .#nativeTls
+```
+
+The `--` separates Nix arguments from `mqtt2dbus` arguments. `nix shell`
+gives you the *built* binary on `PATH`; `nix develop` instead enters a
+development shell with the Rust toolchain for building from source (and sets
+`RUST_LOG=debug`). `.#default` and `.#rustls` are aliases of the default
+package; only `.` and `.#nativeTls` are documented here.
+
+### Nix profile install
+
+Adds the binary to your user profile, on `PATH` persistently. No service is
+installed and no configuration is managed; start it manually (see
+[Running](#running)):
+
+```sh
+nix profile install .#default
+nix profile install .#nativeTls
+nix profile remove mqtt2dbus
+```
+
+### Cargo
+
+From a checkout of this repository (stable toolchain via `rust-toolchain.toml`,
+using rustup):
+
+```sh
+cargo install --path . --locked
+cargo install --path . --locked --no-default-features --features native-tls  # needs OpenSSL dev libraries + pkg-config
+```
+
+The default is rustls, so no OpenSSL is needed. The binary lands in
+`$CARGO_HOME/bin` (`~/.cargo/bin` by default). Binary only — no service.
+
+### Non-Nix Linux: `nix build .#genericLinux`
+
+Use this when the target machine runs Linux without Nix but you have a Nix
+machine available to build on (a workstation, VM, or CI). Build there, copy
+`result/bin/mqtt2dbus` to the target, and run it directly:
+
+```sh
+nix build .#genericLinux
+# copy result/bin/mqtt2dbus to the target and run it there
+```
+
+Rustls only: there is no native-tls `genericLinux` variant; for PKCS12 on a
+non-Nix target, use [Cargo](#cargo) with the native-tls flags.
+
 ## Configuration
 
 The config file format is detected by extension (`.toml` or `.json`). Default
@@ -405,6 +497,9 @@ dependency), using separate PEM `cert`/`key` files for mTLS. The native-tls
 variant uses OpenSSL and a PKCS12 identity file (`pkcs12` /
 `pkcs12_password`) instead. See `[mqtt.tls]` for the corresponding fields.
 
+For install paths (Home Manager, `nix run`, `nix profile install`, Cargo,
+non-Nix Linux), see [Installation](#installation).
+
 ### Nix
 
 The flake builds for `x86_64-linux` and `aarch64-linux`. `x86_64-linux` is
@@ -413,19 +508,18 @@ untested.
 
 ```sh
 nix build                # → result/bin/mqtt2dbus (rustls TLS backend)
-nix run                  # run directly
 nix develop              # enter dev shell (rustls TLS backend)
 ```
 
+The `genericLinux` package is the same rustls package with its dynamic
+linker rewritten via `patchelf`: normal Nix builds embed a `/nix/store`
+dynamic-linker path that does not exist on non-Nix systems, whereas
+`genericLinux` uses the system-standard path instead
+(`/lib64/ld-linux-x86-64.so.2` on `x86_64-linux`,
+`/lib/ld-linux-aarch64.so.1` on `aarch64-linux`).
+
 All flake packages use the rustls backend by default (see the TLS backends
-note above). For non-Nix Linux distributions (where the dynamic linker path differs),
-the default package is patched to use a standard interpreter:
-
-```sh
-nix build .#genericLinux
-```
-
-An OpenSSL-based native-tls variant is available for setups that need one
+note above). An OpenSSL-based native-tls variant is available for setups that need one
 (e.g. a PKCS12 identity file):
 
 ```sh
