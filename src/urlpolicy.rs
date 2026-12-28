@@ -1,13 +1,16 @@
 //! Config-level URL host allow-list.
 //!
-//! This module checks hosts only: it does not validate URL schemes,
-//! ports, paths, userinfo, or fragments. It is used before fetching
-//! images and before opening action URLs.
+//! This module checks hosts only, plus one URL-level rejection:
+//! any URL carrying userinfo is rejected before the host check.
+//! It does not validate URL schemes, ports, paths, or fragments.
+//! It is used before fetching images and before opening action URLs.
 //!
 //! Matching is exact-host and case-insensitive against
-//! [`Url::host_str()`], never the raw URL string, so
-//! `http://example.com@evil.com/` is checked against `evil.com`,
-//! not the userinfo prefix `example.com`.
+//! [`Url::host_str()`], never the raw URL string, so a userinfo
+//! prefix such as `example.com` in `http://example.com@evil.com/`
+//! is never mistaken for the host (`evil.com`) — and such URLs
+//! are rejected outright for carrying userinfo, before any host
+//! comparison.
 //!
 //! Entries are [`HostTemplate`]s — minijinja templates expanded at
 //! config load time through the load-time environment, with no
@@ -16,7 +19,8 @@
 //! fragment, percent-encoding, backslash, or whitespace. The only
 //! `:`-containing values are bare IPv6 addresses such as `::1`.
 //! Validation happens after rendering. An empty [`AllowedHosts`]
-//! imposes no restriction, subject to `check_url` requiring a host.
+//! imposes no restriction, subject to `check_url` requiring a host
+//! and rejecting userinfo.
 
 use std::collections::BTreeSet;
 
@@ -122,13 +126,22 @@ impl AllowedHosts {
         self.hosts.is_empty()
     }
 
-    /// Return `Ok(())` iff `url.host_str()` names an allowed host
-    /// (exact, case-insensitive; IPv6 brackets stripped before
-    /// comparison). Returns `Err` if the URL has no host or the host
-    /// is not allowed. An empty list allows every URL that has a host.
-    /// Only the host is checked; scheme, port, path, and userinfo are
-    /// not validated here.
+    /// Return `Ok(())` iff the URL carries no userinfo and
+    /// `url.host_str()` names an allowed host (exact, case-insensitive;
+    /// IPv6 brackets stripped before comparison). Any username and/or
+    /// password is rejected before the host check — even when the
+    /// host itself is allowed, and even for an empty, allow-all
+    /// list. Returns `Err` if the URL has no host or the host is
+    /// not allowed. An empty list allows every host-carrying URL
+    /// without userinfo. Only the host is checked otherwise;
+    /// scheme, port, and path are not validated here.
     pub(crate) fn check_url(&self, url: &Url) -> Result<()> {
+        if !url.username().is_empty() || url.password().is_some() {
+            bail!(
+                "URL '{}' contains userinfo; URLs with a username or password are not allowed",
+                url.as_str()
+            );
+        }
         let Some(host) = url.host_str() else {
             bail!("URL '{}' has no host", url.as_str());
         };
@@ -274,14 +287,36 @@ mod tests {
         }
 
         #[test]
-        fn userinfo_matches_real_host_not_spoofed_prefix() {
-            // http://example.com@evil.com/ has host_str() == "evil.com";
-            // allowing example.com must not permit this URL.
+        fn userinfo_rejected_even_when_real_host_allowed() {
             let list = allow_list(&["example.com"]);
+            let err = list
+                .check_url(&url("http://user:pass@example.com/"))
+                .unwrap_err();
+            assert!(err.to_string().contains("userinfo"), "got: {err}");
+            assert!(list.check_url(&url("http://user@example.com/")).is_err());
+            assert!(list.check_url(&url("http://:pass@example.com/")).is_err());
+            // The spoofed-prefix form has host_str() == "evil.com", and
+            // allowing example.com must not permit it either.
             assert!(
                 list.check_url(&url("http://example.com@evil.com/"))
                     .is_err()
             );
+        }
+
+        #[test]
+        fn userinfo_rejected_for_empty_allow_all_list() {
+            let list = AllowedHosts::default();
+            let err = list
+                .check_url(&url("http://user:pass@example.com/"))
+                .unwrap_err();
+            assert!(err.to_string().contains("userinfo"), "got: {err}");
+        }
+
+        #[test]
+        fn plain_allowed_host_still_passes() {
+            let list = allow_list(&["example.com"]);
+            assert!(list.check_url(&url("http://example.com/path")).is_ok());
+            assert!(list.check_url(&url("https://example.com:8443/x")).is_ok());
         }
 
         #[test]
