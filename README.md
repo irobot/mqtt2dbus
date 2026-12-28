@@ -714,6 +714,18 @@ services.mqtt2dbus.allowedHosts = ["frigate.example.com"];
 > host, including localhost and cloud metadata endpoints — see
 > [Security notes](#security-notes). Evaluation warns about this.
 
+## Troubleshooting
+
+If something isn't working — it won't start, nothing pops up, a button
+does nothing — see the full guide: [docs/troubleshooting.md](docs/troubleshooting.md).
+It covers [seeing what happened](docs/troubleshooting.md#first-see-what-happened),
+[it won't start](docs/troubleshooting.md#it-wont-start),
+[it was working, then went quiet](docs/troubleshooting.md#it-was-working-then-went-quiet),
+[nothing appears for a message](docs/troubleshooting.md#nothing-appears-for-a-message),
+[the picture is missing](docs/troubleshooting.md#the-picture-is-missing),
+[a button does nothing](docs/troubleshooting.md#a-button-does-nothing), and
+[template failures](docs/troubleshooting.md#a-notification-never-appears-because-of-a-template).
+
 ## Development
 
 ```sh
