@@ -233,14 +233,21 @@ allowed_hosts = ["frigate.example.com"]
 - Because minijinja cannot parse URLs, keep the host in its own variable (e.g.
   `FRIGATE_ALLOWED_HOST`) instead of extracting it from `frigate_base_url`.
   Payload values never influence these entries.
-- Matching is exact and case-insensitive; subdomains of a listed host are
-  **not** matched.
+- Checking is name-only: the hostname string only, matched exactly and
+  case-insensitively against the URL's host. Subdomains of a listed host
+  are **not** matched, and no IP addresses are resolved or checked.
+  Ports are not restricted — any port on an allowed host is accepted (the
+  entries themselves still must be bare hostnames, so a `host:port` entry
+  aborts startup).
+- Userinfo is rejected: a URL carrying a username and/or password
+  (e.g. `http://user:pass@host/`) fails before the host check, even when
+  the host itself is allowed — and even when the list is empty.
 - Applies to image URLs (before any network I/O — a disallowed image drops the
   image only, the notification still dispatches) and action-button URLs
   (checked at click time; a disallowed URL logs a warning and the click is
   dropped).
-- Absent or empty = no restriction. A disallowed URL never rolls back dedup
-  state.
+- Absent or empty = no restriction (other than the userinfo rejection).
+  A disallowed URL never rolls back dedup state.
 
 #### `[settings]`
 
@@ -483,12 +490,25 @@ arbitrary browser target at click time. Set `allowed_hosts` to restrict both
 to known hosts (see [`allowed_hosts`](#allowed_hosts-top-level)); payload-controlled
 templates are the highest-risk case.
 
+- **The `allowed_hosts` posture is name-only.** Checking compares the
+  hostname string exactly (no subdomain matching); ports are not
+  restricted; userinfo is rejected (see
+  [`allowed_hosts`](#allowed_hosts-top-level)). Treat an allowed hostname
+  as trusted as a name, not as a guarantee about where it resolves.
+- **File-path guards are lexical only, not a sandbox.** `read()` (and the
+  bounded reads for secret/TLS material) reject `..` components by
+  inspecting path components, require a regular file, and cap file size
+  — but paths are not canonicalized and symlinks are followed, so a
+  symlink pointing elsewhere is not prevented.
 - **Publish actions** run with the daemon's MQTT credentials. A click can
   actuate privileged topics, but only via a local click on a notification the
   daemon itself dispatched — a remote publisher can influence inputs, not
   trigger the click.
-- **No allow-list exists for publish topics.** Keep publish payloads minimal;
-  they may embed event ids or camera names visible to other subscribers.
+- **No allow-list exists for publish topics, by design.** Publish topics
+  are operator-authored literals in the config, never rendered from a
+  payload, so a remote publisher cannot choose the destination; only the
+  payload is template-rendered. Keep publish payloads minimal; they may
+  embed event ids or camera names visible to other subscribers.
 
 ## Building
 
