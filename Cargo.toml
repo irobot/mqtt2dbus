@@ -1,7 +1,12 @@
 [package]
-name    = "mqtt2dbus"
-version = "0.1.0"
-edition = "2024"
+name        = "mqtt2dbus"
+version     = "0.1.0"
+edition     = "2024"
+description = "A lightweight MQTT to D-Bus notification bridge for Linux desktops."
+license     = "MIT"
+readme      = "README.md"
+keywords    = ["mqtt", "dbus", "notifications", "frigate", "home-assistant"]
+categories  = ["command-line-utilities", "network-programming", "os"]
 
 
 # TLS backend selection (mutually exclusive: enabling both `rustls` and
