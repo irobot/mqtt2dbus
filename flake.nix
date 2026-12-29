@@ -12,8 +12,9 @@
     rust-overlay,
     ...
   }: let
-    pname = "mqtt2dbus";
-    version = "0.1.0";
+    cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+    pname = cargoToml.package.name;
+    version = cargoToml.package.version;
 
     # Systems this flake builds for. x86_64-linux is the tested/verified
     # system; the aarch64-linux wiring is present but untested.
