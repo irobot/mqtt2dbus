@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  nix:
+    name: nix flake check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          # Public flake only; no Determinate Nix / FlakeHub login needed.
+          determinate: false
+      - run: nix flake check
+
+  cargo:
+    name: cargo (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [rustls, native-tls]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install OpenSSL (native-tls only)
+        if: matrix.backend == 'native-tls'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+      - name: Install Rust toolchain
+        # rust-toolchain.toml selects the channel and components
+        # (rustfmt, clippy); rustup honours it when cargo runs here.
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Check formatting
+        if: matrix.backend == 'rustls'
+        run: cargo fmt --check
+      - name: Clippy (rustls)
+        if: matrix.backend == 'rustls'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (native-tls)
+        if: matrix.backend == 'native-tls'
+        run: cargo clippy --locked --no-default-features --features native-tls --all-targets -- -D warnings
+      - name: Test (rustls)
+        if: matrix.backend == 'rustls'
+        run: cargo test --locked
+      - name: Test (native-tls)
+        if: matrix.backend == 'native-tls'
+        run: cargo test --locked --no-default-features --features native-tls
