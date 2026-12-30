@@ -1,5 +1,7 @@
 # mqtt2dbus
 
+![CI](https://github.com/irobot/mqtt2dbus/actions/workflows/ci.yml/badge.svg)
+
 A lightweight **MQTT → D-Bus notification bridge** for Linux desktops.
 Subscribes to MQTT topics and turns incoming JSON messages into rich desktop
 notifications (via `org.freedesktop.Notifications`) with optional thumbnails and
