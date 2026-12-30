@@ -35,6 +35,11 @@ toml      = "1.2.2"
 # MQTT
 rumqttc = { version = "0.25.1", default-features = false }
 
+# TLS floor for the patched rustls release (first patched version 0.23.46;
+# current lockfile version 0.23.49) so transitive re-resolves cannot drop
+# below it.
+rustls = "0.23.49"
+
 # D-Bus
 zbus     = "6.5.0"
 zvariant = "5.15.1"
