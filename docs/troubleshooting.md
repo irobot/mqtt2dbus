@@ -44,6 +44,52 @@ get extra detail. A rate-limit layer also summarises repeated identical
 error lines (summary interval 60 s), so the absence of a repeated line is
 not proof that the error stopped.
 
+## Which binary and config file is the service using?
+
+You ran `mqtt2dbus` in the foreground and observed different
+behaviour, or you need to determine which binary and config file the
+service uses. The unit file, not the path entered in the terminal,
+determines which binary and config file are used.
+
+**Try this, in order:**
+
+1. Extract the service's command line:
+
+   ```sh
+   systemctl --user show mqtt2dbus -p ExecStart --value \
+     | sed -E 's/^.*argv\[\]=//; s/ ; ignore_errors.*//'
+   ```
+
+   This prints the `argv[]` field of the `ExecStart` property (the
+   binary path and any `--config-file` arguments) without the
+   surrounding serialization. If the line is too long to read,
+   append `| fold -w 120` to wrap it at 120 columns.
+2. Stop the service, then paste that line into a terminal to run the
+   same command in the foreground (add `RUST_LOG=debug` in front for
+   more detail, see [First: see what happened](#first-see-what-happened)).
+3. If `--value` produces no output (for example, the unit is not
+   loaded yet), read the unit file: `systemctl --user cat
+   mqtt2dbus`. The `ExecStart` line appears in the `[Service]`
+   section.
+
+**In detail**
+
+The Home Manager module builds `ExecStart` from the package's
+executable (`lib.getExe`), then adds up to two `--config-file`
+arguments — the flag is repeatable, and later files win per-field:
+
+- First, only when `services.mqtt2dbus.configFile` is set: a Nix
+  store copy of that file, preserving its `.toml`/`.json` extension.
+- Second, only when the Nix `mqtt` / `topics` / `settings` /
+  `allowedHosts` options produce a non-empty generated config: a
+  generated `mqtt2dbus-config.json` in the store.
+
+The line may contain two `--config-file` flags, one, or none.
+Re-extract it after every rebuild, as store paths change, and copy
+the resulting line without retyping the paths. If no `--config-file`
+flag is present, the daemon falls back to `MQTT2DBUS_CONFIG` or the
+default config path.
+
 ## It won't start
 
 The daemon exits before it can listen for messages. The first error shown
