@@ -2,7 +2,7 @@
 
 ![CI](https://github.com/irobot/mqtt2dbus/actions/workflows/ci.yml/badge.svg)
 
-A lightweight **MQTT → D-Bus notification bridge** for Linux desktops.
+A lightweight MQTT to D-Bus notification bridge for Linux desktops.
 Subscribes to MQTT topics and turns incoming JSON messages into rich desktop
 notifications (via `org.freedesktop.Notifications`) with optional thumbnails and
 actionable buttons.
@@ -47,7 +47,7 @@ variant needs OpenSSL and uses a PKCS12 identity file for mTLS. See
 [Building](#building) for the full TLS-backend details. The Nix paths below
 build for `x86_64-linux` and `aarch64-linux`; `x86_64-linux` is the
 tested system and the `aarch64-linux` wiring is untested. The Nix paths
-require [Nix flakes](https://nixos.org/manual/nix/stable/command-ref/conf-file.html)
+require [Nix flakes](https://nixos.org/manual/nix/stable/command-ref/new-cli/nix3-flake.html)
 to be enabled.
 
 ### Home Manager
