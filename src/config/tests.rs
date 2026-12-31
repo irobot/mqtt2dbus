@@ -3,6 +3,7 @@ use super::topic::{IconTemplate, Port, PortError, TopicPattern};
 use super::*;
 use crate::path::DottedPath;
 use crate::render::{ArgTemplate, UrlTemplate};
+use crate::secrets::SecretString;
 use crate::template::Template;
 use minijinja::Environment;
 use std::collections::BTreeMap;
@@ -32,6 +33,15 @@ fn rendered(s: &str) -> Rendered {
 /// `Option<Rendered>` → `Option<&str>` for concise assertions.
 fn rstr(opt: &Option<Rendered>) -> Option<&str> {
     opt.as_ref().map(Rendered::as_str)
+}
+
+fn secret(s: &str) -> SecretString {
+    SecretString::new(Rendered::literal(s))
+}
+
+/// `Option<SecretString>` → `Option<&str>` for concise assertions.
+fn rsecret(opt: &Option<SecretString>) -> Option<&str> {
+    opt.as_ref().map(SecretString::as_str)
 }
 
 fn pattern(s: &str) -> TopicPattern {
@@ -1175,7 +1185,7 @@ mod loading {
         assert_eq!(config.mqtt.host, None);
         assert_eq!(config.mqtt.port, Some(port_n(1883)));
         assert_eq!(config.mqtt.username, None);
-        assert_eq!(config.mqtt.password, None);
+        assert!(config.mqtt.password.is_none());
         assert!(config.mqtt.tls.is_none());
         Ok(())
     }
@@ -1259,7 +1269,7 @@ mod loading {
         assert_eq!(config.mqtt.host, None);
         assert_eq!(config.mqtt.port, None);
         assert_eq!(config.mqtt.username, None);
-        assert_eq!(config.mqtt.password, None);
+        assert!(config.mqtt.password.is_none());
         assert!(config.mqtt.tls.is_none());
         assert!(config.settings.is_empty());
         assert_eq!(config.topics.len(), 1);
@@ -1634,14 +1644,14 @@ mod mqtt {
             host: Some(rendered("myhost")),
             port: Some(port_n(9999)),
             username: Some(rendered("user")),
-            password: Some(rendered("pass")),
+            password: Some(secret("pass")),
             tls: None,
         };
         let resolved = mqtt.resolve().unwrap();
         assert_eq!(resolved.host, rendered("myhost"));
         assert_eq!(resolved.port, port_n(9999));
         assert_eq!(rstr(&resolved.username), Some("user"));
-        assert_eq!(rstr(&resolved.password), Some("pass"));
+        assert_eq!(rsecret(&resolved.password), Some("pass"));
     }
 
     #[test]
@@ -1650,7 +1660,7 @@ mod mqtt {
             host: Some(rendered("base")),
             port: Some(port_n(1111)),
             username: None,
-            password: Some(rendered("base-pass")),
+            password: Some(secret("base-pass")),
             tls: Some(RenderedTls {
                 ca_cert: Some(PathBuf::from("/base/ca.pem")),
                 #[cfg(feature = "rustls")]
@@ -1684,7 +1694,7 @@ mod mqtt {
         assert_eq!(rstr(&base.host), Some("other"));
         assert_eq!(base.port, Some(port_n(1111))); // retained
         assert_eq!(rstr(&base.username), Some("u"));
-        assert_eq!(rstr(&base.password), Some("base-pass")); // retained
+        assert_eq!(rsecret(&base.password), Some("base-pass")); // retained
         // TLS present on both sides delegates to RenderedTls::merge_from.
         assert_eq!(
             base.tls.as_ref().and_then(|tls| tls.ca_cert.as_deref()),
@@ -1888,7 +1898,7 @@ mod tls {
         let tls = RenderedTls {
             ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
             pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
-            pkcs12_password: Some(rendered("secret")),
+            pkcs12_password: Some(secret("secret")),
         };
         validate_tls(&tls).expect("ca_cert with pkcs12 and password should validate");
     }
@@ -1950,16 +1960,19 @@ mod tls {
             tls: Some(RenderedTls {
                 ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
                 pkcs12: Some(PathBuf::from("/etc/ssl/identity.p12")),
-                pkcs12_password: Some(rendered("secret")),
+                pkcs12_password: Some(secret("secret")),
             }),
             ..Default::default()
         };
         let resolved = mqtt.resolve().unwrap();
         let tls = resolved.tls.expect("TLS should be resolved");
-        assert_eq!(
-            tls.pkcs12_identity,
-            Some((PathBuf::from("/etc/ssl/identity.p12"), rendered("secret")))
-        );
+        // `SecretString` has no `PartialEq`, so destructure and
+        // assert the path and value separately.
+        let (path, password) = tls
+            .pkcs12_identity
+            .expect("PKCS12 pair should become pkcs12_identity");
+        assert_eq!(path, PathBuf::from("/etc/ssl/identity.p12"));
+        assert_eq!(password.as_str(), "secret");
     }
 
     #[test]
@@ -2061,7 +2074,7 @@ mod tls {
             #[cfg(feature = "native-tls")]
             pkcs12: Some(PathBuf::from("/base/id.p12")),
             #[cfg(feature = "native-tls")]
-            pkcs12_password: Some(rendered("base-pass")),
+            pkcs12_password: Some(secret("base-pass")),
         };
         let other = RenderedTls {
             ca_cert: Some(PathBuf::from("/other/ca.pem")),
@@ -2072,7 +2085,7 @@ mod tls {
             #[cfg(feature = "native-tls")]
             pkcs12: None,
             #[cfg(feature = "native-tls")]
-            pkcs12_password: Some(rendered("other-pass")),
+            pkcs12_password: Some(secret("other-pass")),
         };
         base.merge_from(other);
         assert_eq!(base.ca_cert.as_deref(), Some(Path::new("/other/ca.pem")));
@@ -2086,7 +2099,7 @@ mod tls {
         {
             // pkcs12 retained from base (other was None), password taken from other
             assert_eq!(base.pkcs12.as_deref(), Some(Path::new("/base/id.p12")));
-            assert_eq!(rstr(&base.pkcs12_password), Some("other-pass"));
+            assert_eq!(rsecret(&base.pkcs12_password), Some("other-pass"));
         }
     }
 
@@ -2107,7 +2120,7 @@ mod tls {
         let env = test_env(&[("PKCS12_PASS", "s3kr1t")]);
         let config = load_config_files(&[path.path().to_path_buf()], &env)?;
         let tls = config.mqtt.tls.expect("tls should be present");
-        assert_eq!(rstr(&tls.pkcs12_password), Some("s3kr1t"));
+        assert_eq!(rsecret(&tls.pkcs12_password), Some("s3kr1t"));
         Ok(())
     }
 
@@ -2284,7 +2297,7 @@ mod cli {
         };
         let mut mqtt = RenderedMqtt::default();
         cli.apply_overrides(&mut mqtt).await?;
-        assert_eq!(rstr(&mqtt.password), Some("s3kr3t"));
+        assert_eq!(rsecret(&mqtt.password), Some("s3kr3t"));
         Ok(())
     }
 
@@ -2312,7 +2325,7 @@ mod cli {
             host: Some(rendered("base-host")),
             port: Some(port_n(1883)),
             username: Some(rendered("base-user")),
-            password: Some(rendered("base-pass")),
+            password: Some(secret("base-pass")),
             tls: None,
         };
         let cli = Cli {
@@ -2328,7 +2341,7 @@ mod cli {
         assert_eq!(rstr(&mqtt.host), Some("{{ env('MQTT_HOST') }}"));
         assert_eq!(mqtt.port, Some(port_n(9443)));
         assert_eq!(rstr(&mqtt.username), Some("cli-user"));
-        assert_eq!(rstr(&mqtt.password), Some("cli-pass"));
+        assert_eq!(rsecret(&mqtt.password), Some("cli-pass"));
         assert!(mqtt.tls.is_none());
         Ok(())
     }
@@ -2339,7 +2352,7 @@ mod cli {
             host: Some(rendered("base-host")),
             port: Some(port_n(1883)),
             username: Some(rendered("base-user")),
-            password: Some(rendered("base-pass")),
+            password: Some(secret("base-pass")),
             tls: Some(RenderedTls {
                 ca_cert: Some(PathBuf::from("/base/ca.pem")),
                 #[cfg(feature = "rustls")]
@@ -2356,7 +2369,7 @@ mod cli {
         assert_eq!(rstr(&mqtt.host), Some("base-host"));
         assert_eq!(mqtt.port, Some(port_n(1883)));
         assert_eq!(rstr(&mqtt.username), Some("base-user"));
-        assert_eq!(rstr(&mqtt.password), Some("base-pass"));
+        assert_eq!(rsecret(&mqtt.password), Some("base-pass"));
         let tls = mqtt.tls.expect("tls section should be unchanged");
         assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/base/ca.pem")));
         #[cfg(feature = "rustls")]
@@ -2367,7 +2380,7 @@ mod cli {
         #[cfg(feature = "native-tls")]
         {
             assert_eq!(tls.pkcs12, None);
-            assert_eq!(tls.pkcs12_password, None);
+            assert!(tls.pkcs12_password.is_none());
         }
         Ok(())
     }
@@ -2390,7 +2403,7 @@ mod cli {
         #[cfg(feature = "native-tls")]
         {
             assert_eq!(tls.pkcs12, None);
-            assert_eq!(tls.pkcs12_password, None);
+            assert!(tls.pkcs12_password.is_none());
         }
         Ok(())
     }
@@ -2439,7 +2452,7 @@ mod cli {
             tls: Some(RenderedTls {
                 ca_cert: Some(PathBuf::from("/base/ca.pem")),
                 pkcs12: Some(PathBuf::from("/base/id.p12")),
-                pkcs12_password: Some(rendered("base-pass")),
+                pkcs12_password: Some(secret("base-pass")),
             }),
             ..Default::default()
         };
@@ -2452,7 +2465,7 @@ mod cli {
         let tls = mqtt.tls.expect("tls section should be present");
         assert_eq!(tls.ca_cert.as_deref(), Some(Path::new("/base/ca.pem")));
         assert_eq!(tls.pkcs12.as_deref(), Some(Path::new("/cli/id.p12")));
-        assert_eq!(rstr(&tls.pkcs12_password), Some("cli-pass"));
+        assert_eq!(rsecret(&tls.pkcs12_password), Some("cli-pass"));
 
         // A password flag alone also enables TLS, creating the
         // section with only the literal password set.
@@ -2465,7 +2478,7 @@ mod cli {
         let tls = mqtt.tls.expect("tls section should be created");
         assert_eq!(tls.ca_cert, None);
         assert_eq!(tls.pkcs12, None);
-        assert_eq!(rstr(&tls.pkcs12_password), Some("cli-pass"));
+        assert_eq!(rsecret(&tls.pkcs12_password), Some("cli-pass"));
         Ok(())
     }
 
@@ -2637,7 +2650,7 @@ mod finalize {
         let env = test_env(&[("MQTT_PASS", "s3cret")]);
         let config = load_config_files(&[path.path().to_path_buf()], &env)?;
 
-        assert_eq!(rstr(&config.mqtt.password), Some("s3cret"));
+        assert_eq!(rsecret(&config.mqtt.password), Some("s3cret"));
         Ok(())
     }
 
@@ -2779,7 +2792,7 @@ mod redaction {
         let mqtt = RenderedMqtt {
             host: Some(rendered("broker.local")),
             username: Some(rendered("alice")),
-            password: Some(rendered("hunter2")),
+            password: Some(secret("hunter2")),
             ..Default::default()
         };
         let debug = format!("{mqtt:?}");
@@ -2800,7 +2813,7 @@ mod redaction {
             host: rendered("broker.local"),
             port: port_n(1883),
             username: None,
-            password: Some(rendered("hunter2")),
+            password: Some(secret("hunter2")),
             tls: None,
         };
         let debug = format!("{mqtt:?}");
@@ -2818,7 +2831,7 @@ mod redaction {
         let tls = RenderedTls {
             ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
             pkcs12: Some(PathBuf::from("/etc/ssl/id.p12")),
-            pkcs12_password: Some(rendered("p12pass")),
+            pkcs12_password: Some(secret("p12pass")),
         };
         let debug = format!("{tls:?}");
         assert!(!debug.contains("p12pass"), "password leaked: {debug}");
@@ -2834,7 +2847,7 @@ mod redaction {
     fn resolved_tls_debug_masks_pkcs12_password() {
         let tls = ResolvedTls {
             ca_cert: PathBuf::from("/etc/ssl/ca.pem"),
-            pkcs12_identity: Some((PathBuf::from("/etc/ssl/id.p12"), rendered("p12pass"))),
+            pkcs12_identity: Some((PathBuf::from("/etc/ssl/id.p12"), secret("p12pass"))),
         };
         let debug = format!("{tls:?}");
         assert!(!debug.contains("p12pass"), "password leaked: {debug}");
@@ -2849,13 +2862,77 @@ mod redaction {
     }
 
     #[test]
+    fn rendered_mqtt_debug_without_password_shows_no_placeholder() {
+        let mqtt = RenderedMqtt {
+            host: Some(rendered("broker.local")),
+            username: Some(rendered("alice")),
+            password: None,
+            ..Default::default()
+        };
+        let debug = format!("{mqtt:?}");
+        assert!(
+            !debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "absent password should not show a placeholder: {debug}"
+        );
+        assert!(debug.contains("broker.local"), "host missing: {debug}");
+    }
+
+    #[test]
+    fn resolved_mqtt_debug_without_password_shows_no_placeholder() {
+        let mqtt = ResolvedMqtt {
+            host: rendered("broker.local"),
+            port: port_n(1883),
+            username: None,
+            password: None,
+            tls: None,
+        };
+        let debug = format!("{mqtt:?}");
+        assert!(
+            !debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "absent password should not show a placeholder: {debug}"
+        );
+        assert!(debug.contains("broker.local"), "host missing: {debug}");
+    }
+
+    #[cfg(feature = "native-tls")]
+    #[test]
+    fn rendered_tls_debug_without_pkcs12_password_shows_no_placeholder() {
+        let tls = RenderedTls {
+            ca_cert: Some(PathBuf::from("/etc/ssl/ca.pem")),
+            pkcs12: None,
+            pkcs12_password: None,
+        };
+        let debug = format!("{tls:?}");
+        assert!(
+            !debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "absent password should not show a placeholder: {debug}"
+        );
+        assert!(debug.contains("ca.pem"), "ca_cert path missing: {debug}");
+    }
+
+    #[cfg(feature = "native-tls")]
+    #[test]
+    fn resolved_tls_debug_without_pkcs12_identity_shows_no_placeholder() {
+        let tls = ResolvedTls {
+            ca_cert: PathBuf::from("/etc/ssl/ca.pem"),
+            pkcs12_identity: None,
+        };
+        let debug = format!("{tls:?}");
+        assert!(
+            !debug.contains(crate::secrets::REDACTED_PLACEHOLDER),
+            "absent identity should not show a placeholder: {debug}"
+        );
+        assert!(debug.contains("ca.pem"), "ca_cert path missing: {debug}");
+    }
+
+    #[test]
     fn finalized_config_debug_masks_password() {
         let config = FinalizedConfig {
             settings: HashMap::from([("camera".to_string(), serde_json::json!("front_door"))]),
             mqtt: RenderedMqtt {
                 host: Some(rendered("broker.local")),
                 username: Some(rendered("alice")),
-                password: Some(rendered("hunter2")),
+                password: Some(secret("hunter2")),
                 ..Default::default()
             },
             ..Default::default()

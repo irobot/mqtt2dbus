@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail};
 use minijinja::Value;
 use serde::Deserialize;
-use std::{fmt, path::PathBuf};
+use std::path::PathBuf;
 
 use crate::render::LoadEnvironment;
+use crate::secrets::SecretString;
 use crate::template::{Rendered, Template};
 
 use super::topic::{DEFAULT_PLAIN_PORT, DEFAULT_TLS_PORT, Port};
@@ -48,10 +49,10 @@ impl TlsSettings {
     fn finalize(self, env: &LoadEnvironment) -> Result<RenderedTls> {
         #[cfg(feature = "native-tls")]
         let pkcs12_password = match self.pkcs12_password {
-            Some(pw) => Some(
+            Some(pw) => Some(SecretString::new(
                 env.render(&pw, &Value::UNDEFINED)
                     .with_context(|| "failed to render mqtt.tls.pkcs12_password")?,
-            ),
+            )),
             None => None,
         };
         #[cfg(feature = "rustls")]
@@ -95,6 +96,7 @@ impl MqttSettings {
             .map(|p| {
                 env.render(&p, &Value::UNDEFINED)
                     .with_context(|| "failed to render mqtt password")
+                    .map(SecretString::new)
             })
             .transpose()?;
         let tls = match self.tls {
@@ -114,31 +116,13 @@ impl MqttSettings {
 /// MQTT settings after per-file template rendering, before merging
 /// across files, CLI overrides, [`validate_tls`], and [`Self::resolve`]
 /// defaulting.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct RenderedMqtt {
     pub(crate) host: Option<Rendered>,
     pub(crate) port: Option<Port>,
     pub(crate) username: Option<Rendered>,
-    pub(crate) password: Option<Rendered>,
+    pub(crate) password: Option<SecretString>,
     pub(crate) tls: Option<RenderedTls>,
-}
-
-impl fmt::Debug for RenderedMqtt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RenderedMqtt")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("username", &self.username)
-            .field(
-                "password",
-                &self
-                    .password
-                    .as_ref()
-                    .map(|_| crate::secrets::REDACTED_PLACEHOLDER),
-            )
-            .field("tls", &self.tls)
-            .finish()
-    }
 }
 
 impl RenderedMqtt {
@@ -207,7 +191,7 @@ impl RenderedMqtt {
 
 /// Finalized TLS settings (`pkcs12_password` rendered at load time);
 /// structural validation runs on this shape.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct RenderedTls {
     /// As in `TlsSettings::ca_cert`; the path passes through unchanged.
     pub(crate) ca_cert: Option<PathBuf>,
@@ -222,29 +206,7 @@ pub(crate) struct RenderedTls {
     pub(crate) pkcs12: Option<PathBuf>,
     /// As in `TlsSettings::pkcs12_password`, after load-time rendering.
     #[cfg(feature = "native-tls")]
-    pub(crate) pkcs12_password: Option<Rendered>,
-}
-
-impl fmt::Debug for RenderedTls {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut debug = f.debug_struct("RenderedTls");
-        debug.field("ca_cert", &self.ca_cert);
-        #[cfg(feature = "rustls")]
-        {
-            debug.field("cert", &self.cert).field("key", &self.key);
-        }
-        #[cfg(feature = "native-tls")]
-        {
-            debug.field("pkcs12", &self.pkcs12).field(
-                "pkcs12_password",
-                &self
-                    .pkcs12_password
-                    .as_ref()
-                    .map(|_| crate::secrets::REDACTED_PLACEHOLDER),
-            );
-        }
-        debug.finish()
-    }
+    pub(crate) pkcs12_password: Option<SecretString>,
 }
 
 impl RenderedTls {
@@ -267,64 +229,26 @@ impl RenderedTls {
 }
 
 /// Resolved MQTT connection parameters after merging, CLI overrides, and defaulting.
+#[derive(Debug)]
 pub(crate) struct ResolvedMqtt {
     pub(crate) host: Rendered,
     pub(crate) port: Port,
     pub(crate) username: Option<Rendered>,
-    pub(crate) password: Option<Rendered>,
+    pub(crate) password: Option<SecretString>,
     pub(crate) tls: Option<ResolvedTls>,
-}
-
-impl fmt::Debug for ResolvedMqtt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ResolvedMqtt")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("username", &self.username)
-            .field(
-                "password",
-                &self
-                    .password
-                    .as_ref()
-                    .map(|_| crate::secrets::REDACTED_PLACEHOLDER),
-            )
-            .field("tls", &self.tls)
-            .finish()
-    }
 }
 
 /// TLS configuration after resolution. File paths are carried as-is;
 /// file contents are read at connect time in `setup_mqtt()`.
+#[derive(Debug)]
 pub(crate) struct ResolvedTls {
     pub(crate) ca_cert: PathBuf,
     /// `(certificate path, private-key path)` -- order is significant.
     #[cfg(feature = "rustls")]
     pub(crate) client_auth: Option<(PathBuf, PathBuf)>,
-    /// `(PKCS12 file path, rendered password)` -- order is significant.
+    /// `(PKCS12 file path, password)` -- order is significant.
     #[cfg(feature = "native-tls")]
-    pub(crate) pkcs12_identity: Option<(PathBuf, Rendered)>,
-}
-
-impl fmt::Debug for ResolvedTls {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut debug = f.debug_struct("ResolvedTls");
-        debug.field("ca_cert", &self.ca_cert);
-        #[cfg(feature = "rustls")]
-        {
-            debug.field("client_auth", &self.client_auth);
-        }
-        #[cfg(feature = "native-tls")]
-        {
-            debug.field(
-                "pkcs12_identity",
-                &self
-                    .pkcs12_identity
-                    .as_ref()
-                    .map(|(p, _)| (p, crate::secrets::REDACTED_PLACEHOLDER)),
-            );
-        }
-        debug.finish()
-    }
+    pub(crate) pkcs12_identity: Option<(PathBuf, SecretString)>,
 }
 
 /// Validate structural constraints on TLS settings.

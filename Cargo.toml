@@ -6,7 +6,6 @@ description = "A lightweight MQTT to D-Bus notification bridge for Linux desktop
 license     = "MIT"
 readme      = "README.md"
 repository  = "https://github.com/irobot/mqtt2dbus"
-homepage    = "https://github.com/irobot/mqtt2dbus"
 keywords    = ["mqtt", "dbus", "notifications", "frigate", "home-assistant"]
 categories  = ["command-line-utilities", "network-programming", "os"]
 
@@ -67,4 +66,4 @@ tracing-throttle   = { version = "0.4", features = ["async"] }
 
 [dev-dependencies]
 crc32fast = "1"
-tempfile = "3.27.0"
+tempfile  = "3.27.0"

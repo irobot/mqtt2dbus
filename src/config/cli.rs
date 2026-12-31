@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 
+use crate::secrets::SecretString;
 use crate::template::Rendered;
 
 use super::mqtt::{RenderedMqtt, RenderedTls};
@@ -83,14 +84,16 @@ impl Cli {
             mqtt.username = Some(Rendered::literal(username.clone()));
         }
         if let Some(password) = &self.password {
-            mqtt.password = Some(Rendered::literal(password.clone()));
+            mqtt.password = Some(SecretString::new(Rendered::literal(password.clone())));
         }
         if let Some(path) = &self.password_file {
             let content = crate::secrets::TextReader::secret_file()
                 .read_async(path)
                 .await
                 .with_context(|| format!("Failed to read password file '{}'", path.display()))?;
-            mqtt.password = Some(Rendered::literal(content.trim_end_matches('\n')));
+            mqtt.password = Some(SecretString::new(Rendered::literal(
+                content.trim_end_matches('\n'),
+            )));
         }
 
         // TLS overrides: if any TLS flag is set, ensure a RenderedTls exists and
@@ -128,7 +131,7 @@ impl Cli {
                     tls.pkcs12 = Some(p.clone());
                 }
                 if let Some(pw) = &self.tls_pkcs12_password {
-                    tls.pkcs12_password = Some(Rendered::literal(pw.clone()));
+                    tls.pkcs12_password = Some(SecretString::new(Rendered::literal(pw.clone())));
                 }
             }
         }

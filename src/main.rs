@@ -145,7 +145,7 @@ async fn main() -> Result<()> {
         host = %mqtt.host,
         port = mqtt.port.as_u16(),
         username = ?mqtt.username,
-        password = %crate::secrets::redacted_or_none(&mqtt.password),
+        password = ?mqtt.password,
         "mqtt config"
     );
     if let Some(tls) = &mqtt.tls {
