@@ -37,6 +37,8 @@ use std::string::FromUtf8Error;
 
 use tokio::io::AsyncReadExt;
 
+use crate::template::Rendered;
+
 /// Maximum size, in bytes, of a secret or TLS file read by
 /// [`Reader::secret_file`] or [`Reader::tls_material`]: 1 MiB
 /// (1,048,576 bytes). A file of exactly this size is accepted; a larger
@@ -57,25 +59,40 @@ pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 1 << 20;
 /// value, its length, or its type.
 pub(crate) const REDACTED_PLACEHOLDER: &str = "**********";
 
-/// Marker substituted when no secret value is present. Like
-/// [`REDACTED_PLACEHOLDER`], it reveals presence only — here, absence.
-pub(crate) const NONE_PLACEHOLDER: &str = "(none)";
+/// A secret value produced by load-time template rendering or by a
+/// deliberate literal supplied on the command line.
+///
+/// `Debug` formatting always prints [`REDACTED_PLACEHOLDER`] and never
+/// inspects the value, so struct formatting cannot leak a secret.
+/// The only way to read the value is [`Self::as_str`], at the point
+/// where it is actually consumed. Absence is represented by the
+/// enclosing `Option`, never by an empty value.
+#[derive(Clone)]
+pub(crate) struct SecretString(Rendered);
+
+impl SecretString {
+    /// Wrap a rendered or literal value as a secret. This is the only
+    /// way to construct one.
+    pub(crate) fn new(rendered: Rendered) -> Self {
+        Self(rendered)
+    }
+
+    /// The secret value, for the consumer that actually needs it.
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{REDACTED_PLACEHOLDER:?}")
+    }
+}
 
 /// A [`Reader`] returning UTF-8 text.
 pub(crate) type TextReader = Reader<Text>;
 /// A [`Reader`] returning raw bytes.
 pub(crate) type BytesReader = Reader<Bytes>;
-
-/// Return [`REDACTED_PLACEHOLDER`] if `value` is `Some(..)`, and
-/// [`NONE_PLACEHOLDER`] if it is `None`. The contained value is never
-/// inspected or formatted, so the result is safe to log for any `T`.
-pub(crate) fn redacted_or_none<T>(value: &Option<T>) -> &'static str {
-    if value.is_some() {
-        REDACTED_PLACEHOLDER
-    } else {
-        NONE_PLACEHOLDER
-    }
-}
 
 /// Marker for a reader whose output is UTF-8 text. Text reads validate
 /// the contents strictly: non-UTF-8 content is rejected, not lossily
@@ -1007,22 +1024,50 @@ mod tests {
     }
 
     #[test]
-    fn redacted_or_none_some_is_placeholder() {
-        assert_eq!(redacted_or_none(&Some("secret".to_string())), "**********");
-    }
-
-    #[test]
-    fn redacted_or_none_none_is_none_marker() {
-        assert_eq!(redacted_or_none::<String>(&None), NONE_PLACEHOLDER);
-    }
-
-    #[test]
     fn placeholder_constant_is_stable() {
         assert_eq!(REDACTED_PLACEHOLDER, "**********");
     }
 
-    #[test]
-    fn none_placeholder_constant_is_stable() {
-        assert_eq!(NONE_PLACEHOLDER, "(none)");
+    mod secret_string {
+        use super::*;
+
+        fn secret(s: &str) -> SecretString {
+            SecretString::new(Rendered::literal(s))
+        }
+
+        #[test]
+        fn as_str_returns_underlying_value() {
+            assert_eq!(secret("s3cret").as_str(), "s3cret");
+            assert_eq!(SecretString::new(Rendered::EMPTY).as_str(), "");
+        }
+
+        #[test]
+        fn debug_is_quoted_placeholder_never_the_value() {
+            let debug = format!("{:?}", secret("s3cret"));
+            assert_eq!(debug, "\"**********\"");
+            assert!(!debug.contains("s3cret"));
+        }
+
+        #[test]
+        fn debug_of_empty_secret_is_still_placeholder() {
+            let debug = format!("{:?}", SecretString::new(Rendered::EMPTY));
+            assert_eq!(debug, "\"**********\"");
+        }
+
+        #[test]
+        fn option_debug_none_has_no_placeholder() {
+            let none: Option<SecretString> = None;
+            let debug = format!("{none:?}");
+            assert_eq!(debug, "None");
+            assert!(!debug.contains(REDACTED_PLACEHOLDER));
+        }
+
+        #[test]
+        fn option_debug_some_is_placeholder() {
+            let some = Some(secret("s3cret"));
+            let debug = format!("{some:?}");
+            assert_eq!(debug, "Some(\"**********\")");
+            assert!(!debug.contains("s3cret"));
+        }
     }
 }

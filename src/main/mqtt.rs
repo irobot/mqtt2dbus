@@ -6,6 +6,7 @@ use tracing::info;
 
 use crate::{
     config::{ResolvedMqtt, ResolvedTls},
+    secrets::SecretString,
     template::Rendered,
 };
 
@@ -84,7 +85,7 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
                     .with_context(|| {
                         format!("failed to read PKCS12 identity file {}", path.display())
                     })?;
-                Some((der, password.to_string()))
+                Some((der, password.as_str().to_owned()))
             }
             None => None,
         };
@@ -108,7 +109,7 @@ async fn build_tls_transport(tls: &Option<ResolvedTls>) -> Result<rumqttc::Trans
 /// contains either credential value.
 fn credential_gap(
     username: Option<&Rendered>,
-    password: Option<&Rendered>,
+    password: Option<&SecretString>,
 ) -> Option<&'static str> {
     match (username.is_some(), password.is_some()) {
         (true, false) => Some(
