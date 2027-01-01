@@ -6,7 +6,9 @@
 # home.stateVersion that home-manager's option set requires, configures a
 # small example topic set, and forces the mqtt2dbus option tree plus the
 # generated systemd ExecStart so type errors, false assertions, and
-# serializer wiring errors surface as eval errors.
+# serializer wiring errors surface as eval errors. The xdg.configFile
+# source of the generated TOML config is forced too, so pkgs.formats.toml
+# wiring errors surface at eval time.
 #
 # Callers must pass --impure: this file is imported by a relative path, which
 # resolves to an absolute path outside the Nix store, and pure evaluation mode
@@ -54,6 +56,10 @@
   # assertion (tests/negative-cases.sh passes packageSet = false for that
   # case).
   packageSet ? true,
+  # When true the fixture leaves mqtt, settings, and topics all empty, so
+  # the generated config is empty: no xdg.configFile entry and no second
+  # --config-file flag (tests/negative-cases.sh exercises this bare case).
+  emptyGenerated ? false,
   # "toml", "json", or "txt" sets services.mqtt2dbus.configFile to the
   # matching fixture under ./fixtures (paths relative to this file); null
   # (the default) leaves the option at its null default.
@@ -97,13 +103,9 @@
               enable = true;
               package = if packageSet then pkgs.hello else null;
               configFile = configFileValue;
-              mqtt = {
-                host = "localhost";
-              };
-              settings = {
-                site = "home";
-              };
-              topics = [
+              mqtt = if emptyGenerated then {} else { host = "localhost"; };
+              settings = if emptyGenerated then {} else { site = "home"; };
+              topics = if emptyGenerated then [] else [
                 {
                   match = "frigate/events";
                   title = "Motion on {{ after.camera }}";
@@ -142,9 +144,9 @@
 
   # Forcing `forced` surfaces: option type errors (missing required fields,
   # bad enums, unknown attributes), false assertions (top-level and inside
-  # submodules), and serializer/wiring errors reachable from ExecStart. The
-  # JSON body written by pkgs.writeText is only produced at build time, so
-  # ExecStart checking covers the wiring, not the serialized contents.
+  # submodules), serializer/wiring errors reachable from ExecStart, and
+  # pkgs.formats.toml wiring reachable by forcing the xdg.configFile
+  # source (generation itself happens when the generated file is built).
   forced =
     if failedAssertions != []
     then
@@ -163,7 +165,22 @@
       # Split on the flag: element 0 is the binary, the rest are the
       # --config-file arguments in order.
       configFileFlags = lib.splitString "--config-file " execStart;
-      expectedFlags = if configFile != null then 2 else 1;
+      # The generated config is present whenever the fixture has any
+      # mqtt, settings, or topics content (the non-bare fixture does).
+      generatedPresent = !emptyGenerated;
+      expectedFlags =
+        (if configFile != null then 1 else 0)
+        + (if generatedPresent then 1 else 0);
+      stableGeneratedPath =
+        "${config.xdg.configHome}/mqtt2dbus/generated-config.toml";
+      # Forcing the source path exercises the pkgs.formats.toml wiring;
+      # generation itself happens when the generated file is built.
+      generatedSource =
+        if generatedPresent
+        then config.xdg.configFile."mqtt2dbus/generated-config.toml".source
+        else null;
+      generatedFilePresent =
+        builtins.hasAttr "mqtt2dbus/generated-config.toml" config.xdg.configFile;
       extensionPreserved =
         if configFile == "toml" then lib.hasInfix ".toml" execStart
         else if configFile == "json" then lib.hasInfix ".json" execStart
@@ -172,6 +189,9 @@
       # When configFile is set, the first --config-file argument must be a
       # Nix store path (the materialized copy, loaded before the generated
       # config), not the raw fixture path, and its extension must survive.
+      # The last argument, when a generated config exists, must be the
+      # stable, quoted generated-config.toml path under the XDG config
+      # home (a symlink into the store), never a store path itself.
       if builtins.length configFileFlags - 1 != expectedFlags
       then throw "mqtt2dbus: expected ${toString expectedFlags} --config-file flag(s) in ExecStart, got: ${execStart}"
       else if configFile != null && !(builtins.length configFileFlags > 1 && lib.hasPrefix "/nix/store/" (builtins.elemAt configFileFlags 1))
@@ -180,10 +200,16 @@
       then throw "mqtt2dbus: ExecStart leaks the raw configFile path instead of a store path: ${execStart}"
       else if !extensionPreserved
       then throw "mqtt2dbus: ExecStart configFile path does not preserve the .${configFile} extension: ${execStart}"
+      else if generatedPresent && !(builtins.length configFileFlags > 1 && builtins.elemAt configFileFlags (builtins.length configFileFlags - 1) == "\"${stableGeneratedPath}\"")
+      then throw "mqtt2dbus: last --config-file argument is not the stable generated TOML path: ${execStart}"
+      else if generatedPresent && !lib.hasPrefix "/nix/store/" (toString generatedSource)
+      then throw "mqtt2dbus: generated config source is not a Nix store path: ${toString generatedSource}"
+      else if generatedPresent != generatedFilePresent
+      then throw "mqtt2dbus: xdg.configFile generated-config.toml presence does not match generated config presence"
       else {
         topics = config.services.mqtt2dbus.topics;
         mqtt = config.services.mqtt2dbus.mqtt;
-        inherit execStart;
+        inherit execStart generatedSource;
       };
 
 in

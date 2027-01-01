@@ -300,7 +300,7 @@
     else lib.getAttr cfg.tlsBackend cfg.backendPackages;
 
   # Option defaults guarantee every key exists; null values and empty lists
-  # are omitted so the generated JSON matches the daemon's serde defaults.
+  # are omitted so the generated TOML matches the daemon's serde defaults.
   serializeAction = action:
     {label = action.label;}
     // (lib.optionalAttrs (action.navigate != null) {navigate = action.navigate;})
@@ -329,11 +329,16 @@
     };
 
   # Shared eval-time warning for secrets serialized verbatim into the
-  # generated config file; the Nix store is world-readable.
+  # generated config file. The generated TOML is a Nix store file, and the
+  # stable path under the XDG config home is a read-only symlink into the
+  # store, so the secret remains world-readable either way.
   plaintextSecretWarning = name: optionName: ''
     mqtt2dbus: services.mqtt2dbus.${name} is serialized in plaintext into a
-    generated config file stored in the Nix store, which is world-readable:
-    any local user can read it from the ExecStart --config-file argument.
+    generated TOML config file in the Nix store, which is world-readable:
+    the stable path under the XDG config home
+    (mqtt2dbus/generated-config.toml) is a symlink into the store, so any
+    local user can read it via the ExecStart --config-file argument or
+    through that symlink.
     Safer alternatives: set ${optionName} to a template such as
     {{ env('MY_SECRET') }} and supply the variable out-of-band at service
     runtime, or use a Nix option that reads the secret from a permission-
@@ -408,6 +413,18 @@
     // (lib.optionalAttrs (cfg.settings != {}) {settings = cfg.settings;})
     // (lib.optionalAttrs (cfg.allowedHosts != []) {allowed_hosts = cfg.allowedHosts;})
     // (lib.optionalAttrs allowedHostsForced {});
+
+  # Stable path of the Home Manager-managed generated config: a read-only
+  # symlink into the Nix store, created by the xdg.configFile entry below.
+  generatedConfigPath =
+    "${config.xdg.configHome}/mqtt2dbus/generated-config.toml";
+
+  # TOML form of generatedConfig, generated with pkgs.formats.toml. Lazy
+  # like generatedConfig: only realized when the service is enabled and
+  # generatedConfig is non-empty. `null` values in `settings` have no TOML
+  # representation and fail when the generated file is built.
+  generatedConfigFile =
+    (pkgs.formats.toml {}).generate "mqtt2dbus-generated-config.toml" generatedConfig;
 in {
   options.services.mqtt2dbus = {
     enable = lib.mkEnableOption "mqtt2dbus";
@@ -447,7 +464,7 @@ in {
       type = mqttModule;
       default = {};
       description = ''
-        MQTT connection settings, serialized into the generated JSON config.
+        MQTT connection settings, serialized into the generated TOML config.
         Fields mirror the [mqtt] and [mqtt.tls] config-file sections (camelCase
         names), plus the Nix-only passwordFile; unknown fields are rejected at
         eval time. null values are omitted from the generated config.
@@ -458,7 +475,7 @@ in {
       type = lib.types.listOf topicModule;
       default = [];
       description = ''
-        Topic rules. When non-empty, included in the generated JSON config.
+        Topic rules. When non-empty, included in the generated TOML config.
         Fields mirror the [[topics]] and [[topics.actions]] config-file
         sections (camelCase names, e.g. appName for app_name); unknown fields
         are rejected at eval time. The first matching rule in list order
@@ -469,7 +486,7 @@ in {
     settings = lib.mkOption {
       type = lib.types.json;
       default = {};
-      description = "JSON values exposed to templates as `settings.<key>` (e.g. `{{ settings.camera }}`). String values are rendered at daemon config load, so `env()` and `read()` are available.";
+      description = "Values exposed to templates as `settings.<key>` (e.g. `{{ settings.camera }}`), serialized into the generated TOML config. String values are rendered at daemon config load, so `env()` and `read()` are available. Values must be TOML-representable; `null` is not supported (TOML has no null) and fails when the generated config is built.";
     };
 
     allowedHosts = lib.mkOption {
@@ -491,6 +508,10 @@ in {
   };
 
   config = {
+    xdg.configFile = lib.mkIf (cfg.enable && generatedConfig != {}) {
+      "mqtt2dbus/generated-config.toml".source = generatedConfigFile;
+    };
+
     assertions =
       mqttAssertions cfg.mqtt
       ++ lib.concatMap (
@@ -516,15 +537,17 @@ in {
       Service.Type = "simple";
       Service.Restart = "on-failure";
       Service.RestartSec = "5s";
-      # Both --config-file arguments are Nix store paths (the materialized
-      # configFile and the generated config), whose characters are
-      # structurally safe for systemd's ExecStart parser, so neither needs
-      # quoting or escaping. The user-supplied file comes first, then the
+      # The first --config-file argument is a Nix store path (the
+      # materialized configFile), whose characters are structurally safe
+      # for systemd's ExecStart parser, so it needs no quoting. The second
+      # argument is the stable, Home Manager-managed generated-config
+      # path, which follows the user-controlled config home, so it is
+      # double-quoted. The user-supplied file comes first, then the
       # generated config, so generated values win per-field.
       Service.ExecStart =
         lib.getExe effectivePackage
         + lib.optionalString (cfg.configFile != null) " --config-file ${materializedConfigFile}"
-        + lib.optionalString (generatedConfig != {}) " --config-file ${pkgs.writeText "mqtt2dbus-config.json" (builtins.toJSON generatedConfig)}";
+        + lib.optionalString (generatedConfig != {}) " --config-file \"${generatedConfigPath}\"";
       Install.WantedBy = ["default.target"];
     };
   };
