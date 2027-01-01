@@ -277,9 +277,15 @@ check_accepts "passwordFile whose file does not exist on the eval host" \
 # The config produced with the named tests/fixtures fixture must evaluate
 # cleanly, and its ExecStart must reference the materialized store copy
 # (first --config-file argument, extension preserved) rather than the raw
-# fixture path. The ExecStart shape is enforced by the harness itself;
-# this wrapper additionally requires the store path and extension to be
-# visible in the printed result and the raw fixture path to be absent.
+# fixture path, followed by the stable generated-config.toml second flag.
+# The ExecStart shape is enforced by the harness itself; this wrapper
+# additionally requires the materialized store copy (first --config-file
+# argument, named mqtt2dbus-config.<extension>) and the stable
+# generated-config.toml second flag to be present, the raw fixture path to
+# be absent, and exactly one --config-file store-path flag: a generated
+# config passed as a store path would be a second such flag. A bare
+# mqtt2dbus-config.json rejection would be wrong here, since a .json
+# configFile is legitimately materialized under that name.
 check_config_file() {
   local desc="$1"
   local fixture="$2"
@@ -305,11 +311,13 @@ check_config_file() {
     return
     ;;
   esac
+  # The first --config-file argument is the materialized user file: a
+  # store path named mqtt2dbus-config.<extension>, extension preserved.
   case "${out}" in
-  *'--config-file /nix/store/'*.*"${extension}"*)
+  *'--config-file /nix/store/'*'-mqtt2dbus-config.'"${extension}"*)
     ;;
   *)
-    echo "FAIL (ExecStart missing --config-file /nix/store/ path with .${extension} extension): ${desc}"
+    echo "FAIL (ExecStart missing --config-file /nix/store/ materialized mqtt2dbus-config.${extension} first flag): ${desc}"
     printf '%s\n' "${out}" | show
     fail=$((fail + 1))
     failed_list="${failed_list}  - ${desc}"$'\n'
@@ -325,11 +333,76 @@ check_config_file() {
     return
     ;;
   esac
+  # The second --config-file argument (the generated TOML) must be the
+  # stable path under the XDG config home, quoted (in nix eval's JSON
+  # output the embedded quotes appear escaped) or unquoted.
+  local stable="/home/mqtt2dbus-test/.config/mqtt2dbus/generated-config.toml"
+  case "${out}" in
+  *'--config-file \"'"${stable}"'\"'*|*'--config-file '"${stable}"*)
+    ;;
+  *)
+    echo "FAIL (ExecStart missing stable generated-config.toml second flag): ${desc}"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - ${desc}"$'\n'
+    return
+    ;;
+  esac
+  # Exactly one --config-file argument may be a store path: the
+  # materialized user file. A generated config passed as a store path
+  # (e.g. a second --config-file /nix/store/...mqtt2dbus-config.json)
+  # would make this count two, for either fixture extension. The count
+  # is scoped to the flag prefix so the generatedSource store path in
+  # the harness output, which is not a --config-file flag, is ignored.
+  local store_flag_count
+  store_flag_count=$(printf '%s\n' "${out}" | grep -F -o -- '--config-file /nix/store/' | wc -l)
+  if [ "${store_flag_count}" -ne 1 ]; then
+    echo "FAIL (ExecStart must have exactly one --config-file store-path flag (the materialized user file), got ${store_flag_count}): ${desc}"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - ${desc}"$'\n'
+    return
+  fi
   echo "ok (configFile materialized into the store): ${desc}"
 }
 
 check_config_file "configFile .toml is materialized into the Nix store" "toml" "toml"
 check_config_file "configFile .json is materialized into the Nix store" "json" "json"
+
+# Bare case: with mqtt, settings, and topics all empty the generated config
+# is empty, so ExecStart carries no --config-file flags and no generated
+# config file is installed.
+total=$((total + 1))
+if ! out=$(nix eval --impure --show-trace --expr "(import ./tests/eval-check.nix) { emptyGenerated = true; ${src_overrides} }" 2>&1); then
+  echo "FAIL (bare empty-generated case was rejected but must evaluate):"
+  printf '%s\n' "${out}" | show
+  fail=$((fail + 1))
+  failed_list="${failed_list}  - bare empty-generated case"$'\n'
+else
+  case "${out}" in
+  *error:*)
+    echo "FAIL (bare empty-generated evaluation output contains error text):"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - bare empty-generated case"$'\n'
+    ;;
+  *'--config-file'*)
+    echo "FAIL (bare empty-generated ExecStart still has --config-file flags):"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - bare empty-generated case"$'\n'
+    ;;
+  *generated-config.toml*)
+    echo "FAIL (bare empty-generated output still references a generated config file):"
+    printf '%s\n' "${out}" | show
+    fail=$((fail + 1))
+    failed_list="${failed_list}  - bare empty-generated case"$'\n'
+    ;;
+  *)
+    echo "ok (bare empty-generated case emits no --config-file flags)"
+    ;;
+  esac
+fi
 
 check "configFile with unsupported .txt extension" \
   "configFile must have a .toml or .json extension" \

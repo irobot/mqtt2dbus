@@ -81,14 +81,17 @@ arguments — the flag is repeatable, and later files win per-field:
 - First, only when `services.mqtt2dbus.configFile` is set: a Nix
   store copy of that file, preserving its `.toml`/`.json` extension.
 - Second, only when the Nix `mqtt` / `topics` / `settings` /
-  `allowedHosts` options produce a non-empty generated config: a
-  generated `mqtt2dbus-config.json` in the store.
+  `allowedHosts` options produce a non-empty generated config: the
+  generated TOML config at the stable path
+  `${config.xdg.configHome}/mqtt2dbus/generated-config.toml`, a
+  Home Manager-managed read-only symlink into the Nix store.
 
 The line may contain two `--config-file` flags, one, or none.
-Re-extract it after every rebuild, as store paths change, and copy
-the resulting line without retyping the paths. If no `--config-file`
-flag is present, the daemon falls back to `MQTT2DBUS_CONFIG` or the
-default config path.
+Re-extract it after a rebuild if `configFile` is set, as that store
+path changes; the generated-config path is stable. Copy the resulting
+line without retyping the paths. If no `--config-file` flag is
+present, the daemon falls back to `MQTT2DBUS_CONFIG` or the default
+config path.
 
 ## It won't start
 

@@ -664,9 +664,15 @@ directly — it takes precedence over `tlsBackend`.
 
 Topic rules can be defined directly in Nix instead of (or in addition to) a
 TOML config file. When `topics` is non-empty, the module serializes them to
-JSON along with any `mqtt` and `settings` options into a single generated
-config file, passed alongside `configFile` (if set) via repeatable
-`--config-file` flags.
+TOML along with any `mqtt` and `settings` options into a single generated
+config file at the stable path
+`${config.xdg.configHome}/mqtt2dbus/generated-config.toml`, installed as a
+read-only symlink into the Nix store via `xdg.configFile`. Because it is
+passed as the second `--config-file` flag, after `configFile` (if set), it
+is merged over `configFile`: `settings` keys and MQTT fields override
+per key or field, `allowed_hosts` replaces the earlier one only when set,
+and topics are appended after the earlier ones, so earlier topics still
+win on first match.
 
 ```nix
 services.mqtt2dbus = {
@@ -702,17 +708,20 @@ in effect.
 
 > [!CAUTION]
 > Setting `mqtt.password` (or `mqtt.tls.pkcs12Password`) to a
-> plaintext value bakes the secret into the generated config file in the Nix
-> store, which is world-readable — any local user can read it. Evaluation
-> emits a warning when this happens. Prefer `passwordFile` (an operator-managed
-> file on the service host, read at connect time), or a template such as
-> `{{ env('MQTT_PASS') }}` with the variable supplied out-of-band at runtime.
+> plaintext value bakes the secret into the generated TOML config file in the
+> Nix store, which is world-readable — any local user can read it through
+> the stable `mqtt2dbus/generated-config.toml` symlink or the ExecStart
+> `--config-file` argument. Evaluation emits a warning when this happens.
+> Prefer `passwordFile` (an operator-managed file on the service host, read at
+> connect time), or a template such as `{{ env('MQTT_PASS') }}` with the
+> variable supplied out-of-band at runtime.
 
 ### Settings override
 
-The `settings` option accepts a JSON-compatible attrset that is merged into the
-template `settings` global at startup (keys in `settings` override keys in the
-config file on collision):
+The `settings` option accepts an attrset that is merged into the template
+`settings` global at startup (keys in `settings` override keys in the config
+file on collision). `settings` values must be TOML-representable; `null` is
+not supported (TOML has no null) and fails when the generated config is built:
 
 ```nix
 services.mqtt2dbus.settings = { frigate_base_url = "https://frigate.example.com"; };
