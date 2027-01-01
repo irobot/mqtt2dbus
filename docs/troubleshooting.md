@@ -193,7 +193,9 @@ recovers, so a recovered broker does not catch up missed events.
 
 *D-Bus and dispatch.* D-Bus connects before MQTT, so a D-Bus failure
 masks any broker problem — check the session bus first, by running
-inside a graphical session or with `DBUS_SESSION_BUS_ADDRESS` set. At
+inside a graphical session or with `DBUS_SESSION_BUS_ADDRESS` set. Over
+SSH, set it to the D-Bus session bus address of the desktop session on
+the target machine. At
 startup it logs `Connecting to D-Bus session bus...` and then exits with
 the context `Failed to connect to D-Bus session bus` (only that context
 is a fixed string; the underlying cause varies).
