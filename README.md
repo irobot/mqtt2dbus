@@ -2,14 +2,92 @@
 
 ![CI](https://github.com/irobot/mqtt2dbus/actions/workflows/ci.yml/badge.svg)
 
-A lightweight MQTT to D-Bus notification bridge for Linux desktops.
-Subscribes to MQTT topics and turns incoming JSON messages into rich desktop
-notifications (via `org.freedesktop.Notifications`) with optional thumbnails and
-actionable buttons.
+A lightweight MQTT to D-Bus notification bridge for Linux desktops. It
+subscribes to MQTT topics and turns incoming JSON messages into desktop
+notifications (via `org.freedesktop.Notifications`), with optional
+thumbnails and action buttons.
 
-Works with any MQTT publisher that sends JSON payloads — examples below use
-[Frigate](https://github.com/blakeblackshear/frigate) and Home Assistant, but
-the bridge is source-agnostic.
+## Quick Start
+
+### Prerequisites
+
+- An MQTT broker already running and reachable from your desktop (host
+  and port; the default port is 1883).
+- A logged-in graphical desktop session, with its notification daemon
+  (most desktops include one). Run it from that session.
+- A checkout of this repository and Rust via rustup (stable).
+
+### Install
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo install --path . --locked   # rustls default, no OpenSSL needed
+```
+
+The binary lands in `$CARGO_HOME/bin` (`~/.cargo/bin` by default). This
+runs in the terminal for now; see [Installation](#installation) for
+running it automatically at login (Home Manager) and other paths.
+
+### Configure
+
+Write a config at the default path `~/.config/mqtt2dbus/config.toml`
+(create the directory first), or keep a local `config.toml` for testing
+and pass `--config-file=config.toml` when running it, with this complete
+minimal config:
+
+```toml
+[mqtt]
+host = "localhost"
+
+[[topics]]
+match = "mqtt2dbus/test"
+title = "mqtt2dbus test"
+body = "{{ message }}"
+```
+
+`host` is the only required field (replace `localhost` with your broker),
+`match`/`title`/`body` are the only required rule fields, and
+`{{ message }}` reads the top-level JSON field. You can instead point at
+another file with `mqtt2dbus --config-file /path/to/config.toml`.
+
+### Run
+
+Run `mqtt2dbus` in the foreground and keep the terminal open:
+
+```sh
+mqtt2dbus
+```
+
+### Verify it worked
+
+Expect `Connecting to MQTT` and then `Bridge is running.` Then publish
+the JSON object `{"message": "Hello from mqtt2dbus"}` to topic
+`mqtt2dbus/test` using whatever MQTT client you already control. For
+example, if you have mosquitto-clients installed:
+
+```sh
+mosquitto_pub -t mqtt2dbus/test -m '{"message": "Hello from mqtt2dbus"}'
+```
+
+Expect a notification titled `mqtt2dbus test`. If nothing appears,
+stop, rerun in the foreground as `RUST_LOG=debug mqtt2dbus`, then
+follow [Troubleshooting](#troubleshooting).
+
+Optional, after success: prove buttons work by adding one action to the
+rule above:
+
+```toml
+[[topics.actions]]
+label = "Open example"
+navigate = "http://example.com"
+```
+
+### Next steps
+
+- [Examples](#examples)
+- [Installation](#installation) — autostart via Home Manager
+- [Configuration](#configuration)
+- [Troubleshooting](docs/troubleshooting.md)
 
 ## How it works
 
@@ -40,7 +118,86 @@ Timing terms used below: **load time** = when the config is read; **dispatch**
 - **Nix flake** — Reproducible builds, dev shell, and Home Manager module for a
   systemd user service.
 
+## Examples
+
+These are `[[topics]]` fragments: add `[mqtt]` (see
+[Quick Start](#quick-start)) to make them runnable. For a complete
+annotated file, see [`config.example.toml`](config.example.toml).
+
+### Home Assistant example
+
+Home Assistant can publish arbitrary JSON to any MQTT topic via automations or
+the `mqtt.publish` service. For instance, an automation that fires when a door
+sensor triggers:
+
+**Topic:** `ha/notify/front_door`
+
+**Payload:**
+
+```json
+{
+    "message": "Front door opened",
+    "entity_id": "binary_sensor.front_door",
+    "state": "on"
+}
+```
+
+Config:
+
+```toml
+[[topics]]
+match = "ha/notify/#"
+title = "Home Assistant"
+body  = "{{ message }} ({{ entity_id }})"
+
+[[topics.actions]]
+label = "Open dashboard"
+navigate = "http://homeassistant.local:8123"
+```
+
+### Frigate example
+
+A common use case is relaying
+[Frigate](https://github.com/blakeblackshear/frigate) detection events to your
+desktop. Frigate publishes structured JSON to topics like `frigate/events`:
+
+```json
+{
+    "after": {
+        "id": 42,
+        "camera": "front_door",
+        "severity": "record",
+        "data": { "objects": ["person", "car"] }
+    }
+}
+```
+
+Config:
+
+```toml
+[settings]
+frigate_base_url = "https://frigate.example.com"
+
+[[topics]]
+match = "frigate/events"
+title = "{{ after.severity | capitalize }} alert"
+body  = "{{ after.data.objects | join(', ') }} detected on {{ after.camera }}"
+image = "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg"
+
+[[topics.actions]]
+label = "View event"
+navigate = "{{ settings.frigate_base_url }}/events/{{ after.id }}"
+
+[[topics.actions]]
+label = "Watch live"
+exec = { command = "mpv", args = ["{{ settings.frigate_base_url }}/api/mastcam/stream.m3u8"] }
+```
+
+The "Watch live" action requires `mpv` (it is the `exec` command).
+
 ## Installation
+
+Quick Start used Cargo for a foreground trial; if you want autostart, start with Home Manager below.
 
 The default TLS backend is rustls (no OpenSSL); the `nativeTls` / `native-tls`
 variant needs OpenSSL and uses a PKCS12 identity file for mTLS. See
@@ -134,84 +291,14 @@ non-Nix target, use [Cargo](#cargo) with the native-tls flags.
 
 ## Configuration
 
+For a first working file, see [Quick Start](#quick-start).
+
 The config file format is detected by extension (`.toml` or `.json`). Default
 path: `~/.config/mqtt2dbus/config.toml`. `--config-file` takes precedence
 over the `MQTT2DBUS_CONFIG` environment variable. When multiple
 `--config-file` flags are given, they merge in order, with later files
 overriding earlier ones field by field (nested tables such as `[mqtt]` merge
 rather than being replaced; `[[topics]]` entries are appended).
-
-### Frigate example
-
-A common use case is relaying
-[Frigate](https://github.com/blakeblackshear/frigate) detection events to your
-desktop. Frigate publishes structured JSON to topics like `frigate/events`:
-
-```json
-{
-    "after": {
-        "id": 42,
-        "camera": "front_door",
-        "severity": "record",
-        "data": { "objects": ["person", "car"] }
-    }
-}
-```
-
-Config:
-
-```toml
-[settings]
-frigate_base_url = "https://frigate.example.com"
-
-[[topics]]
-match = "frigate/events"
-title = "{{ after.severity | capitalize }} alert"
-body  = "{{ after.data.objects | join(', ') }} detected on {{ after.camera }}"
-image = "{{ settings.frigate_base_url }}/api/events/{{ after.id }}/thumbnail.jpg"
-
-[[topics.actions]]
-label = "View event"
-navigate = "{{ settings.frigate_base_url }}/events/{{ after.id }}"
-
-[[topics.actions]]
-label = "Watch live"
-exec = { command = "mpv", args = ["{{ settings.frigate_base_url }}/api/mastcam/stream.m3u8"] }
-```
-
-### Home Assistant example
-
-Home Assistant can publish arbitrary JSON to any MQTT topic via automations or
-the `mqtt.publish` service. For instance, an automation that fires when a door
-sensor triggers:
-
-**Topic:** `ha/notify/front_door`
-
-**Payload:**
-
-```json
-{
-    "message": "Front door opened",
-    "entity_id": "binary_sensor.front_door",
-    "state": "on"
-}
-```
-
-Config:
-
-```toml
-[settings]
-# (no settings needed for this example)
-
-[[topics]]
-match = "ha/notify/#"
-title = "Home Assistant"
-body  = "{{ message }} ({{ entity_id }})"
-
-[[topics.actions]]
-label = "Open dashboard"
-navigate = "http://homeassistant.local:8123"
-```
 
 ### Reference
 
@@ -512,66 +599,6 @@ templates are the highest-risk case.
   payload is template-rendered. Keep publish payloads minimal; they may
   embed event ids or camera names visible to other subscribers.
 
-## Building
-
-**TLS backends.** The default backend is rustls (pure Rust, no OpenSSL system
-dependency), using separate PEM `cert`/`key` files for mTLS. The native-tls
-variant uses OpenSSL and a PKCS12 identity file (`pkcs12` /
-`pkcs12_password`) instead. See `[mqtt.tls]` for the corresponding fields.
-
-For install paths (Home Manager, `nix run`, `nix profile install`, Cargo,
-non-Nix Linux), see [Installation](#installation).
-
-### Nix
-
-The flake builds for `x86_64-linux` and `aarch64-linux`. `x86_64-linux` is
-the tested/verified system; the `aarch64-linux` wiring is present but
-untested.
-
-```sh
-nix build                # → result/bin/mqtt2dbus (rustls TLS backend)
-nix develop              # enter dev shell (rustls TLS backend)
-```
-
-The `genericLinux` package is the same rustls package with its dynamic
-linker rewritten via `patchelf`: normal Nix builds embed a `/nix/store`
-dynamic-linker path that does not exist on non-Nix systems, whereas
-`genericLinux` uses the system-standard path instead
-(`/lib64/ld-linux-x86-64.so.2` on `x86_64-linux`,
-`/lib/ld-linux-aarch64.so.1` on `aarch64-linux`).
-
-All flake packages use the rustls backend by default (see the TLS backends
-note above). An OpenSSL-based native-tls variant is available for setups that need one
-(e.g. a PKCS12 identity file):
-
-```sh
-nix build .#nativeTls            # package
-nix develop .#nativeTls          # dev shell
-```
-
-For mTLS, see the TLS backends note above: rustls uses the separate PEM
-cert+key files that most Linux PKI tooling produces natively, while the
-native-tls variant requires converting to a PKCS12 bundle
-(`openssl pkcs12 -export ...`).
-
-### Cargo
-
-Prerequisites: Rust (see `rust-toolchain.toml`). The default build uses the
-rustls backend (see the TLS backends note above), so no OpenSSL (or other
-system TLS library) is needed.
-
-```sh
-cargo build --release
-```
-
-To build the OpenSSL-based native-tls variant instead (e.g. for a PKCS12
-identity file — see the TLS backends note above), opt out of the default
-features:
-
-```sh
-cargo build --release --no-default-features --features native-tls
-```
-
 ## Running
 
 ```sh
@@ -744,6 +771,66 @@ services.mqtt2dbus.allowedHosts = ["frigate.example.com"];
 > An empty `allowedHosts` means image and action URLs may target any
 > host, including localhost and cloud metadata endpoints — see
 > [Security notes](#security-notes). Evaluation warns about this.
+
+## Building
+
+**TLS backends.** The default backend is rustls (pure Rust, no OpenSSL system
+dependency), using separate PEM `cert`/`key` files for mTLS. The native-tls
+variant uses OpenSSL and a PKCS12 identity file (`pkcs12` /
+`pkcs12_password`) instead. See `[mqtt.tls]` for the corresponding fields.
+
+For install paths (Home Manager, `nix run`, `nix profile install`, Cargo,
+non-Nix Linux), see [Installation](#installation).
+
+### Nix
+
+The flake builds for `x86_64-linux` and `aarch64-linux`. `x86_64-linux` is
+the tested/verified system; the `aarch64-linux` wiring is present but
+untested.
+
+```sh
+nix build                # → result/bin/mqtt2dbus (rustls TLS backend)
+nix develop              # enter dev shell (rustls TLS backend)
+```
+
+The `genericLinux` package is the same rustls package with its dynamic
+linker rewritten via `patchelf`: normal Nix builds embed a `/nix/store`
+dynamic-linker path that does not exist on non-Nix systems, whereas
+`genericLinux` uses the system-standard path instead
+(`/lib64/ld-linux-x86-64.so.2` on `x86_64-linux`,
+`/lib/ld-linux-aarch64.so.1` on `aarch64-linux`).
+
+All flake packages use the rustls backend by default (see the TLS backends
+note above). An OpenSSL-based native-tls variant is available for setups that need one
+(e.g. a PKCS12 identity file):
+
+```sh
+nix build .#nativeTls            # package
+nix develop .#nativeTls          # dev shell
+```
+
+For mTLS, see the TLS backends note above: rustls uses the separate PEM
+cert+key files that most Linux PKI tooling produces natively, while the
+native-tls variant requires converting to a PKCS12 bundle
+(`openssl pkcs12 -export ...`).
+
+### Cargo
+
+Prerequisites: Rust (see `rust-toolchain.toml`). The default build uses the
+rustls backend (see the TLS backends note above), so no OpenSSL (or other
+system TLS library) is needed.
+
+```sh
+cargo build --release
+```
+
+To build the OpenSSL-based native-tls variant instead (e.g. for a PKCS12
+identity file — see the TLS backends note above), opt out of the default
+features:
+
+```sh
+cargo build --release --no-default-features --features native-tls
+```
 
 ## Troubleshooting
 
