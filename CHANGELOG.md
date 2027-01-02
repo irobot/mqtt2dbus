@@ -5,9 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-The current in-development version is 0.1.0, and no release has been tagged yet.
-
 ## [Unreleased]
+
+## [0.1.0] - 2027-01-01
 
 ### Added
 
@@ -19,3 +19,6 @@ The current in-development version is 0.1.0, and no release has been tagged yet.
 - `allowed_hosts` allow-list for restricting hosts in URLs fetched for images and opened by actions.
 - rustls and native-tls TLS backends for MQTT, including mutual TLS support.
 - Home Manager module installing a systemd user service for the daemon.
+
+[Unreleased]: https://github.com/irobot/mqtt2dbus/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/irobot/mqtt2dbus/releases/tag/v0.1.0
