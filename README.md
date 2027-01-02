@@ -21,7 +21,7 @@ thumbnails and action buttons.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-cargo install --path . --locked   # rustls default, no OpenSSL needed
+cargo install --path . --locked
 ```
 
 The binary lands in `$CARGO_HOME/bin` (`~/.cargo/bin` by default). This
@@ -88,6 +88,7 @@ navigate = "http://example.com"
 - [Installation](#installation) — autostart via Home Manager
 - [Configuration](#configuration)
 - [Troubleshooting](docs/troubleshooting.md)
+- [CHANGELOG.md](CHANGELOG.md) — release history.
 
 ## How it works
 
